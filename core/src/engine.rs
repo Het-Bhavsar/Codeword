@@ -48,8 +48,10 @@ const SATELLITE_MAX_PACKET: usize = 768;
 const INVITE_SECS: u64 = 72 * 3600;
 const MAX_SESSIONS: usize = 4;
 const MAX_GIVEN: usize = 8;
-const PIECES_IN_FLIGHT: usize = 4;
-const PIECE_TIMEOUT_SECS: u64 = 10;
+const FILES_IN_FLIGHT: usize = 3;
+/// Without an answer by then, it is tried again.
+const FILE_TIMEOUT_SECS: u64 = 300;
+const FILE_RETRY_SECS: u64 = 5;
 const CARD_PREFIX: &str = "mesh1:";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +99,16 @@ pub enum Body {
     Got { contact: ContactId, id: MsgId },
     Share { data: String },
     History { file: Attachment },
+}
+
+impl Body {
+    fn file(&self) -> Option<&Attachment> {
+        match self {
+            Body::File { file, .. } | Body::History { file } => Some(file),
+            Body::Mine { body, .. } => body.file(),
+            _ => None,
+        }
+    }
 }
 
 /// A way back into a chat after losing the phone. Backups hold these instead of
@@ -180,8 +192,11 @@ pub enum Net {
     /// Asks whether a posted packet was released; answer with `on_token`.
     Check { id: PacketId },
     Release { token: Token },
-    PutBlob { id: BlobId, data: Vec<u8> },
-    GetBlob { id: BlobId },
+    /// `readers` phones will fetch it, and it can go after the last one.
+    /// The file is in `upload_data`. Answer with `on_uploaded` or `on_upload_failed`.
+    Upload { id: BlobId, size: usize, readers: u8 },
+    /// Answer with `on_downloaded` or `on_download_failed`.
+    Download { id: BlobId },
 }
 
 #[derive(Debug, PartialEq)]
@@ -333,8 +348,19 @@ struct Opened {
 
 struct Download {
     file: Attachment,
-    pieces: Vec<Option<Vec<u8>>>,
-    asked: HashMap<u32, u64>,
+    /// When to ask, or to ask again.
+    at: u64,
+    fails: u32,
+}
+
+struct Upload {
+    data: Vec<u8>,
+    made_at: u64,
+    /// When to send it, or to send it again.
+    at: u64,
+    /// How many phones it was sent to. Not kept through a restart: then the
+    /// relay keeps the file until it expires.
+    readers: u8,
 }
 
 struct Peer {
@@ -359,7 +385,9 @@ pub struct Engine {
     outbox: BTreeMap<PacketId, Pending>,
     opened: HashMap<PacketId, Opened>,
     downloads: Vec<Download>,
-    blobs: BTreeMap<BlobId, (Vec<u8>, u64, bool)>,
+    uploads: BTreeMap<BlobId, Upload>,
+    /// Messages that wait until their file is there.
+    after_upload: BTreeMap<PacketId, BlobId>,
     router: Router,
     links: BTreeMap<LinkId, Link>,
     peers: BTreeMap<LinkId, Peer>,
@@ -402,7 +430,8 @@ impl Engine {
             outbox: BTreeMap::new(),
             opened: HashMap::new(),
             downloads: vec![],
-            blobs: BTreeMap::new(),
+            uploads: BTreeMap::new(),
+            after_upload: BTreeMap::new(),
             router: Router::new(Config::default()),
             links: BTreeMap::new(),
             peers: BTreeMap::new(),
@@ -717,14 +746,19 @@ impl Engine {
     /// Encrypts a file. Send the result in a `Body::File`. That message can go
     /// over Bluetooth, but the file itself only travels over the internet.
     pub fn attach(&mut self, name: &str, mime: &str, data: &[u8], now: u64) -> Result<Attachment, Error> {
-        let (file, pieces) = Attachment::encrypt(name, mime, data).ok_or(Error::TooLong)?;
-        self.blobs.extend(pieces.into_iter().map(|(id, d)| (id, (d, now, false))));
+        let (file, data) = Attachment::encrypt(name, mime, data).ok_or(Error::TooLong)?;
+        self.uploads.insert(file.id(), Upload { data, made_at: now, at: now, readers: 0 });
         Ok(file)
     }
 
     fn queue(&mut self, contact: ContactId, l: Letter, now: u64) -> Result<Out, Error> {
         let c = self.contacts.get_mut(&contact).ok_or(Error::UnknownContact)?;
         let plain = postcard::to_stdvec(&l).expect("serializable");
+        let file = l.body.file().map(Attachment::id);
+        if let Some(u) = file.and_then(|f| self.uploads.get_mut(&f)) {
+            // One that waits for a session counts twice, so its file stays longer.
+            u.readers = u.readers.saturating_add(1);
+        }
         // Check the size first, so a refused message does not use up a key.
         if plain.len() > MAX_BODY + if matches!(l.body, Body::Mine { .. }) { 16 } else { 0 } {
             return Err(Error::TooLong);
@@ -745,6 +779,9 @@ impl Engine {
         );
         let pending = Pending { contact, msg: l.id, raw: raw.clone(), post_at, posted: false, silent };
         self.outbox.insert(id_of(&token), pending);
+        if let Some(f) = file {
+            self.after_upload.insert(id_of(&token), f);
+        }
         Ok(self.router.insert(raw, true, now))
     }
 
@@ -964,8 +1001,7 @@ impl Engine {
     }
 
     fn download(&mut self, file: &Attachment) {
-        let pieces = vec![None; file.pieces() as usize];
-        self.downloads.push(Download { file: file.clone(), pieces, asked: HashMap::new() });
+        self.downloads.push(Download { file: file.clone(), at: 0, fails: 0 });
     }
 
     // ---- Post-quantum key changes ----
@@ -1244,36 +1280,13 @@ impl Engine {
 
     // ---- Attachments ----
 
-    fn on_blob(&mut self, id: BlobId, sealed: &[u8]) -> Option<Event> {
-        let (d, i) = self.downloads.iter().enumerate().find_map(|(d, dl)| {
-            (0..dl.file.pieces()).find(|i| dl.pieces[*i as usize].is_none() && dl.file.blob_id(*i) == id).map(|i| (d, i))
-        })?;
-        let dl = &mut self.downloads[d];
-        dl.pieces[i as usize] = Some(dl.file.open(i, sealed)?);
-        if dl.pieces.iter().any(Option::is_none) {
-            return None;
-        }
-        let done = self.downloads.remove(d);
-        let data: Vec<u8> = done.pieces.into_iter().flatten().flatten().collect();
-        let warnings = scan::file(&done.file.name, &done.file.mime, Some(&data));
-        Some(Event::FileReady { file: done.file, data, warnings })
-    }
-
-    fn ask_pieces(&mut self, now: u64) -> Vec<Net> {
-        let mut net = vec![];
-        for dl in &mut self.downloads {
-            dl.asked.retain(|i, t| dl.pieces[*i as usize].is_none() && *t + PIECE_TIMEOUT_SECS > now);
-            for i in 0..dl.file.pieces() {
-                if dl.asked.len() >= PIECES_IN_FLIGHT {
-                    break;
-                }
-                if dl.pieces[i as usize].is_none() && !dl.asked.contains_key(&i) {
-                    dl.asked.insert(i, now);
-                    net.push(Net::GetBlob { id: dl.file.blob_id(i) });
-                }
-            }
-        }
-        net
+    fn due_downloads(&mut self, now: u64) -> Vec<Net> {
+        let due = self.downloads.iter_mut().filter(|d| d.at <= now).take(FILES_IN_FLIGHT);
+        due.map(|d| {
+            d.at = now + FILE_TIMEOUT_SECS;
+            Net::Download { id: d.file.id() }
+        })
+        .collect()
     }
 
     // ---- Time and internet ----
@@ -1331,11 +1344,12 @@ impl Engine {
                 events.push(Event::Expired { contact: p.contact, id: p.msg });
             }
         }
-        self.blobs.retain(|_, (_, t, _)| *t + LIFETIME_HOURS as u64 * 3600 > now);
+        self.uploads.retain(|_, u| u.made_at + LIFETIME_HOURS as u64 * 3600 > now);
+        self.after_upload.retain(|id, f| self.outbox.contains_key(id) && self.uploads.contains_key(f));
 
         if online {
             if reach == Reach::Internet {
-                net.extend(self.ask_pieces(now));
+                net.extend(self.due_downloads(now));
             }
             net.extend(self.internet_work(now, reach));
         }
@@ -1360,15 +1374,15 @@ impl Engine {
             if p.posted {
                 net.push(Net::Check { id: *id });
             }
-            if p.post_at <= now {
+            if p.post_at <= now && !self.after_upload.get(id).is_some_and(|f| self.uploads.contains_key(f)) {
                 p.post_at = now + REPOST_SECS;
                 let keys = self.contacts[&p.contact].send_keys();
                 net.push(Net::Post { id: *id, mailbox: mailbox(&keys.send, today), raw: p.raw.clone() });
             }
         }
-        for (id, (data, _, up)) in self.blobs.iter_mut().filter(|(_, b)| !b.2 && !thin) {
-            *up = true;
-            net.push(Net::PutBlob { id: *id, data: data.clone() });
+        for (id, u) in self.uploads.iter_mut().filter(|(_, u)| u.at <= now && !thin) {
+            u.at = now + FILE_TIMEOUT_SECS;
+            net.push(Net::Upload { id: *id, size: u.data.len(), readers: u.readers });
         }
         let days = today.saturating_sub(LIFETIME_HOURS as u64 / 24)..=today + 1;
         // One request for all. They come from one address, so the relay could
@@ -1412,10 +1426,37 @@ impl Engine {
         }
     }
 
-    /// A piece failed to upload and should be tried again.
-    pub fn on_blob_failed(&mut self, id: BlobId) {
-        if let Some(b) = self.blobs.get_mut(&id) {
-            b.2 = false;
+    pub fn upload_data(&self, id: &BlobId) -> Option<&Vec<u8>> {
+        self.uploads.get(id).map(|u| &u.data)
+    }
+
+    /// The message about it goes out at the next tick.
+    pub fn on_uploaded(&mut self, id: &BlobId) {
+        self.uploads.remove(id);
+    }
+
+    pub fn on_upload_failed(&mut self, id: &BlobId, now: u64) {
+        if let Some(u) = self.uploads.get_mut(id) {
+            u.at = now + FILE_RETRY_SECS;
+        }
+    }
+
+    pub fn on_downloaded(&mut self, id: &BlobId, sealed: &[u8], now: u64) -> Option<Event> {
+        let d = self.downloads.iter().position(|d| d.file.id() == *id)?;
+        let Some(data) = self.downloads[d].file.open(sealed) else {
+            self.on_download_failed(id, now);
+            return None;
+        };
+        let file = self.downloads.remove(d).file;
+        let warnings = scan::file(&file.name, &file.mime, Some(&data));
+        Some(Event::FileReady { file, data, warnings })
+    }
+
+    pub fn on_download_failed(&mut self, id: &BlobId, now: u64) {
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.file.id() == *id) {
+            // Up to half an hour, for a file that may be gone.
+            d.at = now + (FILE_RETRY_SECS << d.fails.min(8));
+            d.fails += 1;
         }
     }
 
@@ -1428,17 +1469,13 @@ impl Engine {
         (self.pack(out), self.delivered(&token))
     }
 
-    /// Encrypted pieces not uploaded yet. Save them beside `export()`.
+    /// Encrypted files not uploaded yet. Save them beside `export()`.
     pub fn uploads(&self) -> impl Iterator<Item = (&BlobId, &Vec<u8>)> {
-        self.blobs.iter().filter(|(_, b)| !b.2).map(|(id, b)| (id, &b.0))
+        self.uploads.iter().map(|(id, u)| (id, &u.data))
     }
 
     pub fn restore_upload(&mut self, id: BlobId, data: Vec<u8>, now: u64) {
-        self.blobs.insert(id, (data, now, false));
-    }
-
-    pub fn on_blob_fetched(&mut self, id: BlobId, data: &[u8]) -> Option<Event> {
-        self.on_blob(id, data)
+        self.uploads.insert(id, Upload { data, made_at: now, at: now, readers: 0 });
     }
 
     /// Packets this phone carries for other people. Save them beside
@@ -1533,8 +1570,7 @@ impl Engine {
         e.linking = s.linking;
         e.unmet = s.unmet;
         for file in s.downloads {
-            let pieces = vec![None; file.pieces() as usize];
-            e.downloads.push(Download { file, pieces, asked: HashMap::new() });
+            e.downloads.push(Download { file, at: 0, fails: 0 });
         }
         for (id, c) in s.contacts {
             e.contacts.insert(

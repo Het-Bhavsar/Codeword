@@ -46,10 +46,10 @@ impl Web {
     fn new(people: &[&str]) -> Self {
         let clock = Arc::new(AtomicU64::new(T));
         let book: &'static Mutex<Book> = Box::leak(Default::default());
-        let (relay, names) = (tiny_http::Server::http("127.0.0.1:0").unwrap(), tiny_http::Server::http("127.0.0.1:0").unwrap());
-        let (r, n) = (format!("http://{}", relay.server_addr()), format!("http://{}", names.server_addr()));
+        let (relay, names) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let (r, n) = (format!("http://{}", relay.local_addr().unwrap()), format!("http://{}", names.server_addr()));
         let (a, b) = (clock.clone(), clock.clone());
-        std::thread::spawn(move || mesh_relay::serve(&relay, &Default::default(), || a.load(SeqCst)));
+        std::thread::spawn(move || mesh_relay::serve(relay, Default::default(), move || a.load(SeqCst), mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
         std::thread::spawn(move || codeword_directory::serve(&names, book, None, || b.load(SeqCst), None, &mesh_relay::Budget::new(u64::MAX)));
         let phones = people.iter().enumerate().map(|(i, p)| Phone { node: Node::create(p, [i as u8 + 1; 32]), disk: Default::default(), backup: vec![], events: vec![] });
         let mut w = Self { now: T, clock, phones: phones.collect(), relay: r, names: n, book, wire: vec![], sizes: vec![], is_down: false };

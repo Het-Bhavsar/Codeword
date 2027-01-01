@@ -30,16 +30,16 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// Starts a real relay on a free port. Its clock follows the test's.
 fn start_relay(w: &mut World) -> (Arc<Mutex<Store>>, Arc<AtomicU64>) {
     let server = tiny_server();
-    w.relay = Some(format!("http://{}", server.server_addr().to_ip().unwrap()));
+    w.relay = Some(format!("http://{}", server.local_addr().unwrap()));
     let store = Arc::new(Mutex::new(Store::default()));
     let clock = Arc::new(AtomicU64::new(w.now));
     let (s, c) = (store.clone(), clock.clone());
-    std::thread::spawn(move || mesh_relay::serve(&server, &s, || c.load(Ordering::SeqCst)));
+    std::thread::spawn(move || mesh_relay::serve(server, s, move || c.load(Ordering::SeqCst), mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
     (store, clock)
 }
 
-fn tiny_server() -> tiny_http::Server {
-    tiny_http::Server::http("127.0.0.1:0").unwrap()
+fn tiny_server() -> std::net::TcpListener {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap()
 }
 
 #[test]
@@ -323,14 +323,16 @@ fn photo_arrives_over_the_internet_intact() {
 }
 
 #[test]
-fn damaged_file_pieces_are_refused() {
-    let (file, pieces) = Attachment::encrypt("a", "b", &[9; 50_000]).unwrap();
-    assert_eq!(pieces.len(), 2);
-    assert_eq!(file.open(1, &pieces[1].1).unwrap(), [9; 50_000 - 32 * 1024]);
-    let mut bad = pieces[0].1.clone();
+fn damaged_files_are_refused() {
+    let (file, sealed) = Attachment::encrypt("a", "b", &[9; 50_000]).unwrap();
+    let piece = 32 * 1024 + 16;
+    assert_eq!(sealed.len(), 2 * piece);
+    assert_eq!(file.open(&sealed).unwrap(), [9; 50_000]);
+    let mut bad = sealed.clone();
     bad[100] ^= 1;
-    assert!(file.open(0, &bad).is_none());
-    assert!(file.open(0, &pieces[1].1).is_none(), "pieces cannot be reordered");
+    assert!(file.open(&bad).is_none());
+    assert!(file.open(&[&sealed[piece..], &sealed[..piece]].concat()).is_none(), "pieces cannot be reordered");
+    assert!(file.open(&sealed[..piece]).is_none(), "nothing can be cut off");
 }
 
 #[test]

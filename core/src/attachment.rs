@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PIECE: usize = 32 * 1024;
 pub const MAX_FILE: usize = 16 << 20;
+/// The most that `seal` gives.
+pub const MAX_SEALED: usize = MAX_FILE / PIECE * (PIECE + 16);
 pub type BlobId = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,7 +28,8 @@ fn nonce(i: u32) -> chacha20poly1305::Nonce {
 }
 
 impl Attachment {
-    pub fn encrypt(name: &str, mime: &str, data: &[u8]) -> Option<(Self, Vec<(BlobId, Vec<u8>)>)> {
+    /// The second part goes to the relay under `id`.
+    pub fn encrypt(name: &str, mime: &str, data: &[u8]) -> Option<(Self, Vec<u8>)> {
         if data.is_empty() || data.len() > MAX_FILE {
             return None;
         }
@@ -34,16 +37,17 @@ impl Attachment {
         OsRng.fill_bytes(&mut key);
         let a = Self { key, name: name.into(), mime: mime.into(), size: data.len() as u32 };
         let cipher = ChaCha20Poly1305::new(&key.into());
-        let pieces = data
+        let sealed = data
             .chunks(PIECE)
             .enumerate()
             .map(|(i, c)| {
                 let mut padded = c.to_vec();
                 padded.resize(PIECE, 0);
-                (a.blob_id(i as u32), cipher.encrypt(&nonce(i as u32), &padded[..]).expect("in-memory seal"))
+                cipher.encrypt(&nonce(i as u32), &padded[..]).expect("in-memory seal")
             })
-            .collect();
-        Some((a, pieces))
+            .collect::<Vec<_>>()
+            .concat();
+        Some((a, sealed))
     }
 
     pub fn pieces(&self) -> u32 {
@@ -54,13 +58,21 @@ impl Attachment {
         self.size > 0 && self.size as usize <= MAX_FILE
     }
 
-    /// Where a piece is stored. Unguessable without the key.
-    pub fn blob_id(&self, i: u32) -> BlobId {
-        mac(&self.key, &[b"piece", &i.to_be_bytes()])[..16].try_into().unwrap()
+    /// Where it is stored. Unguessable without the key.
+    pub fn id(&self) -> BlobId {
+        mac(&self.key, &[b"file"])[..16].try_into().unwrap()
     }
 
-    /// Checks and decrypts one piece.
-    pub fn open(&self, i: u32, sealed: &[u8]) -> Option<Vec<u8>> {
+    /// None if anything is missing, changed or out of order.
+    pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() != self.pieces() as usize * (PIECE + 16) {
+            return None;
+        }
+        let all: Option<Vec<_>> = sealed.chunks(PIECE + 16).enumerate().map(|(i, p)| self.open_piece(i as u32, p)).collect();
+        Some(all?.concat())
+    }
+
+    fn open_piece(&self, i: u32, sealed: &[u8]) -> Option<Vec<u8>> {
         let mut plain = ChaCha20Poly1305::new(&self.key.into()).decrypt(&nonce(i), sealed).ok()?;
         plain.truncate((self.size as usize).checked_sub(i as usize * PIECE)?.min(PIECE));
         Some(plain)

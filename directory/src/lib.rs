@@ -10,20 +10,20 @@
 
 use mesh_core::crypto::DAY_SECS;
 use mesh_core::names::{BAD, FULL, Id, LETTER_SECS, MAX_LETTER, NONE, OK, Put, TAKEN, Take, Work, letter_id, read_work};
-use mesh_relay::{Budget, Guard, caller, unhex};
+use mesh_relay::{Budget, Guard, REFUSED_WAIT, unhex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tiny_http::{Method, Request, Server};
+use tiny_http::{Method, Request, Response, Server};
 
 /// A name that is not renewed lapses. Phones renew theirs every month.
 pub const LAPSE: u64 = 365 * DAY_SECS;
 /// A freed name rests, so that nobody quietly gets requests meant for its last owner.
 pub const REST: u64 = 90 * DAY_SECS;
-const MAX_NAMES: usize = 100_000;
+const MAX_NAMES: usize = 500_000;
 const MAX_LETTERS: usize = 20;
 const MAX_ANSWERS: usize = 20_000;
 const MAX_WAITING: usize = 20_000;
@@ -195,6 +195,21 @@ fn store(book: &Mutex<Book>, file: &Path) {
 }
 
 /// Runs until the program ends. Without a file, everything stays in memory.
+/// The address of the caller. Behind a host's own front door it is in
+/// `header`, which must be one that the front door always overwrites.
+fn caller(req: &Request, header: Option<&str>) -> String {
+    let told = header.and_then(|h| req.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(h)));
+    match told {
+        Some(h) => h.value.as_str().chars().take(64).collect(),
+        None => req.remote_addr().map_or_else(String::new, |a| a.ip().to_string()),
+    }
+}
+
+fn respond(budget: &Budget, req: Request, code: u16, body: Vec<u8>) {
+    budget.count(body.len());
+    let _ = req.respond(Response::from_data(body).with_status_code(code));
+}
+
 pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
     let cleaned = AtomicU64::new(clock());
     // For each internet address. Many people can share one at a mobile carrier.
@@ -220,7 +235,8 @@ pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: 
                         [&all, &finds, &puts].into_iter().for_each(|g| g.lock().unwrap().clean(now));
                     }
                     if budget.is_spent(now) {
-                        budget.refuse(req);
+                        std::thread::sleep(REFUSED_WAIT);
+                        respond(budget, req, 503, vec![]);
                         continue;
                     }
                     let who = caller(&req, header);
@@ -231,7 +247,7 @@ pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: 
                     };
                     let ok = all.lock().unwrap().allows(&who, 0, now) && own.is_none_or(|g| g.lock().unwrap().allows(&who, 0, now));
                     let (code, body) = if ok { handle(&mut req, book, now).map_or((400, vec![]), |b| (200, b)) } else { (429, vec![]) };
-                    budget.respond(req, code, body);
+                    respond(budget, req, code, body);
                 }
             });
         }

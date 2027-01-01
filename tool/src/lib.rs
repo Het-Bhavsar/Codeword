@@ -69,6 +69,8 @@ impl Tool {
         };
         let shared = fs::read(dir.join("shared.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         let web = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
+        let mut node = node;
+        node.can_wait = false;
         Ok(Self { node, dir, shared, web, _lock: lock })
     }
 

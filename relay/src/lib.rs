@@ -1,173 +1,62 @@
-//! A mailbox relay. It stores encrypted packets and file pieces under random
-//! names for 72 hours, keeps everything in memory and logs nothing. It has no
-//! accounts and cannot tell who a mailbox belongs to. Callers' addresses are
-//! held in memory for up to an hour, only to slow down floods.
+//! A mailbox relay. It passes on encrypted packets and files under random names.
+//! A packet is deleted once its reader has it, a file once
+//! everyone it was for has it, and both after 72 hours at the latest. It has no
+//! accounts, logs nothing about anyone and cannot tell who a mailbox belongs
+//! to. Callers' addresses are held in memory for up to an hour, only to slow
+//! down floods.
 //!
 //! PUT  /m/{mailbox}   store a packet      GET /m/{mailbox}  list its packets
 //! POST /m             list the packets of several mailboxes
+//! POST /w             the same, but wait until there is something new
 //! POST /r             reveal a token      GET /r/{id}       fetch a token
-//! PUT  /b/{id}        store a file piece  GET /b/{id}       fetch a file piece
+//! POST /u/{id}        where to put a file of this size(4), for this many phones(1)
+//! GET  /l/{id}        where to fetch it
+//! POST /d             these files arrived
+//!
+//! Files go to a bucket, with addresses that work for an hour. Without a
+//! bucket they come here: PUT /f/{id}?for=2 and GET /f/{id}.
+//!
+//! A wait is phone(8) since(8) count(2), then that many mailboxes, then the
+//! packets whose tokens are wanted. Its answer is since(8), then packets as
+//! length(2) data, and tokens as 0(2) token(16).
 
-use mesh_core::attachment::PIECE;
-use mesh_core::crypto::{PacketId, Token, id_of};
+pub mod bucket;
+mod store;
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use bucket::Bucket;
+use mesh_core::attachment::MAX_SEALED;
 use mesh_core::engine::MAX_ASK;
-use mesh_core::satellite;
-use mesh_core::packet::{LIFETIME_HOURS, Packet, SIZES};
-use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
-use std::sync::{Arc, Mutex};
+use mesh_core::packet::SIZES;
+use std::collections::HashMap;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tiny_http::{Method, Request, Response, Server};
+pub use store::{Name, Store, hex, unhex};
 
-const MAX_PER_MAILBOX: usize = 200;
-const MAX_BYTES: usize = 256 << 20;
 /// What an answer costs on top of its contents, at most.
 const HEADERS: u64 = 400;
 /// How long a refused caller waits once the day's traffic is used up. Even
 /// saying no costs traffic, so a flood must not get many of them.
-const REFUSED_WAIT: Duration = Duration::from_secs(5);
-const WORKERS: usize = 16;
+pub const REFUSED_WAIT: Duration = Duration::from_secs(5);
+/// Mobile carriers forget quiet connections after a few minutes.
+pub const HOLD: Duration = Duration::from_secs(230);
 const MAX_ANSWER: usize = 2 << 20;
+/// Mailboxes, and packets on their way, of one phone.
+pub const MAX_WAIT_NAMES: usize = 4096;
 /// For each internet address. Whole neighbourhoods can share one behind a
-/// mobile carrier, so both are generous.
+/// mobile carrier, so all are generous.
 const BURST: f64 = 3000.0;
 const PER_SECOND: f64 = 20.0;
-const BYTES_PER_ADDRESS: usize = 64 << 20;
-const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
-type Name = [u8; 16];
-
-pub struct Store {
-    max_bytes: usize,
-    mail: HashMap<Name, BTreeMap<PacketId, (Vec<u8>, u64)>>,
-    at: HashMap<PacketId, Name>,
-    tokens: HashMap<PacketId, (Token, u64)>,
-    blobs: HashMap<Name, (Vec<u8>, u64)>,
-    bytes: usize,
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Self::new(MAX_BYTES)
-    }
-}
-
-impl Store {
-    /// Holds at most this many bytes of packets and file pieces.
-    pub fn new(max_bytes: usize) -> Self {
-        Self { max_bytes, mail: HashMap::new(), at: HashMap::new(), tokens: HashMap::new(), blobs: HashMap::new(), bytes: 0 }
-    }
-
-    pub fn put(&mut self, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
-        let Some(id) = Packet::parse(&raw, now).map(|p| p.id()) else { return false };
-        if self.tokens.contains_key(&id) || self.at.contains_key(&id) {
-            return true;
-        }
-        let used = self.mail.get(&mailbox).map_or(0, BTreeMap::len);
-        if used >= MAX_PER_MAILBOX || self.bytes + raw.len() > self.max_bytes {
-            return false;
-        }
-        self.bytes += raw.len();
-        self.at.insert(id, mailbox);
-        self.mail.entry(mailbox).or_default().insert(id, (raw, now));
-        true
-    }
-
-    pub fn list(&self, mailbox: &Name) -> Vec<&[u8]> {
-        self.mail.get(mailbox).into_iter().flat_map(BTreeMap::values).map(|(r, _)| &r[..]).collect()
-    }
-
-    /// Deletes the packet. Only its recipient can know the token.
-    pub fn release(&mut self, token: Token, now: u64) {
-        let id = id_of(&token);
-        if self.take(&id) {
-            self.tokens.insert(id, (token, now));
-        }
-    }
-
-    fn take(&mut self, id: &PacketId) -> bool {
-        let Some(mailbox) = self.at.remove(id) else { return false };
-        let packets = self.mail.get_mut(&mailbox).expect("indexed");
-        self.bytes -= packets.remove(id).expect("indexed").0.len();
-        if packets.is_empty() {
-            self.mail.remove(&mailbox);
-        }
-        true
-    }
-
-    pub fn token(&self, id: &PacketId) -> Option<Token> {
-        self.tokens.get(id).map(|t| t.0)
-    }
-
-    /// A frame that came down from a satellite modem through its operator.
-    pub fn satellite(&mut self, frame: &[u8], now: u64) -> bool {
-        match satellite::read_frame(frame) {
-            Some(satellite::Frame::Packet { mailbox, raw }) => self.put(mailbox, raw, now),
-            Some(satellite::Frame::Release(t)) => {
-                self.release(t, now);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn put_blob(&mut self, id: Name, data: Vec<u8>, now: u64) -> bool {
-        if data.len() != PIECE + 16 || self.bytes + data.len() > self.max_bytes || self.blobs.contains_key(&id) {
-            return false;
-        }
-        self.bytes += data.len();
-        self.blobs.insert(id, (data, now));
-        true
-    }
-
-    pub fn blob(&self, id: &Name) -> Option<&[u8]> {
-        self.blobs.get(id).map(|b| &b.0[..])
-    }
-
-    pub fn clean(&mut self, now: u64) {
-        let old: Vec<PacketId> = self
-            .mail
-            .values()
-            .flatten()
-            .filter(|(_, (_, t))| t + LIFETIME <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in old {
-            self.take(&id);
-        }
-        self.tokens.retain(|_, (_, t)| *t + LIFETIME > now);
-        let bytes = &mut self.bytes;
-        self.blobs.retain(|_, (d, t)| {
-            let keep = *t + LIFETIME > now;
-            if !keep {
-                *bytes -= d.len();
-            }
-            keep
-        });
-    }
-
-    /// Everything the operator could read, for tests.
-    pub fn everything(&self) -> Vec<u8> {
-        let mut all: Vec<u8> = self.mail.iter().flat_map(|(m, ps)| [&m[..], &ps.values().flat_map(|p| p.0.clone()).collect::<Vec<_>>()].concat()).collect();
-        all.extend(self.blobs.iter().flat_map(|(id, b)| [&id[..], &b.0].concat()));
-        all
-    }
-}
-
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn unhex(s: &str) -> Option<Name> {
-    if s.len() != 32 || !s.is_ascii() {
-        return None;
-    }
-    let mut out = Name::default();
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
+const WAITS_PER_ADDRESS: usize = 5000;
+const BYTES_PER_ADDRESS: usize = 256 << 20;
+/// A caller who sends slowly on purpose is cut off.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Outgoing traffic costs money, so there is only so much a day. A restart
 /// starts the day again.
@@ -194,15 +83,8 @@ impl Budget {
         self.sent.load(Ordering::SeqCst) >= self.max
     }
 
-    /// Answers, and counts it.
-    pub fn respond(&self, req: Request, code: u16, body: Vec<u8>) {
-        self.sent.fetch_add(body.len() as u64 + HEADERS, Ordering::SeqCst);
-        let _ = req.respond(Response::from_data(body).with_status_code(code));
-    }
-
-    pub fn refuse(&self, req: Request) {
-        std::thread::sleep(REFUSED_WAIT);
-        self.respond(req, 503, vec![]);
+    pub fn count(&self, body: usize) {
+        self.sent.fetch_add(body as u64 + HEADERS, Ordering::SeqCst);
     }
 }
 
@@ -247,93 +129,231 @@ impl Guard {
     }
 }
 
-/// The address of the caller. Behind a host's own front door it is in
-/// `header`, which must be one that the front door always overwrites.
-pub fn caller(req: &Request, header: Option<&str>) -> String {
-    let told = header.and_then(|h| req.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(h)));
-    match told {
-        Some(h) => h.value.as_str().chars().take(64).collect(),
-        None => req.remote_addr().map_or_else(String::new, |a| a.ip().to_string()),
+pub struct Options {
+    /// Behind a host's own front door, the header with the caller's address.
+    /// It must be one that the front door always overwrites.
+    pub header: Option<String>,
+    pub budget: Budget,
+    pub hold: Duration,
+    pub bucket: Option<Bucket>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None }
     }
 }
 
-pub fn serve(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync) {
-    serve_behind(server, store, clock, None, &Budget::new(u64::MAX));
+struct Relay<C> {
+    store: Arc<Mutex<Store>>,
+    guard: Mutex<Guard>,
+    waits: Mutex<HashMap<String, usize>>,
+    clock: C,
+    options: Options,
 }
 
-pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
-    let cleaned = AtomicU64::new(clock());
-    let guard = Mutex::new(Guard::new(BURST, PER_SECOND));
-    std::thread::scope(|s| {
-        for _ in 0..WORKERS {
-            s.spawn(|| {
-                // One slow caller holds up one worker, not everybody.
-                for mut req in server.incoming_requests() {
-                    let now = clock();
-                    let last = cleaned.load(Ordering::SeqCst);
-                    if now >= last + 600 && cleaned.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                        store.lock().unwrap().clean(now);
-                        guard.lock().unwrap().clean(now);
-                    }
-                    if budget.is_spent(now) {
-                        budget.refuse(req);
-                        continue;
-                    }
-                    let upload = req.body_length().unwrap_or(0);
-                    let allowed = guard.lock().unwrap().allows(&caller(&req, header), upload, now);
-                    let (code, body) = if allowed { handle(&mut req, store, now).unwrap_or((400, vec![])) } else { (429, vec![]) };
-                    budget.respond(req, code, body);
+/// Runs until the process ends.
+pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Send + Sync + 'static, options: Options) {
+    let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), clock, options });
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("cannot start threads");
+    runtime.block_on(async move {
+        listener.set_nonblocking(true).expect("a fresh socket");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("a listening socket");
+        let r = relay.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let now = (r.clock)();
+                {
+                    let mut s = r.store.lock().unwrap();
+                    s.clean(now);
+                    r.empty_bucket(&mut s, now);
                 }
+                r.guard.lock().unwrap().clean(now);
+            }
+        });
+        loop {
+            let Ok((stream, from)) = listener.accept().await else {
+                // Out of sockets. Some will be free again soon.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let _ = stream.set_nodelay(true);
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    let relay = relay.clone();
+                    async move { Ok::<_, std::convert::Infallible>(relay.answer(req, from.ip().to_string()).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(PATIENCE)
+                    .max_buf_size(16 << 10)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
             });
         }
     });
 }
 
-fn handle(req: &mut Request, store: &Mutex<Store>, now: u64) -> Option<(u16, Vec<u8>)> {
-    let limit = (PIECE + 16).max(SIZES[SIZES.len() - 1]) as u64 + 1;
-    // Chunked uploads hide their size from the limits.
-    if req.method() == &Method::Put && req.body_length().is_none_or(|n| n as u64 >= limit) {
-        return None;
+impl<C: Fn() -> u64> Relay<C> {
+    async fn answer(&self, req: Request<Incoming>, from: String) -> Response<Full<Bytes>> {
+        let now = (self.clock)();
+        let who = self.options.header.as_ref().and_then(|h| req.headers().get(h)).and_then(|v| v.to_str().ok());
+        let who = who.map_or(from, |w| w.chars().take(64).collect());
+        let (code, body) = if self.options.budget.is_spent(now) {
+            tokio::time::sleep(REFUSED_WAIT).await;
+            (503, vec![])
+        } else {
+            self.handle(req, &who, now).await.unwrap_or((400, vec![]))
+        };
+        self.options.budget.count(body.len());
+        let mut r = Response::new(Full::new(Bytes::from(body)));
+        *r.status_mut() = hyper::StatusCode::from_u16(code).expect("one of ours");
+        r
     }
-    let mut body = vec![];
-    req.as_reader().take(limit).read_to_end(&mut body).ok()?;
-    let url = req.url().to_string();
-    if url == "/" {
-        return Some((200, b"Codeword test relay. It cannot read what it carries.".to_vec()));
-    }
-    let mut parts = url.trim_start_matches('/').split('/');
-    let (kind, name) = (parts.next()?, parts.next().unwrap_or(""));
-    let mut s = store.lock().unwrap();
-    let stored = |ok| Some((if ok { 200 } else { 403 }, vec![]));
-    match (req.method(), kind) {
-        (Method::Put, "m") => stored(s.put(unhex(name)?, body, now)),
-        (Method::Get, "m") => {
-            let packets = s.list(&unhex(name)?);
-            let framed = packets.iter().flat_map(|p| [&(p.len() as u16).to_be_bytes()[..], p].concat());
-            Some((200, framed.collect()))
+
+    async fn handle(&self, req: Request<Incoming>, who: &str, now: u64) -> Option<(u16, Vec<u8>)> {
+        let (method, url) = (req.method().clone(), req.uri().clone());
+        let upload = req.headers().get("content-length").and_then(|n| n.to_str().ok()?.parse::<usize>().ok());
+        let is_file = url.path().starts_with("/f/");
+        let limit = if is_file { MAX_SEALED } else { SIZES[SIZES.len() - 1].max(18 + 16 * MAX_WAIT_NAMES) };
+        // Chunked uploads hide their size from the limits.
+        if method == Method::PUT && upload.is_none_or(|n| n > limit) {
+            return None;
         }
-        // Several mailboxes in one request. What does not fit comes next time,
-        // because phones release what they have read.
-        (Method::Post, "m") if body.len() % 16 == 0 && body.len() <= 16 * MAX_ASK => {
-            let mut out = vec![];
-            for p in body.chunks_exact(16).flat_map(|m| s.list(m.try_into().expect("16 bytes"))) {
-                if out.len() + p.len() + 2 > MAX_ANSWER {
-                    break;
-                }
-                out.extend((p.len() as u16).to_be_bytes());
-                out.extend(p);
+        if !self.guard.lock().unwrap().allows(who, upload.unwrap_or(0), now) {
+            return Some((429, vec![]));
+        }
+        let read = Limited::new(req.into_body(), limit).collect();
+        let body = tokio::time::timeout(PATIENCE, read).await.ok()?.ok()?.to_bytes();
+        let mut parts = url.path().trim_start_matches('/').split('/');
+        let (kind, name) = (parts.next()?, parts.next().unwrap_or(""));
+        if (&method, kind) == (&Method::POST, "w") {
+            return self.wait(&body, who).await;
+        }
+        let mut s = self.store.lock().unwrap();
+        let stored = |ok| Some((if ok { 200 } else { 403 }, vec![]));
+        match (&method, kind) {
+            (_, "") => Some((200, b"Codeword relay. It cannot read what it carries.".to_vec())),
+            (&Method::PUT, "m") => stored(s.put(unhex(name)?, body.to_vec(), now)),
+            (&Method::GET, "m") => Some((200, framed(s.list(&unhex(name)?)))),
+            (&Method::POST, "m") if body.len() % 16 == 0 && body.len() <= 16 * MAX_ASK => {
+                Some((200, framed(names(&body).iter().flat_map(|m| s.list(m)).collect())))
             }
-            Some((200, out))
+            (&Method::POST, "r") => {
+                s.release(body[..].try_into().ok()?, now);
+                Some((200, vec![]))
+            }
+            (&Method::GET, "r") => Some(s.token(&unhex(name)?).map_or((404, vec![]), |t| (200, t.to_vec()))),
+            (&Method::POST, "u") => {
+                let (id, size) = (unhex(name)?, u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize);
+                let &[left] = body.get(4..)? else { return None };
+                let Some(b) = &self.options.bucket else { return Some((200, format!("/f/{name}?for={left}").into_bytes())) };
+                if !self.guard.lock().unwrap().allows(who, size, now) {
+                    return Some((429, vec![]));
+                }
+                Some(if s.expect_file(id, size, left, now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
+            }
+            (&Method::GET, "l") => Some(match (s.is_in_bucket(&unhex(name)?), &self.options.bucket) {
+                (Some(true), Some(b)) => (200, b.download(name, now).into_bytes()),
+                (Some(false), _) => (200, format!("/f/{name}").into_bytes()),
+                _ => (404, vec![]),
+            }),
+            (&Method::PUT, "f") => {
+                let left = url.query().and_then(|q| q.strip_prefix("for=")).map_or(Some(0), |n| n.parse().ok())?;
+                // Said twice if the first answer got lost.
+                let id = unhex(name)?;
+                stored(s.is_in_bucket(&id) == Some(false) || s.put_file(id, body.to_vec(), left, now))
+            }
+            (&Method::GET, "f") => Some(s.file(&unhex(name)?).map_or((404, vec![]), |d| (200, d))),
+            (&Method::POST, "d") if body.len() % 16 == 0 => {
+                for id in names(&body) {
+                    s.done(&id, now);
+                }
+                self.empty_bucket(&mut s, now);
+                Some((200, vec![]))
+            }
+            _ => None,
         }
-        (Method::Post, "r") => {
-            s.release(body.try_into().ok()?, now);
-            Some((200, vec![]))
-        }
-        (Method::Get, "r") => Some(s.token(&unhex(name)?).map_or((404, vec![]), |t| (200, t.to_vec()))),
-        (Method::Put, "b") => stored(s.put_blob(unhex(name)?, body, now)),
-        (Method::Get, "b") => Some(s.blob(&unhex(name)?).map_or((404, vec![]), |d| (200, d.to_vec()))),
-        _ => None,
     }
+
+    fn empty_bucket(&self, s: &mut Store, now: u64) {
+        for id in s.take_gone() {
+            if let Some(b) = &self.options.bucket {
+                b.delete(&hex(&id), now);
+            }
+        }
+    }
+
+    async fn wait(&self, body: &[u8], who: &str) -> Option<(u16, Vec<u8>)> {
+        let (phone, rest) = body.split_first_chunk::<8>()?;
+        let (since, rest) = rest.split_first_chunk::<8>()?;
+        let (count, rest) = rest.split_first_chunk::<2>()?;
+        let (since, count) = (u64::from_be_bytes(*since), u16::from_be_bytes(*count) as usize);
+        if rest.len() % 16 != 0 || count > rest.len() / 16 {
+            return None;
+        }
+        let all = names(rest);
+        let (mailboxes, ids) = all.split_at(count);
+        {
+            let mut w = self.waits.lock().unwrap();
+            let n = w.entry(who.into()).or_default();
+            if *n >= WAITS_PER_ADDRESS {
+                return Some((429, vec![]));
+            }
+            *n += 1;
+        }
+        let (wait, bell) = {
+            let mut s = self.store.lock().unwrap();
+            s.wait(*phone, all)
+        };
+        // Also runs when the phone hangs up.
+        let _end = End(|| {
+            self.store.lock().unwrap().stop_waiting(*phone, wait, all);
+            let mut w = self.waits.lock().unwrap();
+            if let Some(n) = w.get_mut(who) {
+                *n -= 1;
+                if *n == 0 {
+                    w.remove(who);
+                }
+            }
+        });
+        let look = || self.store.lock().unwrap().news(since, mailboxes, ids);
+        let news = match look() {
+            Some(n) => Some(n),
+            None => {
+                let _ = tokio::time::timeout(self.options.hold, bell.notified()).await;
+                look()
+            }
+        };
+        Some((200, news.unwrap_or_else(|| since.to_be_bytes().to_vec())))
+    }
+}
+
+struct End<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for End<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+fn names(b: &[u8]) -> &[Name] {
+    b.as_chunks().0
+}
+
+/// What does not fit comes next time, because phones release what they have read.
+fn framed(packets: Vec<&[u8]>) -> Vec<u8> {
+    let mut out = vec![];
+    for p in packets {
+        if out.len() + p.len() + 2 > MAX_ANSWER {
+            break;
+        }
+        out.extend((p.len() as u16).to_be_bytes());
+        out.extend(p);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -350,15 +370,50 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_ends_when_something_comes_and_when_the_phone_hangs_up() {
+        use std::io::{Read, Write};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = server.local_addr().unwrap();
+        let store: Arc<Mutex<Store>> = Arc::default();
+        let s = store.clone();
+        std::thread::spawn(move || serve(server, s, || 1_800_000_000, Options::default()));
+        let ask = |phone: u8| {
+            let mut c = std::net::TcpStream::connect(url).unwrap();
+            let body = [&[phone; 8][..], &[0; 8], &[0, 1], &[7; 16]].concat();
+            c.write_all(&[format!("POST /w HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(), &body].concat()).unwrap();
+            c
+        };
+        let until = |n| {
+            let from = std::time::Instant::now();
+            while store.lock().unwrap().waiting() != n {
+                assert!(from.elapsed() < Duration::from_secs(5), "{} wait", store.lock().unwrap().waiting());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (mut a, b) = (ask(1), ask(2));
+        until(2);
+        drop(b);
+        until(1);
+        let mut raw = vec![1, 0];
+        raw.extend((1_800_000_000u32 / 3600 + 70).to_be_bytes());
+        raw.resize(192, 3);
+        assert!(store.lock().unwrap().put([7; 16], raw.clone(), 1_800_000_000));
+        let mut got = vec![];
+        a.read_to_end(&mut got).unwrap();
+        assert!(got.ends_with(&raw));
+        until(0);
+    }
+
+    #[test]
     fn traffic_stops_for_the_day_when_it_is_used_up() {
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let url = format!("{}", server.server_addr());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = server.local_addr().unwrap();
         let clock = Arc::new(AtomicU64::new(86400 * 20_000));
         let c = clock.clone();
-        std::thread::spawn(move || serve_behind(&server, &Default::default(), || c.load(Ordering::SeqCst), None, &Budget::new(1000)));
+        std::thread::spawn(move || serve(server, Default::default(), move || c.load(Ordering::SeqCst), Options { budget: Budget::new(1000), ..Default::default() }));
         let get = || {
-            use std::io::Write;
-            let mut s = std::net::TcpStream::connect(&url).unwrap();
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(url).unwrap();
             s.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
@@ -372,10 +427,9 @@ mod tests {
     #[test]
     fn one_address_cannot_fill_the_store() {
         let mut g = Guard::new(BURST, PER_SECOND);
-        let piece = PIECE + 16;
-        let passed = (0..2500).filter(|_| g.allows("a", piece, 100)).count();
-        assert_eq!(passed, BYTES_PER_ADDRESS / piece);
-        assert!(g.allows("a", piece, 3700), "an hour later it can again");
+        let passed = (0..100).filter(|_| g.allows("a", MAX_SEALED, 100)).count();
+        assert_eq!(passed, BYTES_PER_ADDRESS / MAX_SEALED);
+        assert!(g.allows("a", MAX_SEALED, 3700), "an hour later it can again");
         g.clean(9000);
         assert!(g.callers.is_empty(), "addresses are forgotten");
     }

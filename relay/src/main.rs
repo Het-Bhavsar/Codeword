@@ -1,17 +1,33 @@
 use std::env::{args, var};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `mesh-relay [address]`. Hosts set PORT, and ADDRESS_HEADER names the header
-/// in which their front door puts the caller's address. To cap what it costs,
-/// STORE_MB is how much it holds and DAILY_MB how much it sends each day.
+/// in which their front door puts the caller's address. DATA_DIR keeps waiting
+/// messages through a restart. DAILY_MB caps how much it sends each day, and
+/// STORE_MB how much it holds. With BUCKET and its keys, files go to that bucket,
+/// BUCKET_MB at most.
 fn main() {
     let addr = args().nth(1).or_else(|| var("PORT").ok().map(|p| format!("0.0.0.0:{p}"))).unwrap_or_else(|| "127.0.0.1:8787".into());
-    let server = tiny_http::Server::http(&addr).expect("cannot listen on that address");
-    println!("relay listening on {addr}");
     let clock = || SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before 1970").as_secs();
-    let header = var("ADDRESS_HEADER").ok();
-    let budget = mesh_relay::Budget::read(var("DAILY_MB").ok());
-    let store = var("STORE_MB").map_or_else(|_| Default::default(), |m| mesh_relay::Store::new(m.parse::<usize>().expect("STORE_MB is not a number") << 20));
-    mesh_relay::serve_behind(&server, &Arc::new(Mutex::new(store)), clock, header.as_deref(), &budget);
+    let max = var("STORE_MB").map_or(256, |m| m.parse::<usize>().expect("STORE_MB is not a number")) << 20;
+    let mut store = match var("DATA_DIR") {
+        Ok(d) => mesh_relay::Store::open(d.as_ref(), max, clock()).expect("cannot use DATA_DIR"),
+        Err(_) => mesh_relay::Store::new(max),
+    };
+    store.max_bucket = var("BUCKET_MB").map_or(1024, |m| m.parse::<usize>().expect("BUCKET_MB is not a number")) << 20;
+    let bucket = mesh_relay::bucket::Bucket::read(|k| var(k).ok().filter(|v| !v.is_empty()));
+    if let Some(b) = &bucket {
+        println!("files go to the bucket, and expire there: {}", b.expire_after(4, clock()));
+    }
+    let listener = TcpListener::bind(&addr).expect("cannot listen on that address");
+    println!("relay listening on {addr}");
+    let options = mesh_relay::Options {
+        header: var("ADDRESS_HEADER").ok(),
+        budget: mesh_relay::Budget::read(var("DAILY_MB").ok()),
+        bucket,
+        ..Default::default()
+    };
+    mesh_relay::serve(listener, Arc::new(Mutex::new(store)), clock, options);
 }

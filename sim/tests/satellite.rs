@@ -216,10 +216,10 @@ fn the_app_can_say_beforehand_whether_a_text_fits() {
 #[test]
 fn carrier_satellite_sends_short_texts_and_holds_back_the_rest() {
     let store = Arc::new(Mutex::new(Store::default()));
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", server.server_addr());
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
     let s = store.clone();
-    std::thread::spawn(move || mesh_relay::serve(&server, &s, || mesh_sim::START + 1000));
+    std::thread::spawn(move || mesh_relay::serve(server, s, || mesh_sim::START + 1000, mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
     let (mut w, ben, _) = apart();
     w.relay = Some(url);
     w.phones[0].online = true;

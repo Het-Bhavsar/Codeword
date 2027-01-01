@@ -122,7 +122,7 @@ impl World {
         };
         self.internet_bytes[i] += match &job {
             Net::Post { raw, .. } => raw.len(),
-            Net::PutBlob { data, .. } => data.len(),
+            Net::Upload { size, .. } => *size,
             _ => 0,
         };
         let mut events = vec![];
@@ -153,16 +153,18 @@ impl World {
             Net::Release { token } => {
                 let _ = ureq::post(format!("{url}/r")).send(&token[..]);
             }
-            Net::PutBlob { id, data } => {
-                if ureq::put(format!("{url}/b/{}", hex(&id))).send(&data[..]).is_err() {
-                    e.on_blob_failed(id);
+            Net::Upload { id, readers, .. } => {
+                let data = e.upload_data(&id).expect("just asked for").clone();
+                if ureq::put(format!("{url}/f/{}?for={readers}", hex(&id))).send(&data[..]).is_ok() {
+                    e.on_uploaded(&id);
+                } else {
+                    e.on_upload_failed(&id, now);
                 }
             }
-            Net::GetBlob { id } => {
-                if let Some(d) = get(format!("/b/{}", hex(&id))) {
-                    events.extend(e.on_blob_fetched(id, &d));
-                }
-            }
+            Net::Download { id } => match get(format!("/f/{}", hex(&id))) {
+                Some(d) => events.extend(e.on_downloaded(&id, &d, now)),
+                None => e.on_download_failed(&id, now),
+            },
         }
         self.phones[i].events.extend(events);
         self.deliver(i, out);

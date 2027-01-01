@@ -98,6 +98,10 @@ impl Node {
             actions.extend(self.save(now));
         }
         actions.extend(self.finish(out, vec![], now));
+        if self.can_wait && matches!(cmd, "send" | "send_file" | "react" | "edit" | "delete") {
+            // Off it goes, without waiting for the next tick.
+            actions.extend(self.exchange(now));
+        }
         actions.push(reply(result));
         actions
     }

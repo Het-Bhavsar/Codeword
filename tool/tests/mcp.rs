@@ -59,9 +59,9 @@ impl Phone {
 
 #[test]
 fn a_tool_reads_what_is_shared_and_writes_only_to_its_owner() {
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let relay = format!("http://{}", server.server_addr());
-    std::thread::spawn(move || mesh_relay::serve(&server, &Default::default(), now));
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || mesh_relay::serve(server, Default::default(), now, mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
     let dir = std::env::temp_dir().join(format!("codeword-mcp-{}", std::process::id()));
     let mut phone = Phone { node: Node::create("Asha", [7; 32]), texts: vec![], ahead: 0 };
     phone.cmd(json!({"cmd": "set_relay", "url": relay}));

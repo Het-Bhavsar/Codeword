@@ -1,0 +1,543 @@
+//! What the relay holds. Packets stay in memory. Files go to a bucket,
+//! or else to disk if there is one. Every change is also written to a log, so a restart loses
+//! nothing. All of it was encrypted on the phones.
+
+use mesh_core::attachment::{MAX_SEALED, PIECE};
+use mesh_core::crypto::{PacketId, Token, id_of};
+use mesh_core::packet::{LIFETIME_HOURS, Packet};
+use mesh_core::satellite;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+const MAX_PER_MAILBOX: usize = 200;
+const MAX_BYTES: usize = 256 << 20;
+const MAX_ANSWER: usize = 2 << 20;
+const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
+/// The log is written afresh once it is this much bigger than what it describes.
+const SLACK: u64 = 32 << 20;
+pub type Name = [u8; 16];
+
+struct Mail {
+    raw: Vec<u8>,
+    at: u64,
+    seq: u64,
+}
+
+enum Place {
+    Memory(Vec<u8>),
+    Disk,
+    Bucket,
+}
+
+struct StoredFile {
+    place: Place,
+    size: usize,
+    at: u64,
+    /// How many more phones will fetch it. 0 if the sender did not say.
+    left: u8,
+}
+
+impl StoredFile {
+    /// For the log. None if it is only in memory.
+    fn entry(&self, id: &Name) -> Option<Vec<u8>> {
+        let place = match self.place {
+            Place::Memory(_) => return None,
+            Place::Disk => 0,
+            Place::Bucket => 1,
+        };
+        Some([&id[..], &(self.size as u32).to_be_bytes(), &[self.left, place]].concat())
+    }
+}
+
+fn is_file_size(n: usize) -> bool {
+    n > 0 && n <= MAX_SEALED && n % (PIECE + 16) == 0
+}
+
+struct Disk {
+    dir: PathBuf,
+    log: File,
+    written: u64,
+}
+
+pub struct Store {
+    max_bytes: usize,
+    mail: HashMap<Name, BTreeMap<PacketId, Mail>>,
+    at: HashMap<PacketId, Name>,
+    tokens: HashMap<PacketId, (Token, u64)>,
+    files: HashMap<Name, StoredFile>,
+    bytes: usize,
+    pub max_bucket: usize,
+    in_bucket: usize,
+    gone: Vec<Name>,
+    /// Goes up with each packet, also across restarts.
+    seq: u64,
+    disk: Option<Disk>,
+    /// Who waits for which mailbox or token.
+    waits: BTreeSet<(Name, u64)>,
+    waiters: HashMap<u64, Arc<Notify>>,
+    /// The newest wait of each phone. It replaces the one before.
+    newest: HashMap<[u8; 8], u64>,
+    next_wait: u64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new(MAX_BYTES)
+    }
+}
+
+impl Store {
+    /// Holds at most this many bytes of packets and files, in memory only.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            mail: HashMap::new(),
+            at: HashMap::new(),
+            tokens: HashMap::new(),
+            files: HashMap::new(),
+            bytes: 0,
+            max_bucket: MAX_BYTES,
+            in_bucket: 0,
+            gone: vec![],
+            seq: 0,
+            disk: None,
+            waits: BTreeSet::new(),
+            waiters: HashMap::new(),
+            newest: HashMap::new(),
+            next_wait: 0,
+        }
+    }
+
+    /// Keeps everything in `dir` too, and reads back what is there.
+    pub fn open(dir: &Path, max_bytes: usize, now: u64) -> io::Result<Self> {
+        std::fs::create_dir_all(dir.join("files"))?;
+        let mut s = Self::new(max_bytes);
+        // Above every number given out before the restart.
+        s.seq = now * 1_000_000;
+        let path = dir.join("log");
+        let old = std::fs::read(&path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(vec![]) } else { Err(e) })?;
+        let mut rest = &old[..];
+        // A crash can leave half an entry at the end.
+        while let Some((op, at, data, more)) = entry(rest) {
+            match op {
+                b'P' if data.len() > 16 => s.insert(data[..16].try_into().expect("16 bytes"), data[16..].to_vec(), at),
+                b'R' => {
+                    if let Ok(token) = data.try_into() {
+                        s.take(&id_of(&token));
+                        s.tokens.insert(id_of(&token), (token, at));
+                    }
+                }
+                b'F' if data.len() == 22 => {
+                    let id: Name = data[..16].try_into().expect("16 bytes");
+                    let size = u32::from_be_bytes(data[16..20].try_into().expect("4 bytes")) as usize;
+                    let place = if data[21] == 1 { Place::Bucket } else { Place::Disk };
+                    if let Some(f) = s.files.get_mut(&id) {
+                        f.left = data[20];
+                    } else if matches!(place, Place::Bucket) || dir.join("files").join(hex(&id)).exists() {
+                        s.add_file(id, StoredFile { place, size, at, left: data[20] });
+                    }
+                }
+                b'D' => {
+                    if let Ok(id) = data.try_into() {
+                        s.forget_file(&id);
+                    }
+                }
+                _ => {}
+            }
+            rest = more;
+        }
+        let log = OpenOptions::new().create(true).append(true).open(&path)?;
+        s.disk = Some(Disk { dir: dir.into(), log, written: u64::MAX / 2 });
+        s.clean(now);
+        // Files that the log no longer knows.
+        for f in std::fs::read_dir(dir.join("files"))? {
+            let f = f?;
+            if f.file_name().to_str().and_then(unhex).is_none_or(|id| !s.files.contains_key(&id)) {
+                std::fs::remove_file(f.path())?;
+            }
+        }
+        Ok(s)
+    }
+
+    fn note(&mut self, op: u8, now: u64, parts: &[&[u8]]) {
+        let Some(d) = &mut self.disk else { return };
+        let e = pack(op, now, parts);
+        d.written += e.len() as u64;
+        // With a full disk it still works, until the next restart.
+        if let Err(e) = d.log.write_all(&e) {
+            eprintln!("cannot write the log: {}", e.kind());
+        }
+    }
+
+    /// Writes the log afresh, without what is gone.
+    fn compact(&mut self) -> io::Result<()> {
+        let Some(dir) = self.disk.as_ref().map(|d| d.dir.clone()) else { return Ok(()) };
+        let new = dir.join("log.new");
+        let mut out = io::BufWriter::new(File::create(&new)?);
+        for (mailbox, packets) in &self.mail {
+            for m in packets.values() {
+                out.write_all(&pack(b'P', m.at, &[mailbox, &m.raw]))?;
+            }
+        }
+        for (token, at) in self.tokens.values() {
+            out.write_all(&pack(b'R', *at, &[token]))?;
+        }
+        for (id, f) in &self.files {
+            if let Some(e) = f.entry(id) {
+                out.write_all(&pack(b'F', f.at, &[&e]))?;
+            }
+        }
+        let f = out.into_inner()?;
+        f.sync_all()?;
+        let written = f.metadata()?.len();
+        std::fs::rename(&new, dir.join("log"))?;
+        let log = OpenOptions::new().append(true).open(dir.join("log"))?;
+        self.disk = Some(Disk { dir, log, written });
+        Ok(())
+    }
+
+    pub fn put(&mut self, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
+        let Some(id) = Packet::parse(&raw, now).map(|p| p.id()) else { return false };
+        if self.tokens.contains_key(&id) || self.at.contains_key(&id) {
+            return true;
+        }
+        let used = self.mail.get(&mailbox).map_or(0, BTreeMap::len);
+        if used >= MAX_PER_MAILBOX || self.bytes + raw.len() > self.max_bytes {
+            return false;
+        }
+        self.note(b'P', now, &[&mailbox, &raw]);
+        self.insert(mailbox, raw, now);
+        self.wake(&mailbox);
+        true
+    }
+
+    fn insert(&mut self, mailbox: Name, raw: Vec<u8>, at: u64) {
+        let id: PacketId = raw[6..22].try_into().expect("checked before it was stored");
+        self.seq += 1;
+        self.bytes += raw.len();
+        self.at.insert(id, mailbox);
+        self.mail.entry(mailbox).or_default().insert(id, Mail { raw, at, seq: self.seq });
+    }
+
+    pub fn list(&self, mailbox: &Name) -> Vec<&[u8]> {
+        self.mail.get(mailbox).into_iter().flat_map(BTreeMap::values).map(|m| &m.raw[..]).collect()
+    }
+
+    /// Deletes the packet. Only its recipient can know the token.
+    pub fn release(&mut self, token: Token, now: u64) {
+        let id = id_of(&token);
+        if self.take(&id) {
+            self.note(b'R', now, &[&token]);
+            self.tokens.insert(id, (token, now));
+            self.wake(&id);
+        }
+    }
+
+    fn take(&mut self, id: &PacketId) -> bool {
+        let Some(mailbox) = self.at.remove(id) else { return false };
+        let packets = self.mail.get_mut(&mailbox).expect("indexed");
+        self.bytes -= packets.remove(id).expect("indexed").raw.len();
+        if packets.is_empty() {
+            self.mail.remove(&mailbox);
+        }
+        true
+    }
+
+    pub fn token(&self, id: &PacketId) -> Option<Token> {
+        self.tokens.get(id).map(|t| t.0)
+    }
+
+    /// A frame that came down from a satellite modem through its operator.
+    pub fn satellite(&mut self, frame: &[u8], now: u64) -> bool {
+        match satellite::read_frame(frame) {
+            Some(satellite::Frame::Packet { mailbox, raw }) => self.put(mailbox, raw, now),
+            Some(satellite::Frame::Release(t)) => {
+                self.release(t, now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // ---- Files, which only pass through ----
+
+    /// `left` phones will fetch it. After the last one it is deleted.
+    pub fn put_file(&mut self, id: Name, data: Vec<u8>, left: u8, now: u64) -> bool {
+        if !is_file_size(data.len()) || self.bytes + data.len() > self.max_bytes || self.files.contains_key(&id) {
+            return false;
+        }
+        let size = data.len();
+        let place = match &self.disk {
+            Some(d) if std::fs::write(d.dir.join("files").join(hex(&id)), &data).is_ok() => Place::Disk,
+            _ => Place::Memory(data),
+        };
+        self.add_file(id, StoredFile { place, size, at: now, left });
+        self.note_file(&id);
+        true
+    }
+
+    /// Makes room for a file that the phone itself puts in the bucket. True
+    /// again for the same file, whose answer may have got lost.
+    pub fn expect_file(&mut self, id: Name, size: usize, left: u8, now: u64) -> bool {
+        if let Some(f) = self.files.get(&id) {
+            return f.size == size && matches!(f.place, Place::Bucket);
+        }
+        if !is_file_size(size) || self.in_bucket + size > self.max_bucket {
+            return false;
+        }
+        self.add_file(id, StoredFile { place: Place::Bucket, size, at: now, left });
+        self.note_file(&id);
+        true
+    }
+
+    fn add_file(&mut self, id: Name, f: StoredFile) {
+        *(if matches!(f.place, Place::Bucket) { &mut self.in_bucket } else { &mut self.bytes }) += f.size;
+        self.files.insert(id, f);
+    }
+
+    fn note_file(&mut self, id: &Name) {
+        let f = &self.files[id];
+        let (at, e) = (f.at, f.entry(id));
+        if let Some(e) = e {
+            self.note(b'F', at, &[&e]);
+        }
+    }
+
+    pub fn file(&self, id: &Name) -> Option<Vec<u8>> {
+        match (&self.files.get(id)?.place, &self.disk) {
+            (Place::Memory(d), _) => Some(d.clone()),
+            (Place::Disk, Some(d)) => std::fs::read(d.dir.join("files").join(hex(id))).ok(),
+            _ => None,
+        }
+    }
+
+    /// Whether it is in the bucket. None if there is no such file.
+    pub fn is_in_bucket(&self, id: &Name) -> Option<bool> {
+        self.files.get(id).map(|f| matches!(f.place, Place::Bucket))
+    }
+
+    /// A phone has the whole file. The names cannot be guessed, so only those
+    /// who got the message can say this.
+    pub fn done(&mut self, id: &Name, now: u64) {
+        let Some(f) = self.files.get_mut(id).filter(|f| f.left > 0) else { return };
+        f.left -= 1;
+        if f.left == 0 {
+            self.forget_file(id);
+            self.note(b'D', now, &[id]);
+        } else {
+            self.note_file(id);
+        }
+    }
+
+    fn forget_file(&mut self, id: &Name) {
+        let Some(f) = self.files.remove(id) else { return };
+        *(if matches!(f.place, Place::Bucket) { &mut self.in_bucket } else { &mut self.bytes }) -= f.size;
+        match (f.place, &self.disk) {
+            (Place::Disk, Some(d)) => drop(std::fs::remove_file(d.dir.join("files").join(hex(id)))),
+            (Place::Bucket, _) => self.gone.push(*id),
+            _ => {}
+        }
+    }
+
+    /// What should now be deleted from the bucket.
+    pub fn take_gone(&mut self) -> Vec<Name> {
+        std::mem::take(&mut self.gone)
+    }
+
+    // ---- Waiting ----
+
+    fn wake(&self, name: &Name) {
+        for (_, w) in self.waits.range((*name, 0)..=(*name, u64::MAX)) {
+            self.waiters[w].notify_one();
+        }
+    }
+
+    /// Everything newer than `since` in these mailboxes, and the tokens of
+    /// `ids`. Starts with the number to ask from next time. None if there is nothing.
+    pub fn news(&self, since: u64, mailboxes: &[Name], ids: &[Name]) -> Option<Vec<u8>> {
+        let mut new: Vec<&Mail> = mailboxes.iter().filter_map(|m| self.mail.get(m)).flat_map(BTreeMap::values).filter(|m| m.seq > since).collect();
+        new.sort_by_key(|m| m.seq);
+        let mut out = vec![0; 8];
+        for t in ids.iter().filter_map(|i| self.tokens.get(i)) {
+            out.extend([0, 0]);
+            out.extend(t.0);
+        }
+        let mut upto = self.seq;
+        for (i, m) in new.iter().enumerate() {
+            if out.len() + m.raw.len() + 2 > MAX_ANSWER {
+                // The rest comes next time.
+                upto = new[i - 1].seq;
+                break;
+            }
+            out.extend((m.raw.len() as u16).to_be_bytes());
+            out.extend(&m.raw);
+        }
+        out[..8].copy_from_slice(&upto.to_be_bytes());
+        (out.len() > 8).then_some(out)
+    }
+
+    /// Ends the wait that this phone had before.
+    pub fn wait(&mut self, phone: [u8; 8], names: &[Name]) -> (u64, Arc<Notify>) {
+        let n = self.next_wait;
+        self.next_wait += 1;
+        if let Some(w) = self.newest.insert(phone, n).and_then(|old| self.waiters.get(&old)) {
+            w.notify_one();
+        }
+        let bell = Arc::new(Notify::new());
+        self.waiters.insert(n, bell.clone());
+        self.waits.extend(names.iter().map(|m| (*m, n)));
+        (n, bell)
+    }
+
+    pub fn stop_waiting(&mut self, phone: [u8; 8], wait: u64, names: &[Name]) {
+        self.waiters.remove(&wait);
+        for m in names {
+            self.waits.remove(&(*m, wait));
+        }
+        if self.newest.get(&phone) == Some(&wait) {
+            self.newest.remove(&phone);
+        }
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiters.len()
+    }
+
+    pub fn clean(&mut self, now: u64) {
+        let old: Vec<PacketId> = self.mail.values().flatten().filter(|(_, m)| m.at + LIFETIME <= now).map(|(id, _)| *id).collect();
+        for id in old {
+            self.take(&id);
+        }
+        self.tokens.retain(|_, (_, t)| *t + LIFETIME > now);
+        let old: Vec<Name> = self.files.iter().filter(|(_, b)| b.at + LIFETIME <= now).map(|(id, _)| *id).collect();
+        for id in old {
+            self.forget_file(&id);
+        }
+        let live: u64 = self.mail.values().flat_map(BTreeMap::values).map(|m| m.raw.len() as u64 + 29).sum();
+        if self.disk.as_ref().is_some_and(|d| d.written > live + SLACK)
+            && let Err(e) = self.compact()
+        {
+            eprintln!("cannot write the log: {}", e.kind());
+        }
+    }
+
+    /// Everything the operator could read, for tests.
+    pub fn everything(&self) -> Vec<u8> {
+        let mut all: Vec<u8> = self.mail.iter().flat_map(|(m, ps)| [&m[..], &ps.values().flat_map(|p| p.raw.clone()).collect::<Vec<_>>()].concat()).collect();
+        all.extend(self.files.keys().flat_map(|id| [&id[..], &self.file(id).unwrap_or_default()].concat()));
+        all
+    }
+}
+
+fn pack(op: u8, at: u64, parts: &[&[u8]]) -> Vec<u8> {
+    let data = parts.concat();
+    [&[op][..], &at.to_be_bytes(), &(data.len() as u32).to_be_bytes(), &data].concat()
+}
+
+fn entry(b: &[u8]) -> Option<(u8, u64, &[u8], &[u8])> {
+    let (head, rest) = b.split_first_chunk::<13>()?;
+    let len = u32::from_be_bytes(head[9..].try_into().expect("4 bytes")) as usize;
+    let (data, rest) = rest.split_at_checked(len)?;
+    Some((head[0], u64::from_be_bytes(head[1..9].try_into().expect("8 bytes")), data, rest))
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Option<Name> {
+    if s.len() != 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = Name::default();
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn packet(token: u8) -> Vec<u8> {
+        let mut raw = vec![1, 0];
+        raw.extend(((NOW / 3600) as u32 + 70).to_be_bytes());
+        raw.extend(id_of(&[token; 16]));
+        raw.resize(192, token);
+        raw
+    }
+
+    #[test]
+    fn a_restart_loses_nothing_even_after_a_crash_in_the_middle() {
+        let dir = std::env::temp_dir().join(format!("relay-store-{}", std::process::id()));
+        let mut s = Store::open(&dir, MAX_BYTES, NOW).unwrap();
+        for i in 1..=3 {
+            assert!(s.put([9; 16], packet(i), NOW));
+        }
+        s.release([2; 16], NOW);
+        for (id, left) in [(1, 2), (2, 1), (3, 0)] {
+            assert!(s.put_file([id; 16], vec![id; PIECE + 16], left, NOW));
+        }
+        assert!(s.expect_file([4; 16], PIECE + 16, 1, NOW) && s.expect_file([4; 16], PIECE + 16, 1, NOW));
+        assert!(!s.expect_file([5; 16], PIECE, 1, NOW) && !s.expect_file([5; 16], MAX_SEALED * 17, 1, NOW), "odd sizes are refused");
+        s.done(&[1; 16], NOW);
+        s.done(&[2; 16], NOW);
+        let (before, bytes) = (s.news(0, &[[9; 16]], &[]).unwrap(), s.bytes);
+        drop(s);
+        // Half an entry, and a piece that the log never heard of.
+        OpenOptions::new().append(true).open(dir.join("log")).unwrap().write_all(&[b'P', 0, 0]).unwrap();
+        std::fs::write(dir.join("files").join(hex(&[7; 16])), [1]).unwrap();
+        for round in 0..2 {
+            let mut s = Store::open(&dir, MAX_BYTES, NOW + 5 + round).unwrap();
+            assert_eq!(s.list(&[9; 16]).iter().map(|p| p[40]).collect::<std::collections::BTreeSet<_>>(), [1, 3].into());
+            assert_eq!(s.token(&id_of(&[2; 16])), Some([2; 16]));
+            assert_eq!(s.file(&[1; 16]).unwrap(), vec![1; PIECE + 16]);
+            assert!(s.file(&[2; 16]).is_none() && s.file(&[3; 16]).is_some() && s.file(&[7; 16]).is_none());
+            assert_eq!(s.bytes, bytes);
+            assert!(s.news(0, &[[9; 16]], &[]).unwrap()[..8] > before[..8], "a phone must not think it has seen them");
+            assert_eq!((s.is_in_bucket(&[4; 16]), s.in_bucket), (Some(true), PIECE + 16));
+            if round == 1 {
+                s.done(&[4; 16], NOW);
+                assert_eq!((s.take_gone(), s.in_bucket), (vec![[4; 16]], 0));
+                s.done(&[1; 16], NOW);
+                assert!(s.file(&[1; 16]).is_none());
+                s.clean(NOW + LIFETIME);
+                assert_eq!((s.bytes, std::fs::read_dir(dir.join("files")).unwrap().count()), (0, 0));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn news_come_once_and_wake_only_whom_they_concern() {
+        let mut s = Store::new(MAX_BYTES);
+        let (a, b) = ([1; 16], [2; 16]);
+        let id = id_of(&[5; 16]);
+        let (_, bell_a) = s.wait([1; 8], &[a, id]);
+        let (wb, bell_b) = s.wait([2; 8], &[b]);
+        let rung = |n: &Notify| {
+            use std::future::Future;
+            std::pin::pin!(n.notified()).poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready()
+        };
+        s.put(b, packet(5), NOW);
+        assert!(!rung(&bell_a) && rung(&bell_b));
+        let n = s.news(0, &[b], &[]).unwrap();
+        assert_eq!(n.len(), 8 + 2 + 192);
+        assert!(s.news(u64::from_be_bytes(n[..8].try_into().unwrap()), &[b], &[]).is_none());
+        s.release([5; 16], NOW);
+        assert!(rung(&bell_a), "the sender hears that it arrived");
+        assert_eq!(s.news(u64::MAX, &[a], &[id]).unwrap()[8..], [&[0, 0][..], &[5; 16]].concat());
+        // The same phone asks again. Its old request ends.
+        let _again = s.wait([2; 8], &[b]);
+        assert!(rung(&bell_b));
+        s.stop_waiting([2; 8], wb, &[b]);
+        assert_eq!((s.waiting(), s.waits.len()), (2, 3));
+    }
+}

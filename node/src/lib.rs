@@ -89,6 +89,12 @@ struct State {
 
 enum Job {
     Net(Net),
+    /// Held by the relay until there is something new.
+    Wait,
+    /// A file on its way, to or from where the relay said.
+    File { id: [u8; 16], is_upload: bool },
+    /// Told the relay that a file arrived. No answer is needed.
+    Done,
     Name(names::NameJob),
 }
 
@@ -135,6 +141,10 @@ pub struct Node {
     next_request: u64,
     net_at: u64,
     online: bool,
+    /// See `wait_for_news`.
+    pub(crate) wait: net::Wait,
+    /// False for programs that do one request at a time. They ask every 15 seconds.
+    pub can_wait: bool,
     saved_revision: u64,
     saved_at: u64,
     saved_bulk: Vec<Vec<u8>>,
@@ -174,7 +184,7 @@ fn unlock_bytes(key: &Key, file: &[u8]) -> Option<Vec<u8>> {
 
 /// Names a file in events without giving away its key.
 fn file_id(a: &Attachment) -> String {
-    hex(&a.blob_id(0))
+    hex(&a.id())
 }
 
 impl Node {
@@ -253,6 +263,8 @@ impl Node {
             next_request: 1,
             net_at: 0,
             online: false,
+            wait: net::Wait::new(),
+            can_wait: true,
             // Never matches, so the first change is saved.
             saved_revision: u64::MAX,
             saved_at: 0,
@@ -380,13 +392,7 @@ impl Node {
             actions.extend(self.hang_up(link, now));
         }
         self.online = online;
-        let ask = online && self.state.relay.is_some() && now >= self.net_at + NET_EVERY_SECS;
-        if ask {
-            self.net_at = now;
-        }
-        let (out, jobs, events) = self.engine.tick(now, if ask { Reach::Internet } else { Reach::Offline });
-        actions.extend(self.finish(out, events, now));
-        actions.extend(jobs.into_iter().filter_map(|j| self.request(j)));
+        actions.extend(self.exchange(now));
         if online {
             actions.extend(self.names_tick(now));
         }
@@ -394,6 +400,24 @@ impl Node {
             actions.extend(self.save(now));
             actions.extend(self.save_bulk());
         }
+        actions
+    }
+
+    /// Lets the engine do its timed work, and passes on what it wants from the internet.
+    fn exchange(&mut self, now: u64) -> Vec<Action> {
+        let every = if self.can_wait { 0 } else { NET_EVERY_SECS };
+        let ask = self.online && self.state.relay.is_some() && now >= self.net_at + every;
+        if ask {
+            self.net_at = now;
+        }
+        let (out, mut jobs, events) = self.engine.tick(now, if ask { Reach::Internet } else { Reach::Offline });
+        let mut actions = self.finish(out, events, now);
+        if !ask {
+            self.wait.stop();
+        } else if self.can_wait {
+            actions.extend(self.wait_for_news(&mut jobs, now));
+        }
+        actions.extend(jobs.into_iter().filter_map(|j| self.request(j)));
         actions
     }
 
