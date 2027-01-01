@@ -51,6 +51,9 @@ class Msg {
   bool read = false;
   bool failed = false;
 
+  /// How it, or for one's own its receipt, reached this phone.
+  MeshVia? via;
+
   bool get isMine => from == null;
 
   Map<String, dynamic> toJson() => {
@@ -69,6 +72,7 @@ class Msg {
     if (delivered.isNotEmpty) 'got': delivered.toList(),
     if (read) 'read': true,
     if (failed) 'failed': true,
+    'via': ?via?.name,
   };
 
   static Msg from_(Map<String, dynamic> j) {
@@ -91,7 +95,8 @@ class Msg {
       ..deleted = j['deleted'] == true
       ..delivered = {...?(j['got'] as List?)?.cast<int>()}
       ..read = j['read'] == true
-      ..failed = j['failed'] == true;
+      ..failed = j['failed'] == true
+      ..via = MeshVia.values.asNameMap()[j['via']];
   }
 }
 
@@ -144,6 +149,10 @@ class ChatStore extends ChangeNotifier {
   /// `system`, `light` or `dark`. Kept with the chats.
   String look = 'system';
 
+  /// Safety numbers compared face to face, by contact. A changed number no
+  /// longer matches, so the person shows as not checked again.
+  final Map<int, String> _checked = {};
+
   Chat? _open;
   StreamSubscription<MeshEvent>? _events;
   Timer? _timer;
@@ -152,6 +161,13 @@ class ChatStore extends ChangeNotifier {
 
   bool get isOnline => status?.isOnline == true && status?.relay != null;
   bool isNearby(int contact) => status?.nearby.contains(contact) ?? false;
+
+  bool isChecked(int? contact) => contact != null && _checked[contact] != null && _checked[contact] == contacts[contact]?.safetyNumber;
+
+  Future<void> setChecked(int contact, bool on) => _do(() async {
+    final number = contacts[contact]?.safetyNumber;
+    on && number != null ? _checked[contact] = number : _checked.remove(contact);
+  });
 
   List<Chat> get chats {
     DateTime when(Chat c) => c.last?.at ?? DateTime(1970);
@@ -202,6 +218,9 @@ class ChatStore extends ChangeNotifier {
     if (saved.isNotEmpty) {
       final j = jsonDecode(saved) as Map<String, dynamic>;
       look = j['look'] as String;
+      for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
+        _checked[int.parse(c.key)] = c.value as String;
+      }
       for (final c in j['chats'] as List) {
         final chat = Chat.from(c as Map<String, dynamic>);
         _chats[chat.key] = chat;
@@ -227,6 +246,7 @@ class ChatStore extends ChangeNotifier {
     _events = null;
     _open = null;
     _chats.clear();
+    _checked.clear();
     _files.clear();
     contacts = {};
     groups = {};
@@ -269,7 +289,7 @@ class ChatStore extends ChangeNotifier {
     notifyListeners();
   });
 
-  Future<void> save() => mesh.saveChats(jsonEncode({'look': look, 'chats': [for (final c in _chats.values) c.toJson()]}));
+  Future<void> save() => mesh.saveChats(jsonEncode({'look': look, 'checked': {for (final c in _checked.entries) '${c.key}': c.value}, 'chats': [for (final c in _chats.values) c.toJson()]}));
 
   Future<void> _people() async {
     contacts = {for (final c in await mesh.contacts()) c.id: c};
@@ -330,7 +350,9 @@ class ChatStore extends ChangeNotifier {
           replyTo: e.replyTo,
           file: f == null ? null : Attachment(f.id, f.name, f.mime, f.size, null),
           vanish: e.vanishAfter,
-        )..warnings = [...e.warnings];
+        )
+          ..warnings = [...e.warnings]
+          ..via = e.via;
         final at = c.messages.lastIndexWhere((o) => !o.at.isAfter(m.at));
         c.messages.insert(at + 1, m);
         c.unread++;
@@ -362,7 +384,9 @@ class ChatStore extends ChangeNotifier {
           }
         }
       case MeshDelivered():
-        _mine(e.messageId)?.delivered.add(e.contact);
+        _mine(e.messageId)
+          ?..delivered.add(e.contact)
+          ..via = e.via;
       case MeshExpired():
         _mine(e.messageId)?.failed = true;
       case MeshGroupChanged():
@@ -501,6 +525,7 @@ class ChatStore extends ChangeNotifier {
     c.isGroup ? await mesh.leaveGroup(c.group!) : await mesh.remove(c.contact!);
     c.messages.forEach(_dropFile);
     _chats.remove(c.key);
+    _checked.remove(c.contact);
     await _people();
   });
 

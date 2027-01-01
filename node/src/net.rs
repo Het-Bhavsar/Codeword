@@ -52,6 +52,6 @@ impl Node {
             Net::GetBlob { id } => events.extend(self.engine.on_blob_fetched(id, body)),
             Net::Release { .. } | Net::PutBlob { .. } => {}
         }
-        self.finish(out, events, now)
+        self.finish_via(out, events, now, Some("internet"))
     }
 }

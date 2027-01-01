@@ -264,7 +264,7 @@ impl Node {
                 if !self.engine.is_ready(link) {
                     return self.hang_up(link, now);
                 }
-                self.finish(out, events, now)
+                self.finish_via(out, events, now, Some("bluetooth"))
             }
             // A lost chunk would make every later message unreadable.
             Err(pipe::Broken) => self.hang_up(link, now),
@@ -316,6 +316,18 @@ impl Node {
     // ---- Results ----
 
     fn finish(&mut self, out: Vec<(u64, Vec<u8>)>, events: Vec<Event>, now: u64) -> Vec<Action> {
+        self.finish_via(out, events, now, None)
+    }
+
+    /// `via` is the last step that brought these events to this phone. How a
+    /// packet travelled before that is hidden on purpose, so it is not known.
+    fn finish_via(
+        &mut self,
+        out: Vec<(u64, Vec<u8>)>,
+        events: Vec<Event>,
+        now: u64,
+        via: Option<&str>,
+    ) -> Vec<Action> {
         let mut files = vec![];
         let mut after = vec![];
         let mut drop_links = vec![];
@@ -334,6 +346,9 @@ impl Node {
             let id = if keep { self.state.next_event } else { 0 };
             let Some((mut v, file)) = self.describe(e) else { continue };
             v["id"] = json!(id);
+            if let Some(via) = via.filter(|_| v["type"] == "message" || v["type"] == "delivered") {
+                v["via"] = json!(via);
+            }
             if keep {
                 self.state.next_event += 1;
                 must_save = true;

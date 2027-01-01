@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:meshchat/look.dart';
 import 'package:meshchat/main.dart';
-import 'package:meshchat/start.dart';
 import 'package:meshchat/store.dart';
 
 import 'fake.dart';
@@ -27,7 +26,8 @@ Future<void> fonts() async {
     await load(family, [for (final w in ['Regular', 'Medium', 'Bold']) '$dir/Roboto-$w.ttf']);
   }
   await load('MaterialIcons', ['$dir/MaterialIcons-Regular.otf']);
-  shotFonts = (family: 'Roboto', fallback: ['Emoji']);
+  await load('Gabarito', ['assets/Gabarito.ttf']);
+  shotFallback = ['Roboto', 'Emoji'];
   await load('Emoji', ['/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf']);
 }
 
@@ -73,7 +73,7 @@ void main() {
         ..groups = [
           {'id': 'g', 'name': 'Sunday trek', 'admin': true, 'members': [1, 2, 3], 'strangers': 0},
         ]
-        ..nearby = [1]
+        ..nearby = [1, 2, 3]
         ..hasPin = true;
       p.files[50] = (await tester.runAsync(picture))!;
       final store = ChatStore();
@@ -105,12 +105,28 @@ void main() {
       add('c2', Msg('1', from: 2, text: 'Your parcel is held: http://paypa1.com/pay', at: at(18, 20, 1))..warnings = ['Danger: LookalikeLetters (paypa1.com)']);
       add('c3', Msg('1', from: me, text: 'Sent you the address', at: at(11, 5, 2)), state: MsgState.read);
       add('c4', Msg('1', from: 4, text: 'See you next week 👋', at: at(9, 15, 4)));
-      store.setLook(look);
+      await store.setChecked(1, true);
+      await store.setChecked(4, true);
       await tester.pumpAndSettle();
       Future<void> shot(String name) => expectLater(find.byType(MeshApp), matchesGoldenFile('shots/$look-$name.png'));
 
       await shot('chats');
+      for (final p in const [Offset(60, 90)]) {
+        final g = await tester.startGesture(tester.getCenter(find.text('Ben Roy')));
+        await g.moveBy(p);
+        await tester.pump(const Duration(milliseconds: 16));
+        await g.moveBy(p);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        await shot('grab');
+        await g.up();
+        await tester.pumpAndSettle();
+      }
       await tester.tap(find.text('Ben Roy'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 230));
+      await shot('open');
       await tester.pumpAndSettle();
       await tester.runAsync(() => precacheImage(ResizeImage(MemoryImage(p.files[50]!), width: 720), tester.element(find.byType(Scaffold).last)));
       await tester.pumpAndSettle();
@@ -120,7 +136,7 @@ void main() {
       await shot('menu');
       await tester.tapAt(const Offset(200, 80));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Nearby, over Bluetooth'));
+      await tester.tap(find.text('In range, over Bluetooth'));
       await tester.pumpAndSettle();
       await shot('info');
       await tester.pageBack();
@@ -137,7 +153,7 @@ void main() {
       await shot('add');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Settings'));
+      await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
       await store.lock();
@@ -157,11 +173,12 @@ void main() {
       ..physicalSize = const Size(1024, 1024)
       ..devicePixelRatio = 1;
     await tester.pumpWidget(
-      Theme(
-        data: ThemeData(colorScheme: const ColorScheme.light(primary: Colors.white)),
-        child: ColoredBox(color: Look.light.mine, child: const Center(child: Mark(size: 640))),
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: ColoredBox(color: ink, child: Center(child: Cluster(size: 760))),
       ),
     );
+    await tester.pumpAndSettle();
     await expectLater(find.byType(ColoredBox), matchesGoldenFile('shots/icon.png'));
     tester.view.reset();
   });

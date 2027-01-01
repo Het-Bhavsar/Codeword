@@ -94,6 +94,7 @@ sealed class MeshEvent {
     final contact = e['contact'] as int? ?? 0;
     final message = e['msg'] as String? ?? '';
     final file = e['file'];
+    final via = MeshVia.values.asNameMap()[e['via']];
     List<String> warnings() => [for (final w in e['warnings'] as List) '${w['level']}: ${w['reason']} (${w['about']})'];
     return switch (e['type']) {
       'message' when e['text'] != null => MeshMessage(
@@ -110,6 +111,7 @@ sealed class MeshEvent {
             ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int)
             : null,
         warnings: warnings(),
+        via: via,
       ),
       'reaction' || 'edit' || 'delete' || 'read' => MeshChange(
         id,
@@ -122,7 +124,7 @@ sealed class MeshEvent {
       'file' when e['stored'] != null => MeshFileReady(id, file as String, e['stored'] as int, warnings()),
       'group' => MeshGroupChanged(id, e['group'] as String),
       'locked_message' => MeshLockedMessage(id),
-      'delivered' => MeshDelivered(id, contact, message),
+      'delivered' => MeshDelivered(id, contact, message, via),
       'expired' => MeshExpired(id, contact, message),
       'unreadable' => MeshUnreadable(id, contact),
       'nearby' => MeshNearby(id, contact, e['name'] as String),
@@ -145,6 +147,7 @@ class MeshMessage extends MeshEvent {
     required this.replyTo,
     required this.file,
     required this.warnings,
+    this.via,
   });
 
   final int contact;
@@ -163,7 +166,12 @@ class MeshMessage extends MeshEvent {
 
   /// What the on-phone scan found. Empty does not mean safe.
   final List<String> warnings;
+  final MeshVia? via;
 }
+
+/// The last step into this phone. Whether other phones passed it on before
+/// that is hidden on purpose.
+enum MeshVia { bluetooth, internet }
 
 enum MeshChangeKind { reaction, edit, delete, read }
 
@@ -208,9 +216,12 @@ class MeshLockedMessage extends MeshEvent {
 }
 
 class MeshDelivered extends MeshEvent {
-  const MeshDelivered(super.id, this.contact, this.messageId);
+  const MeshDelivered(super.id, this.contact, this.messageId, [this.via]);
   final int contact;
   final String messageId;
+
+  /// How the receipt came back.
+  final MeshVia? via;
 }
 
 /// Not delivered within 72 hours.

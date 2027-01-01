@@ -1,18 +1,18 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 
-import 'home.dart';
 import 'look.dart';
+import 'motion.dart';
 import 'people.dart';
 import 'start.dart';
 import 'store.dart';
 
-class SettingsTab extends StatelessWidget {
-  const SettingsTab(this.store, {super.key});
+class SettingsPage extends StatelessWidget {
+  const SettingsPage(this.store, {super.key});
   final ChatStore store;
 
   Future<void> _pin(BuildContext context, {bool decoy = false}) async {
-    final pin = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => NewPinPage(decoy: decoy)));
+    final pin = await Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => NewPinPage(decoy: decoy)));
     if (pin == null) return;
     try {
       await store.setPin(pin, decoy: decoy);
@@ -35,14 +35,18 @@ class SettingsTab extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Settings')),
+    body: ListenableBuilder(listenable: store, builder: (context, _) => _list(context)),
+  );
+
+  Widget _list(BuildContext context) {
     final l = Look.of(context);
     final st = store.status;
     final hasPin = st?.hasPin ?? false;
     return ListView(
+      padding: EdgeInsets.only(top: 8, bottom: MediaQuery.paddingOf(context).bottom + 12),
       children: [
-        const BigTitle('Settings'),
-        const SizedBox(height: 8),
         Section(
           'Lock',
           [

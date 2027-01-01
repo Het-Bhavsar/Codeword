@@ -507,6 +507,9 @@ fn replies_reactions_edits_deletes_and_read_marks_arrive() {
     assert_eq!((&seen("reaction")["to"], &seen("reaction")["emoji"]), (&first, &json!("👍")));
     assert_eq!((&seen("edit")["to"], &seen("edit")["text"]), (&first, &json!("chai?")));
     assert_eq!((&seen("delete")["to"], &seen("read")["to"]), (&first, &first));
+    assert_eq!(seen("message")["via"], "bluetooth");
+    let receipt = air.phones[0].events.iter().find(|e| e["type"] == "delivered").unwrap();
+    assert_eq!(receipt["via"], "bluetooth");
 }
 
 #[test]

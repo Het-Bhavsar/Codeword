@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'home.dart';
@@ -7,6 +9,9 @@ import 'store.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(['Gabarito'], await rootBundle.loadString('assets/Gabarito-OFL.txt'));
+  });
   runApp(MeshApp(ChatStore()..begin()));
 }
 

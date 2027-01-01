@@ -23,3 +23,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/Gabarito-OFL.txt
+  fonts:
+    - family: Gabarito
+      fonts:
+        - asset: assets/Gabarito.ttf

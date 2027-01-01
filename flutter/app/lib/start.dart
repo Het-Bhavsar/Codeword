@@ -1,39 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'look.dart';
+import 'motion.dart';
 import 'store.dart';
-
-/// Three phones in reach of each other.
-class Mark extends StatelessWidget {
-  const Mark({super.key, this.size = 88});
-  final double size;
-
-  @override
-  Widget build(BuildContext context) =>
-      CustomPaint(size: Size.square(size), painter: _MarkPainter(Theme.of(context).colorScheme.primary));
-}
-
-class _MarkPainter extends CustomPainter {
-  _MarkPainter(this.color);
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size s) {
-    final at = [Offset(s.width * .5, s.height * .2), Offset(s.width * .2, s.height * .76), Offset(s.width * .8, s.height * .76)];
-    final line = Paint()
-      ..color = color.withValues(alpha: .4)
-      ..strokeWidth = s.width * .06;
-    for (var i = 0; i < 3; i++) {
-      canvas.drawLine(at[i], at[(i + 1) % 3], line);
-    }
-    for (final p in at) {
-      canvas.drawCircle(p, s.width * .14, Paint()..color = color);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_MarkPainter old) => old.color != color;
-}
 
 class LoadingPage extends StatelessWidget {
   const LoadingPage(this.store, {super.key});
@@ -43,7 +13,7 @@ class LoadingPage extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     body: Center(
       child: store.problem == null
-          ? const Mark()
+          ? const Cluster(size: 150)
           : Padding(
               padding: const EdgeInsets.all(32),
               child: Column(
@@ -102,18 +72,18 @@ class _WelcomePageState extends State<WelcomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Center(child: Mark()),
+                const Center(child: Cluster(size: 210)),
                 const SizedBox(height: 28),
                 Text(
                   'Private chats, with or without internet',
                   textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+                  style: const TextStyle(fontSize: 32, height: 1.12, fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 12),
                 Text(
                   'No phone number, no account, no AI. Only you and the people you write to can read your chats.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Look.of(context).faint, fontSize: 16, height: 1.4),
+                  style: TextStyle(color: Look.of(context).faint, fontSize: 17.5, height: 1.4),
                 ),
                 const SizedBox(height: 32),
                 TextField(
@@ -131,7 +101,7 @@ class _WelcomePageState extends State<WelcomePage> {
                       ? 'Your phone will ask to use Bluetooth. That is how messages travel without internet.'
                       : _explain(problem),
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: problem == null ? Look.of(context).faint : Look.of(context).warn, fontSize: 13),
+                  style: TextStyle(color: problem == null ? Look.of(context).faint : Look.of(context).warn, fontSize: 15, height: 1.35),
                 ),
               ],
             ),
@@ -196,8 +166,16 @@ class PinPad extends StatefulWidget {
 
 class _PinPadState extends State<PinPad> {
   String _pin = '';
+  int _shakes = 0;
+
+  @override
+  void didUpdateWidget(PinPad old) {
+    super.didUpdateWidget(old);
+    if (widget.isError && (old.isBusy || !old.isError) && !widget.isBusy) _shakes++;
+  }
 
   void _digit(int d) {
+    HapticFeedback.selectionClick();
     if (_pin.length < 12) setState(() => _pin += '$d');
   }
 
@@ -210,20 +188,18 @@ class _PinPadState extends State<PinPad> {
   @override
   Widget build(BuildContext context) {
     final l = Look.of(context);
-    Widget key(Widget child, VoidCallback? onTap, {String? label, bool strong = false}) => Semantics(
-      button: true,
+    final hue = hues[_pin.length % hues.length];
+    Widget key(Widget child, VoidCallback? onTap, {String? label, bool strong = false}) => Press(
       label: label,
-      child: Material(
-        color: strong ? Theme.of(context).colorScheme.primary : l.raised,
-        shape: const CircleBorder(),
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: widget.isBusy ? null : onTap,
-          child: SizedBox.square(dimension: 74, child: Center(child: child)),
-        ),
+      onTap: widget.isBusy ? null : onTap,
+      child: Morph(
+        strong && onTap != null ? const Petal(6, .1) : unchecked,
+        color: strong && onTap != null ? hue : l.raised,
+        size: 78,
+        child: child,
       ),
     );
-    Widget digit(int d) => key(Text('$d', style: const TextStyle(fontSize: 28)), () => _digit(d));
+    Widget digit(int d) => key(Text('$d', style: const TextStyle(fontSize: 31, height: 1.1, fontWeight: FontWeight.w600)), () => _digit(d));
     Widget row(List<Widget> keys) => Padding(
       padding: const EdgeInsets.only(top: 16),
       child: Row(mainAxisAlignment: MainAxisAlignment.center, spacing: 24, children: keys),
@@ -233,34 +209,36 @@ class _PinPadState extends State<PinPad> {
         padding: const EdgeInsets.all(24),
         child: Column(
           children: [
-            Text(widget.title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600)),
+            Text(widget.title, style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
             const SizedBox(height: 22),
             SizedBox(
-              height: 16,
+              height: 30,
               child: widget.isBusy
-                  ? const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                  : Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      spacing: 12,
-                      children: [
-                        for (var i = 0; i < (_pin.length < 4 ? 4 : _pin.length); i++)
-                          Container(
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: i < _pin.length ? l.onTheirs : null,
-                              border: Border.all(color: l.faint),
-                            ),
-                          ),
-                      ],
+                  ? const SizedBox.square(dimension: 26, child: CircularProgressIndicator(strokeWidth: 3))
+                  : Shake(
+                      count: _shakes,
+                      child: FittedBox(
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          spacing: 8,
+                          children: [
+                            for (var i = 0; i < (_pin.length < 4 ? 4 : _pin.length); i++)
+                              Morph(
+                                i < _pin.length ? checkedShape(i) : unchecked,
+                                color: i < _pin.length ? hues[i % hues.length] : l.line,
+                                size: 28,
+                                spins: .5,
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
             ),
             const SizedBox(height: 14),
             Text(
               widget.note ?? '',
               textAlign: TextAlign.center,
-              style: TextStyle(color: widget.isError ? l.warn : l.faint),
+              style: TextStyle(fontSize: 16, color: widget.isError ? l.warn : l.faint),
             ),
             for (final r in [
               [1, 2, 3],
@@ -276,7 +254,7 @@ class _PinPadState extends State<PinPad> {
               ),
               digit(0),
               key(
-                Icon(Icons.arrow_forward, color: Theme.of(context).colorScheme.onPrimary),
+                Icon(Icons.arrow_forward, size: 30, color: _pin.length < 4 ? l.faint : ink),
                 _pin.length < 4 ? null : _done,
                 label: 'Done',
                 strong: true,

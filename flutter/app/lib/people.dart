@@ -5,45 +5,8 @@ import 'package:qr/qr.dart';
 
 import 'home.dart';
 import 'look.dart';
+import 'motion.dart';
 import 'store.dart';
-
-class PeopleTab extends StatelessWidget {
-  const PeopleTab(this.store, {super.key});
-  final ChatStore store;
-
-  @override
-  Widget build(BuildContext context) {
-    final people = store.contacts.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    return Column(
-      children: [
-        const BigTitle('People'),
-        Expanded(
-          child: ListView(
-            children: [
-              ListTile(
-                leading: CircleAvatar(
-                  radius: 22,
-                  backgroundColor: Look.of(context).raised,
-                  child: Icon(Icons.person_add_alt_1, color: Theme.of(context).colorScheme.primary),
-                ),
-                title: const Text('Add someone', style: TextStyle(fontWeight: FontWeight.w600)),
-                subtitle: const Text('Swap codes, no phone number needed'),
-                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AddPage(store))),
-              ),
-              for (final c in people)
-                ListTile(
-                  leading: Avatar(c.name, size: 44, isNearby: store.isNearby(c.id)),
-                  title: Text(c.name),
-                  subtitle: store.isNearby(c.id) ? const Text('Nearby') : null,
-                  onTap: () => openChat(context, store, store.chatWith(contact: c.id)),
-                ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
 
 class QrCodeView extends StatelessWidget {
   const QrCodeView(this.text, {super.key, this.size = 250});
@@ -56,7 +19,7 @@ class QrCodeView extends StatelessWidget {
     child: Container(
       // Scanners need dark on white with a margin, also in dark mode.
       color: Colors.white,
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(22),
       child: CustomPaint(size: Size.square(size), painter: _QrPainter(text)),
     ),
   );
@@ -154,13 +117,19 @@ class _AddPageState extends State<AddPage> {
               _answerFor == null
                   ? '1. Send your code to the other person.'
                   : '$_answerFor is added. Now send this answer back, so they can add you.',
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+              style: const TextStyle(fontSize: 21, height: 1.25, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 16),
             Center(
               child: code == null
                   ? const SizedBox.square(dimension: 282, child: Center(child: CircularProgressIndicator()))
-                  : ClipRRect(borderRadius: BorderRadius.circular(16), child: QrCodeView(code)),
+                  : PopIn(
+                      key: ValueKey(code),
+                      scale: .2,
+                      turn: -.5,
+                      curve: bouncy,
+                      child: ClipRRect(borderRadius: BorderRadius.circular(34), child: QrCodeView(code)),
+                    ),
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
@@ -175,7 +144,7 @@ class _AddPageState extends State<AddPage> {
             ),
             if (_answerFor == null) ...[
               const SizedBox(height: 28),
-              const Text('2. Paste the code they send you.', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+              const Text('2. Paste the code they send you.', style: TextStyle(fontSize: 21, height: 1.25, fontWeight: FontWeight.w700)),
               const SizedBox(height: 12),
               TextField(
                 controller: _paste,
@@ -201,7 +170,7 @@ class _AddPageState extends State<AddPage> {
             Text(
               'Show the code in person if you can. If you send it through another app, compare safety numbers afterwards: '
               'open the chat and tap the name.',
-              style: TextStyle(color: l.faint, height: 1.4),
+              style: TextStyle(color: l.text, fontSize: 16, height: 1.4),
             ),
           ],
         ),
@@ -253,13 +222,46 @@ class _NewGroupPageState extends State<NewGroupPage> {
               decoration: const InputDecoration(hintText: 'Group name', counterText: ''),
             ),
           ),
+          AnimatedSize(
+            duration: ms(context, 300),
+            curve: Curves.easeOutCubic,
+            child: _picked.isEmpty
+                ? const SizedBox(width: double.infinity)
+                : SizedBox(
+                    height: 84,
+                    child: Center(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          spacing: 6,
+                          children: [
+                            for (final id in _picked)
+                              PopIn(
+                                key: ValueKey(id),
+                                scale: 0,
+                                turn: -2,
+                                curve: bouncy,
+                                child: Avatar(
+                                  widget.store.nameOf(id),
+                                  seed: id,
+                                  size: 64,
+                                  isChecked: widget.store.isChecked(id),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
           Expanded(
             child: ListView(
               children: [
                 for (final c in widget.store.contacts.values)
                   CheckboxListTile(
                     value: _picked.contains(c.id),
-                    secondary: Avatar(c.name, size: 42),
+                    secondary: Avatar(c.name, seed: c.id, size: 48, isChecked: widget.store.isChecked(c.id)),
                     title: Text(c.name),
                     onChanged: (on) => setState(() => on! ? _picked.add(c.id) : _picked.remove(c.id)),
                   ),
@@ -304,16 +306,35 @@ class InfoPage extends StatelessWidget {
     final title = store.titleOf(chat);
     final group = store.groups[chat.group];
     final safety = store.contacts[chat.contact]?.safetyNumber?.replaceAll(RegExp(r'\s'), '');
+    final hue = hueFor(seedOf(chat));
+    final checked = store.isChecked(chat.contact);
     return Scaffold(
       appBar: AppBar(),
       body: SafeArea(
+        bottom: false,
         child: ListView(
-          padding: const EdgeInsets.only(bottom: 24),
+          padding: EdgeInsets.only(bottom: 24 + MediaQuery.paddingOf(context).bottom),
           children: [
-            Center(child: Avatar(title, size: 96, isGroup: chat.isGroup)),
+            Center(
+              child: PopIn(
+                scale: .3,
+                turn: -1,
+                curve: bouncy,
+                child: Avatar(title, seed: seedOf(chat), size: 148, isGroup: chat.isGroup, isChecked: checked),
+              ),
+            ),
             const SizedBox(height: 12),
-            Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 20),
+            Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w800)),
+            if (!chat.isGroup)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(32, 4, 32, 0),
+                child: Text(
+                  checked ? 'Checked. You compared safety numbers.' : 'Not checked yet. Compare the number below to give them petals.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: l.faint, fontSize: 16, height: 1.35),
+                ),
+              ),
+            const SizedBox(height: 22),
             if (safety != null)
               Section('Safety number', [
                 Padding(
@@ -325,23 +346,38 @@ class InfoPage extends StatelessWidget {
                             .join()
                             .trim(),
                         textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 18, height: 1.6, fontFeatures: [FontFeature.tabularFigures()]),
+                        style: const TextStyle(fontSize: 20, height: 1.6, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]),
                       ),
                       const SizedBox(height: 8),
                       Text(
                         '$title should see the same number. If not, someone is in the middle. Compare it in person or on a call.',
                         textAlign: TextAlign.center,
-                        style: TextStyle(color: l.faint, fontSize: 13.5),
+                        style: TextStyle(color: l.faint, fontSize: 15.5, height: 1.35),
                       ),
+                      const SizedBox(height: 14),
+                      if (checked)
+                        TextButton(
+                          onPressed: () => store.setChecked(chat.contact!, false),
+                          child: Text('Mark as not checked', style: TextStyle(color: l.text, fontSize: 16)),
+                        )
+                      else
+                        FilledButton(
+                          style: FilledButton.styleFrom(backgroundColor: hue, foregroundColor: ink),
+                          onPressed: () {
+                            HapticFeedback.mediumImpact();
+                            store.setChecked(chat.contact!, true);
+                          },
+                          child: const Text('We compared it, it matches'),
+                        ),
                     ],
                   ),
                 ),
               ]),
             if (group != null)
               Section('${group.members.length + 1} people', [
-                const ListTile(title: Text('You')),
+                const ListTile(leading: SizedBox(width: 42, child: Icon(Icons.person)), title: Text('You')),
                 for (final id in group.members)
-                  ListTile(leading: Avatar(store.nameOf(id), size: 38), title: Text(store.nameOf(id))),
+                  ListTile(leading: Avatar(store.nameOf(id), seed: id, size: 42, isChecked: store.isChecked(id)), title: Text(store.nameOf(id))),
                 if (group.strangers > 0)
                   ListTile(
                     leading: Icon(Icons.info_outline, color: l.warn),
@@ -397,11 +433,11 @@ class Section extends StatelessWidget {
           if (title != null)
             Padding(
               padding: const EdgeInsets.only(left: 14, bottom: 7),
-              child: Text(title!, style: TextStyle(color: l.faint, fontSize: 13.5, fontWeight: FontWeight.w600)),
+              child: Text(title!, style: TextStyle(color: l.faint, fontSize: 16, fontWeight: FontWeight.w600)),
             ),
           Material(
             color: l.raised,
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(28),
             clipBehavior: Clip.antiAlias,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -413,7 +449,7 @@ class Section extends StatelessWidget {
           if (note != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 7, 14, 0),
-              child: Text(note!, style: TextStyle(color: l.faint, fontSize: 13, height: 1.35)),
+              child: Text(note!, style: TextStyle(color: l.faint, fontSize: 15, height: 1.35)),
             ),
         ],
       ),

@@ -241,6 +241,120 @@ void main() {
     await end(tester, s);
   });
 
+  testWidgets('people in range float, can be thrown, and open on a tap', (tester) async {
+    final (p, s) = await launch(tester, (p) => p.nearby = [1]);
+    expect(find.text('Near you'), findsOneWidget);
+    expect(find.text('In range'), findsOneWidget);
+    final home = tester.getCenter(find.text('Ben Roy'));
+    final g = await tester.startGesture(home);
+    await g.moveBy(const Offset(40, 50));
+    await tester.pump(const Duration(milliseconds: 16));
+    await g.moveBy(const Offset(40, 50));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect((tester.getCenter(find.text('Ben Roy')) - home).distance, greaterThan(40));
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(find.byType(ChatPage), findsNothing, reason: 'a throw is not a tap');
+    expect((tester.getCenter(find.text('Ben Roy')) - home).distance, lessThan(9), reason: 'drifts back');
+    p.event(p.message(1, 'a', 'hey'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 new'), findsOneWidget);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChatPage), findsOneWidget);
+    // Out of range they are back in the list.
+    await tester.pageBack();
+    p.nearby = [];
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.text('Chats'), findsOneWidget);
+    expect(find.text('Ben Roy'), findsOneWidget);
+    await end(tester, s);
+  });
+
+  testWidgets('a swipe from the left edge closes a chat, and a short one does not', (tester) async {
+    final (_, s) = await launch(tester);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    await tester.timedDragFrom(const Offset(5, 400), const Offset(60, 0), const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChatPage), findsOneWidget);
+    await tester.timedDragFrom(const Offset(5, 400), const Offset(280, 0), const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChatPage), findsNothing);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChatPage), findsOneWidget, reason: 'touches work again');
+    await end(tester, s);
+  });
+
+  testWidgets('a tap shows how a message travelled', (tester) async {
+    final (p, s) = await launch(tester);
+    p.event(p.message(1, 'a', 'over the air')..['via'] = 'bluetooth');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('over the air'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('over the air', findRichText: true).last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Came over Bluetooth'), findsOneWidget);
+    await type(tester, 'got it');
+    p.event({'type': 'delivered', 'contact': 1, 'msg': s.chats.first.last!.id, 'via': 'internet'});
+    await tester.pumpAndSettle();
+    expect(find.text('Delivered'), findsOneWidget);
+    await tester.tap(find.textContaining('got it', findRichText: true).last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('receipt came over the internet'), findsOneWidget);
+    expect(find.textContaining('Came over Bluetooth'), findsNothing);
+    await end(tester, s);
+  });
+
+  testWidgets('a compared safety number lasts until the number changes', (tester) async {
+    final (p, s) = await launch(tester);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('We compared it, it matches'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Checked.'), findsOneWidget);
+    expect((s.isChecked(1), s.isChecked(2)), (true, false));
+    await end(tester, s);
+    final again = ChatStore();
+    await again.begin();
+    await tester.pump();
+    expect(again.isChecked(1), true);
+    again.dispose();
+    p.contacts[0]['safety'] = '99999 88888';
+    final changed = ChatStore();
+    await changed.begin();
+    await tester.pump();
+    expect(changed.isChecked(1), false);
+    changed.dispose();
+  });
+
+  testWidgets('everything works with motion turned off and text at twice the size', (tester) async {
+    tester.platformDispatcher
+      ..accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(disableAnimations: true)
+      ..textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearAllTestValues);
+    final (p, s) = await launch(tester, (p) => p.nearby = [1]);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    await type(tester, 'hello');
+    p.event(p.message(1, 'a', 'hi there'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('hi there', findRichText: true), findsWidgets);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    for (final page in ['Add someone', 'New group', 'Settings']) {
+      await tester.tap(find.byTooltip(page));
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+    await end(tester, s);
+  });
+
   testWidgets('wiping goes back to the start', (tester) async {
     final (p, s) = await launch(tester);
     await s.wipe();
