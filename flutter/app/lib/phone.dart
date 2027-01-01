@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:camera/camera.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:image_picker/image_picker.dart';
@@ -14,6 +15,8 @@ import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:zxing2/qrcode.dart';
+
+import 'languages.dart';
 
 typedef Picked = ({Uint8List data, String name, String mime});
 
@@ -89,6 +92,47 @@ class Phone {
   }
 
   Sound play(Uint8List data, String mime) => SpeakerSound(data, mime);
+
+  /// Where language files are kept.
+  Future<String> wordsPath(String file) async => '${(await getApplicationSupportDirectory()).path}/voice/$file';
+
+  Future<bool> hasWords(String file) async => await File(await wordsPath(file)).exists();
+
+  /// Fetches one language file and checks it before it is ever opened.
+  Future<void> getWords(String file, void Function(int bytes) onBytes) async {
+    final (size, sum) = packs[file]!;
+    final to = await wordsPath(file);
+    final zip = File('$to.gz'), open = File('$to.new');
+    await zip.parent.create(recursive: true);
+    final web = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final r = await (await web.getUrl(Uri.parse('$wordsFrom$file.gz'))).close();
+      if (r.statusCode != 200) throw HttpException('${r.statusCode}');
+      var got = 0;
+      await r
+          .timeout(const Duration(seconds: 30))
+          .map((d) {
+            got += d.length;
+            if (got > size) throw const HttpException('too long');
+            onBytes(d.length);
+            return d;
+          })
+          .pipe(zip.openWrite());
+      if ('${await sha256.bind(zip.openRead()).first}' != sum) throw const HttpException('not the right file');
+      await zip.openRead().transform(gzip.decoder).pipe(open.openWrite());
+      await open.rename(to);
+    } finally {
+      web.close(force: true);
+      for (final f in [zip, open]) {
+        if (await f.exists()) await f.delete();
+      }
+    }
+  }
+
+  Future<void> dropWords() async {
+    final d = File(await wordsPath('x')).parent;
+    if (await d.exists()) await d.delete(recursive: true);
+  }
 
   Widget scanner(void Function(String code) onCode, VoidCallback onRefused) => CodeCamera(onCode, onRefused);
 

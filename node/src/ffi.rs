@@ -4,7 +4,8 @@
 //! `kind u8 | number u64 | length u32 | data`, big-endian. Kinds: 1 save state,
 //! 2 write, 3 close, 4 event, 5 reply, 6 save vault, 7 save bulk, 8 save file,
 //! 9 request (data = `method length u8 | method | url length u16 | url | body`),
-//! 10 wipe, 11 contents of an opened file, 12 save backup.
+//! 10 wipe, 11 contents of an opened file, 12 save backup, 13 request through
+//! Tor (data as in 9), which must fail if Tor is not there.
 
 use crate::{Action, Node};
 use serde_json::Value;
@@ -25,9 +26,9 @@ fn encode(actions: Vec<Action>) -> Vec<u8> {
             Action::SaveVault(d) => (6, 0, d),
             Action::SaveBulk(d) => (7, 0, d),
             Action::SaveFile { file, sealed } => (8, file, sealed),
-            Action::Http { id, method, url, body } => {
+            Action::Http { id, method, url, body, tor } => {
                 let head = [&[method.len() as u8], method.as_bytes(), &(url.len() as u16).to_be_bytes(), url.as_bytes()];
-                (9, id, [&head.concat()[..], &body].concat())
+                (if tor { 13 } else { 9 }, id, [&head.concat()[..], &body].concat())
             }
             Action::Wipe => (10, 0, vec![]),
             Action::SaveRecovery(d) => (12, 0, d),
@@ -117,6 +118,25 @@ fn parse(json: &[u8]) -> Value {
     serde_json::from_slice(json).unwrap_or_default()
 }
 
+/// Turns a voice note into text. `data` is `length u32 | JSON | note`, and the
+/// JSON has the paths `model` and `vad`, and `lang`. Takes seconds, and needs no
+/// engine, so call it from its own thread. Returns JSON with `ok` or `error`.
+fn write_out(data: &[u8]) -> Vec<u8> {
+    let done = catch_unwind(|| {
+        let (json, note) = halves(data)?;
+        let j = parse(json);
+        let text = |k: &str| j[k].as_str().unwrap_or_default();
+        Some(mesh_voice::write_out(text("model").as_ref(), text("vad").as_ref(), text("lang"), note))
+    });
+    match done {
+        Ok(Some(Ok(t))) => serde_json::json!({"ok": t}),
+        Ok(Some(Err(e))) => serde_json::json!({"error": format!("{e:?}")}),
+        _ => serde_json::json!({"error": "Audio"}),
+    }
+    .to_string()
+    .into_bytes()
+}
+
 unsafe fn slice<'a>(p: *const u8, n: usize) -> &'a [u8] {
     if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
 }
@@ -144,7 +164,16 @@ pub unsafe extern "C" fn mesh_call(
 }
 
 /// # Safety
-/// `p` and `len` must come from one `mesh_call`.
+/// `data` must be valid for its length. Free the result with `mesh_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_write_out(data: *const u8, len: usize, out_len: *mut usize) -> *mut u8 {
+    let out = write_out(unsafe { slice(data, len) }).into_boxed_slice();
+    unsafe { *out_len = out.len() };
+    Box::into_raw(out) as *mut u8
+}
+
+/// # Safety
+/// `p` and `len` must come from one `mesh_call` or `mesh_write_out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mesh_free(p: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
@@ -188,6 +217,14 @@ pub extern "system" fn Java_dev_meshchat_mesh_1ble_MeshNative_call<'a>(
 ) -> jbyteArray {
     let data = env.convert_byte_array(&data).unwrap_or_default();
     let out = call(unsafe { &*(h as *const Handle) }, op as u32, link as u64, now as u64, &data);
+    env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_meshchat_mesh_1ble_MeshNative_writeOut<'a>(
+    env: JNIEnv<'a>, _: JClass<'a>, data: JByteArray<'a>,
+) -> jbyteArray {
+    let out = write_out(&env.convert_byte_array(&data).unwrap_or_default());
     env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 

@@ -1,0 +1,10 @@
+[package]
+name = "mesh-voice"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+# From GitHub: the package on crates.io is still under GPL-3.0.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "82df8aa" }

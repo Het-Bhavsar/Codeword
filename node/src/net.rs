@@ -19,7 +19,7 @@ impl Node {
         self.next_request += 1;
         let url = format!("{relay}/{path}");
         self.requests.insert(id, job);
-        Some(Action::Http { id, method, url, body })
+        Some(Action::Http { id, method, url, body, tor: self.state.tor })
     }
 
     /// `body` is `None` if there was no answer or its status was not 200.

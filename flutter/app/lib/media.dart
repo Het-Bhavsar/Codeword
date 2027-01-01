@@ -129,10 +129,12 @@ class Wave extends StatelessWidget {
 }
 
 class VoiceRow extends StatelessWidget {
-  const VoiceRow(this.store, this.file, {super.key, required this.color, required this.button, required this.onButton});
+  const VoiceRow(this.store, this.msg, {super.key, required this.color, required this.button, required this.onButton});
   final ChatStore store;
-  final Attachment file;
+  final Msg msg;
   final Color color, button, onButton;
+
+  Attachment get file => msg.file!;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -146,50 +148,80 @@ class VoiceRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: SizedBox(
           width: 250,
-          child: Row(
-            spacing: 11,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Press(
-                tooltip: mine && p.isPlaying ? 'Pause' : 'Play',
-                onTap: file.stored == null
-                    ? null
-                    : () => p.toggle(store, file).catchError((Object _) {
-                        if (context.mounted) toast(context, 'This voice note can’t be played.');
-                      }),
-                child: Morph(
-                  mine && p.isPlaying ? const Petal(8, .07) : const Petal(6, .1),
-                  color: button,
-                  size: 46,
-                  child: Icon(
-                    file.stored == null
-                        ? (file.isElsewhere ? Icons.smartphone : Icons.hourglass_empty)
-                        : mine && p.isPlaying
-                        ? Icons.pause
-                        : Icons.play_arrow,
-                    color: onButton,
-                    size: 27,
+              Row(
+                spacing: 11,
+                children: [
+                  Press(
+                    tooltip: mine && p.isPlaying ? 'Pause' : 'Play',
+                    onTap: file.stored == null
+                        ? null
+                        : () => p.toggle(store, file).catchError((Object _) {
+                            if (context.mounted) toast(context, 'This voice note can’t be played.');
+                          }),
+                    child: Morph(
+                      mine && p.isPlaying ? const Petal(8, .07) : const Petal(6, .1),
+                      color: button,
+                      size: 46,
+                      child: Icon(
+                        file.stored == null
+                            ? (file.isElsewhere ? Icons.smartphone : Icons.hourglass_empty)
+                            : mine && p.isPlaying
+                            ? Icons.pause
+                            : Icons.play_arrow,
+                        color: onButton,
+                        size: 27,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              Expanded(
-                child: LayoutBuilder(
-                  builder: (context, box) => GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: mine ? (d) => p.seek(file, d.localPosition.dx / box.maxWidth, v.length) : null,
-                    child: Wave(v.bars, color, played: played),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (context, box) => GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapUp: mine ? (d) => p.seek(file, d.localPosition.dx / box.maxWidth, v.length) : null,
+                        child: Wave(v.bars, color, played: played),
+                      ),
+                    ),
                   ),
-                ),
+                  Text(
+                    clockOf(mine ? p.at : v.length),
+                    style: TextStyle(fontSize: 14, color: color, fontFeatures: const [FontFeature.tabularFigures()]),
+                  ),
+                ],
               ),
-              Text(
-                clockOf(mine ? p.at : v.length),
-                style: TextStyle(fontSize: 14, color: color, fontFeatures: const [FontFeature.tabularFigures()]),
-              ),
+              ?_said(context),
             ],
           ),
         ),
       );
     },
   );
+
+  Widget? _said(BuildContext context) {
+    final said = msg.words;
+    if (said != null) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Text(said.isEmpty ? 'No words understood' : said, style: TextStyle(fontSize: 16.5, height: 1.3, color: color)),
+      );
+    }
+    if (store.language == null || file.stored == null) return null;
+    final busy = store.writing.contains(msg);
+    return TextButton(
+      style: TextButton.styleFrom(foregroundColor: color, padding: EdgeInsets.zero, minimumSize: const Size(0, 40)),
+      onPressed: busy
+          ? null
+          : () => store.writeOut(msg).catchError((Object _) {
+              if (context.mounted) toast(context, 'This voice note can’t be written out.');
+            }),
+      child: Text(
+        busy ? 'Writing it out…' : 'Write it out',
+        style: TextStyle(color: color, fontWeight: FontWeight.w700),
+      ),
+    );
+  }
 }
 
 typedef VoiceNote = ({Uint8List data, String name});
@@ -725,7 +757,7 @@ class _SharedPageState extends State<SharedPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  VoiceRow(s, m.file!, color: l.text, button: hue, onButton: ink),
+                  VoiceRow(s, m, color: l.text, button: hue, onButton: ink),
                   Text(when(m), style: TextStyle(fontSize: 14.5, color: l.faint)),
                 ],
               ),

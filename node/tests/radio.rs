@@ -52,6 +52,11 @@ struct Air {
     /// The relay's clock follows this world's.
     clock: Arc<AtomicU64>,
     requests: usize,
+    tor: bool,
+    /// Every piece that went over Bluetooth, as a listener nearby hears it.
+    radio: Vec<u8>,
+    /// Everything any phone ever wrote to its storage.
+    written: Vec<u8>,
 }
 
 impl Air {
@@ -64,7 +69,7 @@ impl Air {
                 Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![], backup: vec![], wiped: false }
             })
             .collect();
-        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0 }
+        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0, tor: false, radio: vec![], written: vec![] }
     }
 
     fn cmd(&mut self, i: usize, c: Value) -> Value {
@@ -109,6 +114,9 @@ impl Air {
             if self.phones[i].wiped && !matches!(a, Action::Event(_) | Action::Reply(_)) {
                 continue;
             }
+            if let Action::Save(d) | Action::SaveVault(d) | Action::SaveRecovery(d) | Action::SaveBulk(d) | Action::SaveFile { sealed: d, .. } = &a {
+                self.written.extend(d);
+            }
             match a {
                 Action::Save(d) => self.phones[i].disk[0] = d,
                 Action::SaveVault(d) => self.phones[i].disk[1] = d,
@@ -120,7 +128,8 @@ impl Air {
                     self.phones[i].files.clear();
                     self.phones[i].wiped = true;
                 }
-                Action::Http { id, method, url, body } => {
+                Action::Http { id, method, url, body, tor } => {
+                    assert_eq!(tor, self.tor);
                     self.wire.extend([url.as_bytes(), &body].concat());
                     self.requests += 1;
                     let answer = http(method, &url, &body);
@@ -132,6 +141,7 @@ impl Air {
                 Action::Reply(v) => reply = Some(v),
                 Action::Close { link } => self.cut(i, link),
                 Action::Write { link, chunk } => {
+                    self.radio.extend(&chunk);
                     if let Some(&(j, other)) = self.wires.get(&(i, link))
                         && !self.rng.gen_bool(self.loss)
                     {
@@ -189,6 +199,22 @@ impl Air {
     fn links(&self, i: usize) -> usize {
         self.wires.keys().filter(|(p, _)| *p == i).count()
     }
+}
+
+#[test]
+fn every_request_asks_for_tor_once_it_is_on() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.start_relay();
+    for i in 0..2 {
+        air.cmd(i, json!({"cmd": "set_tor", "on": true}));
+        assert_eq!(air.cmd(i, json!({"cmd": "status"}))["ok"]["tor"], true);
+    }
+    air.tor = true;
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "hi"}));
+    air.wait(60);
+    assert!(air.requests > 2);
+    assert!(air.phones[1].events.iter().any(|e| e["text"] == "hi"));
 }
 
 #[test]
@@ -963,4 +989,71 @@ fn a_linked_device_works_over_bluetooth_alone_and_through_a_lost_phone() {
     air.wait(30);
     assert_eq!((air.got(2, "new phone").len(), air.got(0, "new phone").len()), (1, 1));
     assert_eq!(air.got(3, "welcome back").len(), 1);
+}
+
+/// Every kind of thing the app sends, over Bluetooth and through the relay,
+/// must be unreadable on the air, at the relay and in storage.
+#[test]
+fn nothing_readable_leaves_or_is_stored() {
+    let mut air = Air::new(&["NameAsha", "NameBen", "NameTablet"]);
+    let ben = air.befriend(0, 1);
+    // Bluetooth only at first.
+    air.dial(0, 1, 182);
+    air.wait(30);
+    let kinds = |air: &mut Air, how: &str| {
+        let m = air.say(0, ben, &format!("text-{how}"));
+        air.wait(60);
+        air.cmd(1, json!({"cmd": "react", "contact": 1, "to": m, "emoji": format!("react-{how}")}));
+        air.cmd(0, json!({"cmd": "edit", "contact": ben, "to": m, "text": format!("edit-{how}")}));
+        let picture = B64.encode(format!("picture-{how}"));
+        let sent = air.cmd(0, json!({"cmd": "send_profile", "contact": ben, "revision": how.len(), "part": 0, "of": 1, "bio": format!("bio-{how}"), "picture": picture}));
+        assert!(sent["ok"].is_object(), "{sent}");
+        let g = air.cmd(0, json!({"cmd": "create_group", "name": format!("group-{how}"), "members": [ben]}))["ok"]["group"].clone();
+        air.wait(60);
+        air.cmd(1, json!({"cmd": "send", "group": g, "text": format!("ingroup-{how}")}));
+        air.wait(120);
+    };
+    kinds(&mut air, "near");
+    let heard = air.radio.len();
+    assert!(heard > 5_000 && air.wire.is_empty());
+
+    // Then only through the relay, with a file and a linked tablet.
+    for (_, link) in air.wires.keys().filter(|w| w.0 == 0).copied().collect::<Vec<_>>() {
+        air.cut(0, link);
+    }
+    air.start_relay();
+    air.wait(60);
+    kinds(&mut air, "relay");
+    let tablet = air.link(0, 2);
+    air.wait(120);
+    air.cmd(0, json!({"cmd": "share", "data": "shared-settings"}));
+    let r = air.cmd(0, json!({"cmd": "send_history", "device": tablet, "chats": "old-chats ".repeat(50)}));
+    assert!(r["ok"].is_object(), "{r}");
+    let note = b"voice-note ".repeat(5_000);
+    let c = json!({"cmd": "send_file", "contact": ben, "name": "file-name.m4a", "mime": "audio/mp4", "caption": "caption-words"});
+    let a = air.phones[0].node.command_with(&c, &note, air.now);
+    air.run(0, a);
+    air.wait(300);
+    assert!(air.radio.len() == heard && air.wire.len() > 50_000);
+
+    // All of it did arrive, readable, on the phones it was meant for.
+    let got = [0, 1, 2].map(|i| json!(air.phones[i].events).to_string()).concat();
+    let mut secrets = vec!["NameAsha", "NameBen", "shared-settings", "file-name.m4a", "caption-words"];
+    for s in ["text", "react", "edit", "bio", "group", "ingroup"] {
+        secrets.extend([format!("{s}-near"), format!("{s}-relay")].map(|s| &*s.leak()));
+    }
+    for s in &secrets {
+        assert!(got.contains(s), "{s} never arrived");
+    }
+    assert!(air.phones[1].files.values().any(|f| air.phones[1].node.open_file(f).is_some_and(|f| f == note)));
+    assert!(air.phones[2].events.iter().any(|e| e["type"] == "history"), "the old chats never arrived");
+
+    secrets.extend(["NameTablet", "picture-near", "picture-relay", "voice-note", "old-chats"]);
+    for s in secrets {
+        for (place, bytes) in [("the air", &air.radio), ("the relay", &air.wire), ("storage", &air.written)] {
+            for form in [s.to_string(), B64.encode(&s[..s.len() / 3 * 3])] {
+                assert!(!has(bytes, &form), "{s} can be read in {place}");
+            }
+        }
+    }
 }

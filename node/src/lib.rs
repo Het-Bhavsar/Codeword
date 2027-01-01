@@ -49,7 +49,7 @@ pub enum Action {
     Write { link: u64, chunk: Vec<u8> },
     Close { link: u64 },
     /// Do this request and report to `on_http`, also if it failed.
-    Http { id: u64, method: &'static str, url: String, body: Vec<u8> },
+    Http { id: u64, method: &'static str, url: String, body: Vec<u8>, tor: bool },
     /// JSON for the app. `id` is above 0 for events kept until `ack`.
     Event(Value),
     /// The answer to a command, as JSON.
@@ -80,6 +80,8 @@ struct State {
     relay: Option<String>,
     /// Opens the backup. Made from the 24 words, which are not kept.
     recovery: Option<Key>,
+    /// Whether requests go through the Tor app on this phone, or not at all.
+    tor: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

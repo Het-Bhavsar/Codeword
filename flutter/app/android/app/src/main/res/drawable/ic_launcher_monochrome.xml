@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 13 themed icon: 108dp canvas, mark inside the 66dp safe circle -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="100" android:viewportHeight="100">
+  <group android:pivotX="50" android:pivotY="50" android:scaleX="0.6" android:scaleY="0.6">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M47.27 82.67A34 34 0 1 0 19.32 58.37C21.38 65.56 19.60 65.04 15.40 78.53 14.04 81.93 18.26 84.58 21.66 83.90 29.14 82.88 37.17 81.25 47.27 82.67Z"/>
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="10.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M52.00 49.00L52.00 34.00M52.00 49.00L39.01 41.50M52.00 49.00L39.01 56.50M52.00 49.00L52.00 64.00M52.00 49.00L64.99 56.50M52.00 49.00L64.99 41.50"/>
+  </group>
+</vector>

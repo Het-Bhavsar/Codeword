@@ -42,6 +42,15 @@ final class Node {
     withUnsafeBytes(of: UInt32(d.count).bigEndian) { Array($0) } + [UInt8](d)
   }
 
+  /// Text of a voice note, as JSON. Takes seconds, so not on the main queue.
+  static func writeOut(_ json: String, _ note: Data) -> String {
+    let data = sized(Data(json.utf8)) + [UInt8](note)
+    var n = 0
+    let p = mesh_write_out(data, data.count, &n)
+    defer { mesh_free(p, n) }
+    return String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self)
+  }
+
   deinit { mesh_close(handle) }
 
   func linkUp(_ link: UInt64, dialer: Bool, maxChunk: Int) -> [Action] {
@@ -88,6 +97,8 @@ final class Node {
       case 6: out.append(.save(name: "vault", body))
       case 7: out.append(.save(name: "bulk", body))
       case 8: out.append(.save(name: "file_\(id)", body))
+      // There is no Tor app to go through on an iPhone, and going around it would be worse than failing.
+      case 13: out.append(.http(id: id, method: "", url: "", body: Data()))
       case 9:
         let b = [UInt8](body)
         let urlAt = 1 + Int(b[0]) + 2

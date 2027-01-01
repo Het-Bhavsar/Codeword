@@ -79,7 +79,11 @@ class MeshStatus {
     this.wait = Duration.zero,
     this.name = '',
     this.isLinked = false,
+    this.isTorOn = false,
   });
+
+  /// Whether the relay is only asked through Tor.
+  final bool isTorOn;
 
   /// Whether this device was added to the account of another phone, which alone
   /// can add people and devices.
@@ -595,6 +599,17 @@ class MeshBle {
 
   // The internet, which is off until there is a relay. Files need it.
 
+  /// Android only, and needs the Orbot app. While Orbot is off, nothing goes
+  /// over the internet.
+  Future<void> setTor(bool on) => _command({'cmd': 'set_tor', 'on': on});
+
+  /// Turns a voice note into text on this phone. [model] and [vad] are the
+  /// paths of a language file of tinyasr and its speech finder.
+  Future<String> writeOut(Uint8List note, {required String model, required String vad, required String language}) async {
+    final j = jsonDecode((await _invoke<String>('writeOut', [jsonEncode({'model': model, 'vad': vad, 'lang': language}), note]))!) as Map<String, dynamic>;
+    return j['ok'] as String? ?? (throw MeshException(j['error'] as String));
+  }
+
   /// An `https://` address, or null to use only Bluetooth.
   Future<void> setRelay(String? url) => _command({'cmd': 'set_relay', 'url': url ?? ''});
 
@@ -745,6 +760,7 @@ class MeshBle {
       wait: Duration(seconds: r['wait_secs'] as int),
       name: r['name'] as String? ?? '',
       isLinked: r['linked'] == true,
+      isTorOn: r['tor'] == true,
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

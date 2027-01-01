@@ -6,7 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
 import 'package:mesh_ble/mesh_ble.dart';
 
+import 'languages.dart';
 import 'look.dart' show homeRelay;
+import 'media.dart' show voiceOf;
 import 'phone.dart';
 
 enum MsgState { waiting, delivered, read, failed }
@@ -60,6 +62,9 @@ class Msg {
   bool read = false;
   bool failed = false;
 
+  /// What is said in a voice note. Empty if nothing was understood.
+  String? words;
+
   /// How it, or for one's own its receipt, reached this phone.
   MeshVia? via;
 
@@ -81,6 +86,7 @@ class Msg {
     if (delivered.isNotEmpty) 'got': delivered.toList(),
     if (read) 'read': true,
     if (failed) 'failed': true,
+    'words': ?words,
     'via': ?via?.name,
   };
 
@@ -103,6 +109,7 @@ class Msg {
       ..delivered = {...?(j['got'] as List?)?.cast<int>()}
       ..read = j['read'] == true
       ..failed = j['failed'] == true
+      ..words = j['words'] as String?
       ..via = MeshVia.values.asNameMap()[j['via']];
   }
 }
@@ -120,6 +127,9 @@ class Chat {
   /// Shown only in the hidden list, and nowhere else.
   bool isHidden = false;
 
+  /// New messages also go to this person's own AI tool.
+  bool isShared = false;
+
   bool get isGroup => group != null;
   String get key => isGroup ? 'g$group' : 'c$contact';
   Msg? get last => messages.isEmpty ? null : messages.last;
@@ -131,6 +141,7 @@ class Chat {
     'unread': unread,
     'vanish': ?vanish?.inSeconds,
     if (isHidden) 'hidden': true,
+    if (isShared) 'shared': true,
     'messages': [for (final m in messages) m.toJson()],
   };
 
@@ -138,7 +149,8 @@ class Chat {
     final c = Chat(contact: j['contact'] as int?, group: j['group'] as String?)
       ..unread = j['unread'] as int
       ..vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int)
-      ..isHidden = j['hidden'] == true;
+      ..isHidden = j['hidden'] == true
+      ..isShared = j['shared'] == true;
     c.messages.addAll([for (final m in j['messages'] as List) Msg.from_(m as Map<String, dynamic>)]);
     return c;
   }
@@ -284,6 +296,132 @@ class ChatStore extends ChangeNotifier {
 
   bool get isLinked => status?.isLinked ?? false;
 
+  /// The code of the language voice notes are written out in. Null while that is off.
+  String? language;
+
+  /// Write out every voice note as it arrives, not only when asked.
+  bool isWritingAll = false;
+
+  /// Voice notes being written out now.
+  final writing = <Msg>{};
+  Future<void> _writer = Future.value();
+
+  /// The contact that is this person's own AI tool, if there is one.
+  int? tool;
+
+  static String _packOf(String code) => languages.firstWhere((l) => l.$3 == code).$4;
+
+  /// Fetches what is missing for [code]. [onPart] gets how much is done, from 0 to 1.
+  Future<void> setLanguage(String? code, void Function(double) onPart) async {
+    if (code == null) {
+      await _do(() async => language = null);
+      return Phone.on.dropWords();
+    }
+    final old = language == null ? null : _packOf(language!);
+    final need = [
+      for (final f in [speechFinder, _packOf(code)])
+        if (!await Phone.on.hasWords(f)) f,
+    ];
+    final all = need.fold(0, (n, f) => n + packs[f]!.$1);
+    // One language at a time, because each takes this much room.
+    if (need.isNotEmpty && old != null && old != _packOf(code)) await Phone.on.dropWords();
+    var got = 0;
+    for (final f in {if (need.isNotEmpty) speechFinder, ...need}) {
+      if (!await Phone.on.hasWords(f)) await Phone.on.getWords(f, (n) => onPart((got += n) / all));
+    }
+    await _do(() async => language = code);
+  }
+
+  Future<void> setWritingAll(bool on) => _do(() async => isWritingAll = on);
+
+  /// Turns a voice note into text on this phone. Passes errors on.
+  Future<void> writeOut(Msg m) {
+    final stored = m.file?.stored, code = language;
+    if (stored == null || code == null || writing.contains(m)) return Future.value();
+    writing.add(m);
+    notifyListeners();
+    // One at a time: each takes much memory.
+    final done = _writer.then((_) async {
+      try {
+        final data = await file(stored);
+        if (data == null) return;
+        final said = await mesh.writeOut(
+          data,
+          model: await Phone.on.wordsPath(_packOf(code)),
+          vad: await Phone.on.wordsPath(speechFinder),
+          language: code,
+        );
+        // It may have been locked, deleted or disappeared meanwhile.
+        if (!_chats.values.any((c) => c.messages.contains(m)) || m.deleted) return;
+        await _do(() async => m.words = said.trim());
+      } finally {
+        writing.remove(m);
+        notifyListeners();
+      }
+    });
+    _writer = done.catchError((Object _) {});
+    return done;
+  }
+
+  // The person's own AI tool. It is a contact like any other, with its own
+  // keys, and gets copies of the chats shared with it.
+
+  Future<void> setTool(int? contact) => _do(() async {
+    tool = contact;
+    for (final c in _chats.values) {
+      if (c.isShared) await _stopSharing(c);
+    }
+  });
+
+  /// Chats that may be shared. Hidden ones may not.
+  List<Chat> get shareable => chats.where((c) => c.contact != tool || c.isGroup).toList();
+
+  Future<void> setShared(Chat c, bool on) => _do(() async {
+    if (!on) return _stopSharing(c);
+    if (tool == null || isLinked || c.isHidden) return;
+    // First, so that nothing is shared that the other person was not told of.
+    await _say(c, 'I now share new messages of this chat with my own AI tool.');
+    c.isShared = true;
+  });
+
+  Future<void> _stopSharing(Chat c) async {
+    c.isShared = false;
+    await _say(c, 'I stopped sharing this chat with my AI tool.');
+  }
+
+  Future<void> _say(Chat c, String text) async {
+    final id = c.isGroup ? await mesh.sendToGroup(c.group!, text) : await mesh.send(c.contact!, text);
+    _add(c, Msg(id, from: null, text: text, at: DateTime.now()));
+  }
+
+  static const _copyStart = '{"chat":';
+
+  /// Disappearing messages and files stay out.
+  Future<void> _copy(Chat c, Msg m) async {
+    if (!c.isShared || c.isHidden || tool == null || isLinked || m.vanish != null || m.text.isEmpty) return;
+    String pack(String text) => jsonEncode({
+      'chat': titleOf(c),
+      'from': m.isMine ? 'the owner' : nameOf(m.from),
+      'text': text,
+      'at': m.at.millisecondsSinceEpoch ~/ 1000,
+    });
+    var text = m.text, out = pack(text);
+    while (utf8.encode(out).length > 2400 && text.isNotEmpty) {
+      text = String.fromCharCodes(text.runes.take(text.runes.length * 4 ~/ 5));
+      out = pack('$text…');
+    }
+    try {
+      await mesh.send(tool!, out);
+    } on MeshException {
+      // The chat itself matters more than the copy.
+    }
+  }
+
+  Future<void> setTor(bool on) => _do(() async {
+    await mesh.setTor(on);
+    status = await mesh.status();
+  });
+
   /// Calls for help going on nearby.
   List<MeshHelp> _helps = [];
 
@@ -361,6 +499,7 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> setHidden(Chat c, bool on) => _do(() async {
     c.isHidden = on;
+    if (on && c.isShared) await _stopSharing(c);
     await _share({'chat': c.key, 'hidden': on});
   });
 
@@ -567,6 +706,9 @@ class ChatStore extends ChangeNotifier {
       _hasRelay = j['has_relay'] == true;
       isHelpOn = j['help'] != false;
       isLinking = j['linking'] == true;
+      language = j['language'] as String?;
+      isWritingAll = j['write_all'] == true;
+      tool = j['tool'] as int?;
       _owed.addAll([...?(j['owed'] as List?)?.cast<int>()]);
       _history = j['history'] as String?;
       lost = [...?(j['lost'] as List?)?.cast<String>()];
@@ -633,6 +775,9 @@ class ChatStore extends ChangeNotifier {
     _early.clear();
     _owed.clear();
     _history = null;
+    language = null;
+    isWritingAll = false;
+    tool = null;
     devices = [];
     contacts = {};
     groups = {};
@@ -794,6 +939,9 @@ class ChatStore extends ChangeNotifier {
       if (_hasRelay) 'has_relay': true,
       if (!isHelpOn) 'help': false,
       if (isLinking) 'linking': true,
+      'language': ?language,
+      if (isWritingAll) 'write_all': true,
+      'tool': ?tool,
       if (_owed.isNotEmpty) 'owed': _owed.toList(),
       'history': ?_history,
       if (lost.isNotEmpty) 'lost': lost,
@@ -952,6 +1100,9 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> _apply(MeshEvent e) async {
     switch (e) {
+      // What this person's main phone sent to their tool.
+      case MeshMessage() when e.isMine && e.group == null && e.text.startsWith(_copyStart):
+        return;
       case MeshMessage():
         if ((e.contact != 0 && !contacts.containsKey(e.contact)) || (e.group != null && !groups.containsKey(e.group))) await _people();
         final c = chatWith(contact: e.group == null ? e.contact : null, group: e.group);
@@ -979,6 +1130,7 @@ class ChatStore extends ChangeNotifier {
           c.unread++;
           if (c == _open) await _seen(c);
         }
+        await _copy(c, m);
         for (final x in [..._early]) {
           final about = switch (x) {
             MeshChange() => x.messageId,
@@ -1022,11 +1174,12 @@ class ChatStore extends ChangeNotifier {
               ..stored = e.stored
               ..isElsewhere = false;
             m.warnings.addAll(e.warnings);
+            if (isWritingAll && !m.isMine && voiceOf(m.file) != null) writeOut(m).ignore();
           }
         }
       case MeshDelivered():
         if (_told[e.contact]?.$2.remove(e.messageId) ?? false) return;
-        if (_mine(e.messageId) == null) return _wait(e);
+        if (_mine(e.messageId) == null) return e.contact == tool ? null : _wait(e);
         _mine(e.messageId)
           ?..delivered.add(e.contact)
           ..via = e.via;
@@ -1084,6 +1237,7 @@ class ChatStore extends ChangeNotifier {
     _dropFile(m);
     m
       ..text = ''
+      ..words = null
       ..deleted = true
       ..warnings = []
       ..reactions = {};
@@ -1124,7 +1278,9 @@ class ChatStore extends ChangeNotifier {
     final id = c.isGroup
         ? await mesh.sendToGroup(c.group!, text, replyTo: replyTo?.id, vanishAfter: c.vanish)
         : await mesh.send(c.contact!, text, replyTo: replyTo?.id, vanishAfter: c.vanish);
-    _add(c, Msg(id, from: null, text: text, at: DateTime.now(), replyTo: replyTo?.id, vanish: c.vanish));
+    final m = Msg(id, from: null, text: text, at: DateTime.now(), replyTo: replyTo?.id, vanish: c.vanish);
+    _add(c, m);
+    await _copy(c, m);
   });
 
   Future<void> sendFile(Chat c, Uint8List data, String name, String mime, {String caption = ''}) => _do(() async {
@@ -1220,6 +1376,12 @@ class ChatStore extends ChangeNotifier {
     final c = _chats.remove(key);
     if (c == null) return;
     c.messages.forEach(_dropFile);
+    if (c.contact != null && c.contact == tool) {
+      tool = null;
+      for (final o in _chats.values) {
+        o.isShared = false;
+      }
+    }
     _checked.remove(c.contact);
     _moved.remove(c.contact);
     for (final m in [_profiles, _faces, _told, _pieces]) {

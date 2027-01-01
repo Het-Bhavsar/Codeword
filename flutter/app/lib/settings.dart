@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 
 import 'devices.dart';
+import 'extras.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
@@ -248,7 +249,34 @@ class SettingsPage extends StatelessWidget {
             subtitle: Text(st?.relay ?? 'Not set. Photos and files need one.'),
             onTap: () => _relay(context),
           ),
+          // iPhones have no Tor app that offers a way in for others.
+          if (Theme.of(context).platform == TargetPlatform.android)
+            SwitchListTile(
+              secondary: const Icon(Icons.layers_outlined),
+              title: const Text('Send through Tor'),
+              subtitle: const Text('Hides your address from the relay. Slower, and blocked on some networks.'),
+              value: st?.isTorOn ?? false,
+              onChanged: (on) async {
+                if (!on ||
+                    await confirm(
+                      context,
+                      'Send through Tor?',
+                      'This needs the free app Orbot, switched on. While Orbot is off, nothing goes over the internet. Bluetooth keeps working.',
+                      'Turn on',
+                    )) {
+                  await store.setTor(on);
+                }
+              },
+            ),
         ], note: 'This phone also passes on other people’s messages. It cannot read them.'),
+        Section(null, [
+          ListTile(
+            leading: const Icon(Icons.extension_outlined),
+            title: const Text('Extras'),
+            subtitle: const Text('Voice notes as text, and your own AI tool'),
+            onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => ExtrasPage(store))),
+          ),
+        ]),
         Section('Appearance', [
           for (final (key, name) in const [('system', 'Same as phone'), ('light', 'Light'), ('dark', 'Dark')])
             ListTile(

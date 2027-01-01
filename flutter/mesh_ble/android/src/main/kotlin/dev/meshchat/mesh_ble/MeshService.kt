@@ -54,7 +54,7 @@ internal class MeshService : Service() {
             PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
         }
         return Notification.Builder(this, channel)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(text)
             .setContentIntent(open)
             .setAutoCancel(channel == MESSAGES)

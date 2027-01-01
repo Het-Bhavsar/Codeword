@@ -83,6 +83,14 @@ class MeshBlePlugin :
                 val (json, file) = call.arguments as List<*>
                 core.sendFile(json as String, file as ByteArray) { result.success(it) }
             }
+            "writeOut" -> {
+                val (json, note) = call.arguments as List<*>
+                val main = Handler(Looper.getMainLooper())
+                thread {
+                    val text = MeshNode.writeOut(json as String, note as ByteArray)
+                    main.post { result.success(text) }
+                }
+            }
             "openFile" -> core.openFile((call.arguments as Number).toLong()) { result.success(it) }
             "deleteFile" -> {
                 core.deleteFile((call.arguments as Number).toLong())

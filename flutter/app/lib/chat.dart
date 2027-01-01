@@ -882,7 +882,7 @@ class _BubbleState extends State<_Bubble> {
           file.isImage
               ? _Photo(store, chat, m, onReply)
               : voiceOf(file) != null
-              ? VoiceRow(store, file, color: text, button: mine ? ink : hue, onButton: mine ? hue : ink)
+              ? VoiceRow(store, m, color: text, button: mine ? ink : hue, onButton: mine ? hue : ink)
               : _FileRow(store, m, ink: text, soft: soft),
         if (m.warnings.isNotEmpty && !m.deleted) _Warning(m.warnings),
         Stack(

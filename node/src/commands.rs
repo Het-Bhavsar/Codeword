@@ -229,6 +229,7 @@ impl Node {
                 "has_recovery": self.state.recovery.is_some(),
                 "wait_secs": self.state.try_again_at.saturating_sub(now),
                 "relay": self.state.relay,
+                "tor": self.state.tor,
                 "online": self.online,
                 "name": self.engine.name(),
                 "nearby": self.engine.nearby(),
@@ -404,6 +405,10 @@ impl Node {
                     return Err("BadAddress".into());
                 }
                 self.state.relay = (!url.is_empty()).then(|| url.into());
+                json!({})
+            }
+            "set_tor" => {
+                self.state.tor = c["on"] == true;
                 json!({})
             }
             _ => return Err("UnknownCommand".into()),

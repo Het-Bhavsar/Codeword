@@ -57,6 +57,26 @@ class FakePhone extends Phone {
   @override
   Future<void> tidy() async {}
 
+  // Language files: what is there, and what was fetched.
+  final words = <String>{}, fetched = <String>[];
+  bool hasWeb = true;
+  Completer<String>? said;
+  final wrote = <Map<String, dynamic>>[];
+  @override
+  Future<String> wordsPath(String file) async => '/voice/$file';
+  @override
+  Future<bool> hasWords(String file) async => words.contains(file);
+  @override
+  Future<void> getWords(String file, void Function(int bytes) onBytes) async {
+    if (!hasWeb) throw Exception('no internet');
+    onBytes(1000);
+    fetched.add(file);
+    words.add(file);
+  }
+
+  @override
+  Future<void> dropWords() async => words.clear();
+
   FakePhone(WidgetTester tester) {
     final m = tester.binding.defaultBinaryMessenger;
     Phone.on = this;
@@ -92,6 +112,7 @@ class FakePhone extends Phone {
   String? facePin, recovery, backup;
   int wait = 0;
   List<Map<String, Object?>> helps = [];
+  bool tor = false;
   bool refusesFace = false, exported = false;
   final commands = <Map<String, dynamic>>[];
   final kept = <Map<String, Object?>>[];
@@ -135,6 +156,10 @@ class FakePhone extends Phone {
         contacts = [
           {'id': 1, 'name': 'Ben Roy', 'safety': '11111 22222'},
         ];
+      case 'writeOut':
+        wrote.add(jsonDecode((call.arguments as List)[0] as String) as Map<String, dynamic>);
+        final r = await said!.future;
+        return r == 'BAD' ? jsonEncode({'error': 'Audio'}) : jsonEncode({'ok': r});
       case 'openFile':
         return files[call.arguments as int];
       case 'deleteFile':
@@ -177,7 +202,7 @@ class FakePhone extends Phone {
       case 'status':
         return {
           'name': name, 'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
-          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby, 'linked': linked,
+          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby, 'linked': linked, 'tor': tor,
         };
       case 'helps' || 'help_come':
         return {'calls': helps};
@@ -189,6 +214,8 @@ class FakePhone extends Phone {
         return {'calls': helps};
       case 'load_chats':
         return {'chats': chats};
+      case 'set_tor':
+        tor = c['on'] as bool;
       case 'save_chats':
         chats = c['chats'] as String;
       case 'set_pin':

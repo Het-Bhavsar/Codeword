@@ -42,6 +42,24 @@ String explain(String code) => switch (code) {
   _ => 'Could not start ($code).',
 };
 
+/// The icon and the name. The icon brings its own dark ground, so it fits both looks.
+class Brand extends StatelessWidget {
+  const Brand({super.key});
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisAlignment: MainAxisAlignment.center,
+    spacing: 12,
+    children: [
+      ClipRRect(
+        borderRadius: BorderRadius.circular(13),
+        child: Image.asset('assets/icon.png', width: 46, height: 46, excludeFromSemantics: true),
+      ),
+      const Text(appName, style: TextStyle(fontSize: 27, fontWeight: FontWeight.w800)),
+    ],
+  );
+}
+
 class WelcomePage extends StatefulWidget {
   const WelcomePage(this.store, {super.key});
   final ChatStore store;
@@ -79,6 +97,8 @@ class _WelcomePageState extends State<WelcomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                const Brand(),
+                const SizedBox(height: 10),
                 const RouteStory(),
                 const SizedBox(height: 26),
                 Text(

@@ -8,6 +8,7 @@ internal object MeshNative {
     @JvmStatic external fun recover(key: ByteArray, words: ByteArray, file: ByteArray, now: Long): Long
     @JvmStatic external fun call(handle: Long, op: Int, link: Long, now: Long, data: ByteArray): ByteArray
     @JvmStatic external fun close(handle: Long)
+    @JvmStatic external fun writeOut(data: ByteArray): ByteArray
 }
 
 internal sealed interface Action {
@@ -15,7 +16,7 @@ internal sealed interface Action {
     class Save(val name: String, val data: ByteArray) : Action
     /** The sealed account, for a place that the phone backs up. */
     class SaveBackup(val data: ByteArray) : Action
-    class Http(val id: Long, val method: String, val url: String, val body: ByteArray) : Action
+    class Http(val id: Long, val method: String, val url: String, val body: ByteArray, val tor: Boolean) : Action
     object Wipe : Action
     class Write(val link: Long, val chunk: ByteArray) : Action
     class Close(val link: Long) : Action
@@ -40,6 +41,10 @@ internal class MeshNode private constructor(private val handle: Long, private va
             val h = MeshNative.recover(key, words.toByteArray(), file, now())
             return if (h == 0L) null else MeshNode(h, now)
         }
+
+        /** Text of a voice note, as JSON. Takes seconds, so not on the main thread. */
+        fun writeOut(json: String, note: ByteArray) =
+            MeshNative.writeOut(sized(json.toByteArray()) + note).decodeToString()
 
         private fun sized(b: ByteArray) = ByteBuffer.allocate(4 + b.size).putInt(b.size).put(b).array()
     }
@@ -81,11 +86,11 @@ internal class MeshNode private constructor(private val handle: Long, private va
                 4 -> Action.Event(body.decodeToString())
                 5 -> Action.Reply(body.decodeToString())
                 8 -> Action.Save("file_$id", body)
-                9 -> {
+                9, 13 -> {
                     val r = ByteBuffer.wrap(body)
                     val method = ByteArray(r.get().toInt()).also { r.get(it) }.decodeToString()
                     val url = ByteArray(r.getShort().toInt() and 0xFFFF).also { r.get(it) }.decodeToString()
-                    Action.Http(id, method, url, ByteArray(r.remaining()).also { r.get(it) })
+                    Action.Http(id, method, url, ByteArray(r.remaining()).also { r.get(it) }, kind == 13)
                 }
                 10 -> Action.Wipe
                 12 -> Action.SaveBackup(body)

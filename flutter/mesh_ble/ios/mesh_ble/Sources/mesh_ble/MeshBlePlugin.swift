@@ -49,6 +49,14 @@ public class MeshBlePlugin: NSObject, FlutterPlugin, FlutterStreamHandler, UIDoc
         let file = a[1] as? FlutterStandardTypedData
       else { return result(FlutterError(code: "BadArguments", message: nil, details: nil)) }
       core.sendFile(json, file.data) { result($0) }
+    case "writeOut":
+      guard let a = call.arguments as? [Any], a.count == 2, let json = a[0] as? String,
+        let note = a[1] as? FlutterStandardTypedData
+      else { return result(FlutterError(code: "BadArguments", message: nil, details: nil)) }
+      DispatchQueue.global(qos: .userInitiated).async {
+        let text = Node.writeOut(json, note.data)
+        DispatchQueue.main.async { result(text) }
+      }
     case "openFile":
       core.openFile((call.arguments as? NSNumber)?.int64Value ?? 0) {
         result($0.map { FlutterStandardTypedData(bytes: $0) })

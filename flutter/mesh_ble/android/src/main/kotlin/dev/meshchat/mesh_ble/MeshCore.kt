@@ -17,6 +17,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.security.GeneralSecurityException
 import java.security.KeyStore
@@ -33,6 +35,8 @@ import javax.crypto.spec.GCMParameterSpec
  */
 internal class MeshCore private constructor(private val context: Context) : MeshRadio.Listener {
     companion object {
+        /** Where Orbot, the Tor app, listens. Without it, requests fail. */
+        private val TOR = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 9050))
         private const val TICK_MS = 5_000L
         private const val LOG_BYTES = 512 * 1024L
         private const val ANSWER_BYTES = 8 * 1024 * 1024
@@ -278,7 +282,7 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     }
 
     private fun fetch(a: Action.Http): ByteArray? {
-        val c = URL(a.url).openConnection() as HttpURLConnection
+        val c = URL(a.url).openConnection(if (a.tor) TOR else Proxy.NO_PROXY) as HttpURLConnection
         try {
             c.requestMethod = a.method
             c.connectTimeout = 15_000
