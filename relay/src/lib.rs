@@ -1,6 +1,7 @@
 //! A mailbox relay. It stores encrypted packets and file pieces under random
 //! names for 72 hours, keeps everything in memory and logs nothing. It has no
-//! accounts and cannot tell who a mailbox belongs to.
+//! accounts and cannot tell who a mailbox belongs to. Callers' addresses are
+//! held in memory for up to an hour, only to slow down floods.
 //!
 //! PUT  /m/{mailbox}   store a packet      GET /m/{mailbox}  list its packets
 //! POST /r             reveal a token      GET /r/{id}       fetch a token
@@ -13,10 +14,17 @@ use mesh_core::packet::{LIFETIME_HOURS, Packet, SIZES};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tiny_http::{Method, Request, Response, Server};
 
 const MAX_PER_MAILBOX: usize = 200;
-const MAX_BYTES: usize = 1 << 30;
+const MAX_BYTES: usize = 256 << 20;
+const WORKERS: usize = 16;
+/// For each internet address. Whole neighbourhoods can share one behind a
+/// mobile carrier, so both are generous.
+const BURST: f64 = 3000.0;
+const PER_SECOND: f64 = 20.0;
+const BYTES_PER_ADDRESS: usize = 64 << 20;
 const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
 type Name = [u8; 16];
 
@@ -141,24 +149,87 @@ fn unhex(s: &str) -> Option<Name> {
     Some(out)
 }
 
-pub fn serve(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64) {
-    let mut cleaned = clock();
-    for mut req in server.incoming_requests() {
-        let now = clock();
-        if now >= cleaned + 600 {
-            store.lock().unwrap().clean(now);
-            cleaned = now;
+#[derive(Default)]
+struct Guard(HashMap<String, Caller>);
+
+struct Caller {
+    left: f64,
+    seen: u64,
+    since: u64,
+    bytes: usize,
+}
+
+impl Guard {
+    fn allows(&mut self, who: &str, upload: usize, now: u64) -> bool {
+        let c = self.0.entry(who.into()).or_insert(Caller { left: BURST, seen: now, since: now, bytes: 0 });
+        c.left = (c.left + now.saturating_sub(c.seen) as f64 * PER_SECOND).min(BURST);
+        c.seen = now;
+        if now >= c.since + 3600 {
+            (c.since, c.bytes) = (now, 0);
         }
-        let (code, body) = handle(&mut req, store, now).unwrap_or((400, vec![]));
-        let _ = req.respond(Response::from_data(body).with_status_code(code));
+        if c.left < 1.0 || c.bytes + upload > BYTES_PER_ADDRESS {
+            return false;
+        }
+        c.left -= 1.0;
+        c.bytes += upload;
+        true
     }
+
+    fn clean(&mut self, now: u64) {
+        self.0.retain(|_, c| c.seen + 3600 > now);
+    }
+}
+
+/// The address of the caller. Behind a host's own front door it is in
+/// `header`, which must be one that the front door always overwrites.
+fn caller(req: &Request, header: Option<&str>) -> String {
+    let told = header.and_then(|h| req.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(h)));
+    match told {
+        Some(h) => h.value.as_str().chars().take(64).collect(),
+        None => req.remote_addr().map_or_else(String::new, |a| a.ip().to_string()),
+    }
+}
+
+pub fn serve(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync) {
+    serve_behind(server, store, clock, None);
+}
+
+pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync, header: Option<&str>) {
+    let cleaned = AtomicU64::new(clock());
+    let guard = Mutex::new(Guard::default());
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS {
+            s.spawn(|| {
+                // One slow caller holds up one worker, not everybody.
+                for mut req in server.incoming_requests() {
+                    let now = clock();
+                    let last = cleaned.load(Ordering::SeqCst);
+                    if now >= last + 600 && cleaned.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        store.lock().unwrap().clean(now);
+                        guard.lock().unwrap().clean(now);
+                    }
+                    let upload = req.body_length().unwrap_or(0);
+                    let allowed = guard.lock().unwrap().allows(&caller(&req, header), upload, now);
+                    let (code, body) = if allowed { handle(&mut req, store, now).unwrap_or((400, vec![])) } else { (429, vec![]) };
+                    let _ = req.respond(Response::from_data(body).with_status_code(code));
+                }
+            });
+        }
+    });
 }
 
 fn handle(req: &mut Request, store: &Mutex<Store>, now: u64) -> Option<(u16, Vec<u8>)> {
     let limit = (PIECE + 16).max(SIZES[SIZES.len() - 1]) as u64 + 1;
+    // Chunked uploads hide their size from the limits.
+    if req.method() == &Method::Put && req.body_length().is_none_or(|n| n as u64 >= limit) {
+        return None;
+    }
     let mut body = vec![];
     req.as_reader().take(limit).read_to_end(&mut body).ok()?;
     let url = req.url().to_string();
+    if url == "/" {
+        return Some((200, b"Airmate test relay. It cannot read what it carries.".to_vec()));
+    }
     let mut parts = url.trim_start_matches('/').split('/');
     let (kind, name) = (parts.next()?, parts.next().unwrap_or(""));
     let mut s = store.lock().unwrap();
@@ -178,5 +249,30 @@ fn handle(req: &mut Request, store: &Mutex<Store>, now: u64) -> Option<(u16, Vec
         (Method::Put, "b") => stored(s.put_blob(unhex(name)?, body, now)),
         (Method::Get, "b") => Some(s.blob(&unhex(name)?).map_or((404, vec![]), |d| (200, d.to_vec()))),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_is_slowed_and_others_are_not() {
+        let mut g = Guard::default();
+        let passed = (0..5000).filter(|_| g.allows("a", 0, 100)).count();
+        assert_eq!(passed, BURST as usize);
+        assert!(g.allows("b", 0, 100));
+        assert!(g.allows("a", 0, 101), "a second later there is room again");
+    }
+
+    #[test]
+    fn one_address_cannot_fill_the_store() {
+        let mut g = Guard::default();
+        let piece = PIECE + 16;
+        let passed = (0..2500).filter(|_| g.allows("a", piece, 100)).count();
+        assert_eq!(passed, BYTES_PER_ADDRESS / piece);
+        assert!(g.allows("a", piece, 3700), "an hour later it can again");
+        g.clean(9000);
+        assert!(g.0.is_empty(), "addresses are forgotten");
     }
 }
