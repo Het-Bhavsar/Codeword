@@ -115,7 +115,14 @@ class _HomePageState extends State<HomePage> {
                       ? null
                       : NearField(
                           people: [
-                            for (final c in people) Someone(c.contact!, s.titleOf(c), isChecked: s.isChecked(c.contact), unread: c.unread),
+                            for (final c in people)
+                              Someone(
+                                c.contact!,
+                                s.titleOf(c),
+                                picture: s.faceOf(c.contact),
+                                isChecked: s.isChecked(c.contact),
+                                unread: c.unread,
+                              ),
                           ],
                           onOpen: (who, from) => openChat(context, s, s.chatWith(contact: who.id), from),
                         ),
@@ -320,7 +327,15 @@ class _ChatRow extends StatelessWidget {
         child: Row(
           spacing: 14,
           children: [
-            Avatar(title, key: face, seed: seedOf(chat), size: 56, isGroup: chat.isGroup, isChecked: store.isChecked(chat.contact)),
+            Avatar(
+              title,
+              key: face,
+              picture: store.faceOf(chat.contact),
+              seed: seedOf(chat),
+              size: 56,
+              isGroup: chat.isGroup,
+              isChecked: store.isChecked(chat.contact),
+            ),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

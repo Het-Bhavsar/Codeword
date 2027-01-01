@@ -4,6 +4,7 @@ import 'package:mesh_ble/mesh_ble.dart';
 import 'look.dart';
 import 'motion.dart';
 import 'people.dart';
+import 'profile.dart';
 import 'setup.dart';
 import 'start.dart';
 import 'store.dart';
@@ -98,6 +99,39 @@ class SettingsPage extends StatelessWidget {
     return ListView(
       padding: EdgeInsets.only(top: 8, bottom: MediaQuery.paddingOf(context).bottom + 12),
       children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+          child: Press(
+            onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => ProfilePage(store))),
+            label: 'Your profile',
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(34)),
+              child: Row(
+                spacing: 16,
+                children: [
+                  Avatar(st?.name ?? '', picture: store.myFace, seed: 0, size: 76),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(st?.name ?? '', style: const TextStyle(fontSize: 23, height: 1.15, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 3),
+                        Text(
+                          store.me.bio.isEmpty ? 'Add a picture or a line about you' : store.me.bio,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: l.faint, fontSize: 16, height: 1.3),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(Icons.edit_outlined, color: l.faint),
+                ],
+              ),
+            ),
+          ),
+        ),
         Section(
           'Lock',
           [

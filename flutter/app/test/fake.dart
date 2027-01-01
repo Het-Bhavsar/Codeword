@@ -35,7 +35,7 @@ class FakePhone {
   String clipboard = '';
   bool isSetUp = true, locked = false, hasPin = false, online = true;
   String? relay = 'https://relay.example';
-  String pin = '', chats = '';
+  String pin = '', chats = '', name = 'Asha';
   List<Map<String, Object?>> contacts = [], groups = [];
   List<int> nearby = [];
   List<Object?>? biometrics;
@@ -120,7 +120,7 @@ class FakePhone {
         return groups;
       case 'status':
         return {
-          'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
+          'name': name, 'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
           'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby,
         };
       case 'load_chats':
@@ -156,7 +156,7 @@ class FakePhone {
       case 'create_group':
         groups.add({'id': 'g1', 'name': c['name'], 'admin': true, 'members': c['members'], 'strangers': 0});
         return {'group': 'g1'};
-      case 'send' || 'react' || 'edit' || 'delete' || 'read':
+      case 'send' || 'send_profile' || 'react' || 'edit' || 'delete' || 'read':
         return {'msg': 'm${_next++}'};
       case 'wipe':
         isSetUp = locked = hasPin = false;

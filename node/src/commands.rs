@@ -1,6 +1,7 @@
 //! What the app's screens can ask for.
 
 use crate::{Action, Node, Opened, file_id, hex, recovery, seal};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use mesh_core::engine::{GroupId, MAX_BODY};
 use mesh_core::{Body, vault::VaultError};
 use serde_json::{Value, json};
@@ -9,6 +10,11 @@ const PIN_DIGITS: usize = 6;
 /// After this many wrong PINs in a row, each further try has to wait.
 const FREE_TRIES: u32 = 5;
 const LONGEST_WAIT_SECS: u64 = 3600;
+/// Of a profile picture in one message. Each passes through other people's
+/// phones, so the whole picture is small too.
+pub(crate) const PICTURE_PART: usize = 2200;
+pub(crate) const PICTURE_PARTS: u64 = 5;
+pub(crate) const BIO_BYTES: usize = 480;
 /// Someone shown the decoy could otherwise guess the real PIN by changing the
 /// decoy's to each possible one.
 const PIN_CHANGE_SECS: u64 = 60;
@@ -172,7 +178,7 @@ impl Node {
         self.state.wrong_pins = 0;
         self.state.try_again_at = 0;
         self.decoy = opened.decoy.then(|| {
-            let mut d = Node::create("", self.key);
+            let mut d = Node::create(self.engine.name(), self.key);
             d.state.has_pin = true;
             d.state.recovery = self.state.recovery;
             Box::new(d)
@@ -196,6 +202,7 @@ impl Node {
                 "wait_secs": self.state.try_again_at.saturating_sub(now),
                 "relay": self.state.relay,
                 "online": self.online,
+                "name": self.engine.name(),
                 "nearby": self.engine.nearby(),
             }),
             "invite" => json!({"card": self.engine.invite(now)}),
@@ -254,6 +261,24 @@ impl Node {
                 .map_err(why)?;
                 *out = o;
                 json!({"msg": hex(&id), "file": sent_file, "sent_at": now})
+            }
+            "send_profile" => {
+                let (part, of) = (c["part"].as_u64().unwrap_or(0), c["of"].as_u64().unwrap_or(0));
+                let picture = B64.decode(text("picture")).map_err(|_| "BadPicture")?;
+                if part >= of || of > PICTURE_PARTS || picture.len() > PICTURE_PART || text("bio").len() > BIO_BYTES {
+                    return Err("TooBig".into());
+                }
+                let body = Body::Profile {
+                    revision: c["revision"].as_u64().unwrap_or_default() as u32,
+                    part: part as u8,
+                    of: of as u8,
+                    bio: text("bio").into(),
+                    pad: vec![0; 800usize.saturating_sub(picture.len())],
+                    picture,
+                };
+                let (id, o) = self.engine.send(contact, body, None, now).map_err(why)?;
+                *out = o;
+                json!({"msg": hex(&id)})
             }
             "groups" => self
                 .engine

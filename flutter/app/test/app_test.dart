@@ -1,13 +1,16 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:meshchat/route.dart';
 import 'package:meshchat/chat.dart';
 import 'package:meshchat/main.dart';
+import 'package:meshchat/profile.dart';
 import 'package:meshchat/store.dart';
 
 import 'fake.dart';
+import 'portrait.dart';
 
 const ben = {'id': 1, 'name': 'Ben Roy', 'safety': '11111 22222'};
 const tara = {'id': 2, 'name': 'Tara', 'safety': '33333 44444'};
@@ -59,6 +62,9 @@ void main() {
   Future<void> begin(WidgetTester tester) async {
     await tester.enterText(find.byType(TextField), 'Asha');
     await tester.tap(find.text('Start'));
+    await tester.pumpAndSettle();
+    expect(find.text('Show your friends who you are'), findsOneWidget);
+    await tester.tap(find.text('Not now'));
     await tester.pumpAndSettle();
   }
 
@@ -188,6 +194,10 @@ void main() {
     expect(find.textContaining('don’t open this file'), findsOneWidget);
     p.event({'type': 'lost_contact', 'name': 'Imran'});
     await go('the right words');
+    // Pictures are not in the backup, so the new phone asks again.
+    expect(find.text('Show your friends who you are'), findsOneWidget);
+    await tester.tap(find.text('Not now'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Not now'));
     await tester.pumpAndSettle();
     expect(find.textContaining('The key you just used is spent'), findsOneWidget);
@@ -639,6 +649,111 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
     }
+    await end(tester, s);
+  });
+
+  testWidgets('a picture and bio go to each contact once, and again if they never arrive', (tester) async {
+    final (p, s) = await launch(tester);
+    final face = (await tester.runAsync(() async => (await cutFace(await portrait(3)))!))!;
+    expect(face.length, lessThanOrEqualTo(8800));
+    await settle(tester, s.setProfile('Hills & tea', face));
+    final sent = p.sent('send_profile').toList();
+    final of = sent.first['of'] as int;
+    expect(sent.length, 2 * of);
+    for (final id in [1, 2]) {
+      final parts = sent.where((c) => c['contact'] == id).toList();
+      expect([for (final c in parts) ...base64Decode(c['picture'] as String)], face);
+      expect(parts.map((c) => c['bio']).toSet(), {'Hills & tea'});
+    }
+    // Ids count up from m1, the first contact's first.
+    for (var i = 1; i <= of; i++) {
+      p.event({'type': 'delivered', 'contact': 1, 'msg': 'm$i'});
+    }
+    await tester.pumpAndSettle();
+    await settle(tester, s.refresh());
+    expect(p.sent('send_profile').length, 2 * of, reason: 'not again to someone who has it');
+    p.event({'type': 'expired', 'contact': 2, 'msg': 'm${of + 1}'});
+    await tester.pumpAndSettle();
+    final again = p.sent('send_profile').skip(2 * of).toList();
+    expect(again.length, of);
+    expect(again.map((c) => c['contact']).toSet(), {2});
+    // A new contact gets it too.
+    p.contacts.add({'id': 3, 'name': 'Imran', 'safety': '5'});
+    await settle(tester, s.refresh());
+    expect(p.sent('send_profile').where((c) => c['contact'] == 3).length, of);
+    final saved = Profile.from((jsonDecode(p.chats) as Map<String, dynamic>)['me'] as Map<String, dynamic>);
+    expect(saved.bio, 'Hills & tea');
+    expect(saved.picture, face);
+    await end(tester, s);
+  });
+
+  testWidgets('a contact’s picture shows once every piece is there, and a bad one never does', (tester) async {
+    final (p, s) = await launch(tester);
+    final face = (await tester.runAsync(() async => (await cutFace(await portrait(1)))!))!;
+    void piece(int revision, int part, List<int> data, {String bio = 'Climber', int of = 2, int from = 1, List<Object> warn = const []}) =>
+        p.event({
+          'type': 'profile', 'contact': from, 'revision': revision, 'part': part, 'of': of, 'bio': bio, //
+          'picture': base64Encode(data), 'warnings': warn,
+        });
+    final half = face.length ~/ 2;
+    piece(7, 1, face.sublist(half));
+    await settle(tester);
+    expect(s.profileOf(1), null);
+    piece(7, 0, face.sublist(0, half));
+    await settle(tester);
+    expect(s.profileOf(1)!.picture, face);
+    expect(s.faceOf(1)!.width, faceSize);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ben Roy').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Climber'), findsOneWidget);
+    // An older one does not replace it.
+    piece(6, 0, [], of: 1, bio: 'Old');
+    await settle(tester);
+    expect(s.profileOf(1)!.bio, 'Climber');
+    // Something that is no JPEG shows as the plain letter.
+    piece(8, 0, [1, 2, 3], of: 1, bio: 'New');
+    await settle(tester);
+    expect((s.profileOf(1)!.bio, s.faceOf(1)), ('New', null));
+    expect(tester.takeException(), null);
+    // Somebody who is not a contact is ignored.
+    piece(9, 0, [], of: 1, from: 44);
+    await settle(tester);
+    expect(s.profileOf(44), null);
+    await end(tester, s);
+  });
+
+  testWidgets('a photo is cut to a small square, and can be removed', (tester) async {
+    final (p, s) = await launch(tester);
+    final wide = (await tester.runAsync(() => portrait(2, 900, 500)))!;
+    Uint8List? cut;
+    tester
+        .state<NavigatorState>(find.byType(Navigator).first)
+        .push(MaterialPageRoute<Uint8List>(builder: (_) => CutPage(wide)))
+        .then((v) => cut = v);
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(InteractiveViewer), const Offset(-60, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Use this'));
+    await settle(tester);
+    expect(cut, isNotNull);
+    expect((await tester.runAsync(() => openFace(cut!)))!.width, faceSize);
+    await settle(tester, s.setProfile('', cut));
+    await tester.pumpAndSettle();
+    tester.state<NavigatorState>(find.byType(Navigator).first).push(MaterialPageRoute<void>(builder: (_) => ProfilePage(s)));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '  Tea   first ');
+    await tester.tap(find.byIcon(Icons.edit_outlined));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Remove the picture'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect((s.me.bio, s.me.picture, s.myFace), ('Tea first', null, null));
+    expect(find.byType(ProfilePage), findsNothing);
+    final last = p.sent('send_profile').last;
+    expect((last['of'], last['picture'], last['bio']), (1, '', 'Tea first'));
     await end(tester, s);
   });
 

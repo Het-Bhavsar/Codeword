@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -157,20 +159,45 @@ Color hueFor(int seed) => hues[seed % hues.length];
 /// A letter on the person's own shape: petals once they were checked face to
 /// face, a plain circle until then. Groups are a soft square.
 class Avatar extends StatelessWidget {
-  const Avatar(this.name, {super.key, required this.seed, this.size = 52, this.isGroup = false, this.isChecked = false});
+  const Avatar(this.name, {super.key, required this.seed, this.size = 52, this.isGroup = false, this.isChecked = false, this.picture});
 
   final String name;
   final int seed;
   final double size;
   final bool isGroup, isChecked;
 
+  /// Sits inside the person's shape, with their colour around it.
+  final ui.Image? picture;
+
+  Petal get _shape => isGroup
+      ? groupShape
+      : isChecked
+      ? checkedShape(seed)
+      : unchecked;
+
   @override
-  Widget build(BuildContext context) => Morph(
-    isGroup
-        ? groupShape
-        : isChecked
-        ? checkedShape(seed)
-        : unchecked,
+  Widget build(BuildContext context) => picture == null
+      ? _letter(context)
+      : SizedBox.square(
+          dimension: size,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Morph(_shape, color: hueFor(seed), size: size),
+              Padding(
+                padding: EdgeInsets.all((size * .045).clamp(1.5, 6)),
+                child: InShape(
+                  _shape,
+                  child: RawImage(image: picture, fit: BoxFit.cover, filterQuality: FilterQuality.medium),
+                ),
+              ),
+              if (isChecked && !isGroup) Semantics(label: 'Checked'),
+            ],
+          ),
+        );
+
+  Widget _letter(BuildContext context) => Morph(
+    _shape,
     color: hueFor(seed),
     size: size,
     child: Text(
@@ -180,6 +207,29 @@ class Avatar extends StatelessWidget {
       style: TextStyle(color: ink, fontSize: size * .38, height: 1.1, fontWeight: FontWeight.w700),
     ),
   );
+}
+
+/// Cuts its child to a shape. [spin] turns only the shape.
+class InShape extends StatelessWidget {
+  const InShape(this.shape, {super.key, this.spin = 0, required this.child});
+  final Petal shape;
+  final double spin;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ClipPath(clipper: _Cut(shape, spin), child: child);
+}
+
+class _Cut extends CustomClipper<Path> {
+  _Cut(this.shape, this.spin);
+  final Petal shape;
+  final double spin;
+
+  @override
+  Path getClip(Size size) => Petal.path(Offset.zero & size, shape, null, 1, spin);
+
+  @override
+  bool shouldReclip(_Cut o) => o.shape != shape || o.spin != spin;
 }
 
 /// A round button on a raised circle.

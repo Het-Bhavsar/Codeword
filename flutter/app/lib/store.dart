@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
 import 'package:mesh_ble/mesh_ble.dart';
 
 enum MsgState { waiting, delivered, read, failed }
@@ -130,6 +132,67 @@ class Chat {
   }
 }
 
+/// What someone chose to show. Only their contacts ever get it.
+class Profile {
+  Profile({this.revision = 0, this.bio = '', this.picture, this.warnings = const []});
+
+  /// The time it was made, so that a newer one always wins.
+  final int revision;
+  final String bio;
+
+  /// A small square JPEG.
+  final Uint8List? picture;
+  final List<String> warnings;
+
+  Map<String, dynamic> toJson() => {
+    'rev': revision,
+    if (bio.isNotEmpty) 'bio': bio,
+    if (picture != null) 'pic': base64Encode(picture!),
+    if (warnings.isNotEmpty) 'warn': warnings,
+  };
+  static Profile from(Map<String, dynamic> j) => Profile(
+    revision: j['rev'] as int,
+    bio: j['bio'] as String? ?? '',
+    picture: j['pic'] == null ? null : base64Decode(j['pic'] as String),
+    warnings: [...?(j['warn'] as List?)?.cast<String>()],
+  );
+}
+
+/// How wide profile pictures are.
+const faceSize = 224;
+
+/// As sharp as fits into a few messages. Null if even the roughest is too big.
+Uint8List? packFace(Uint8List rgba) {
+  final i = img.Image.fromBytes(width: faceSize, height: faceSize, bytes: rgba.buffer, bytesOffset: rgba.offsetInBytes, numChannels: 4);
+  for (final quality in const [84, 74, 64, 54, 44, 34, 24, 12]) {
+    final out = img.encodeJpg(i, quality: quality);
+    if (out.length <= MeshProfilePart.maxBytes * (MeshProfilePart.maxParts - 1)) return out;
+  }
+  return null;
+}
+
+/// [i] is square and [faceSize] wide.
+Future<Uint8List?> cutFace(ui.Image i) async {
+  final d = await i.toByteData();
+  return d == null || i.width != faceSize || i.height != faceSize ? null : packFace(d.buffer.asUint8List());
+}
+
+/// Reads a picture from someone else in Dart, not with the phone's own image
+/// code, which has been used before to break into phones with a bad picture.
+Future<ui.Image?> openFace(Uint8List jpeg) async {
+  try {
+    final d = img.JpegDecoder();
+    final info = d.startDecode(jpeg);
+    if (info == null || info.width > 512 || info.height > 512) return null;
+    final i = d.decode(jpeg)!.convert(numChannels: 4);
+    final done = Completer<ui.Image>();
+    ui.decodeImageFromPixels(i.toUint8List(), i.width, i.height, ui.PixelFormat.rgba8888, done.complete);
+    return await done.future;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// [setup] comes once, after the name: a PIN, a face or finger, and a recovery key.
 enum Stage { loading, welcome, setup, locked, ready }
 
@@ -174,6 +237,23 @@ class ChatStore extends ChangeNotifier {
   /// Safety numbers compared face to face, by contact. A changed number no
   /// longer matches, so the person shows as not checked again.
   final Map<int, String> _checked = {};
+
+  /// This person's own.
+  Profile me = Profile();
+  final Map<int, Profile> _profiles = {};
+
+  /// Opened pictures by contact, with 0 for this person.
+  final Map<int, ui.Image> _faces = {};
+
+  /// Which revision of [me] each contact was sent, and the messages not yet received.
+  final Map<int, (int, Set<String>)> _told = {};
+
+  /// Pieces of a new profile by contact: its revision, and the pieces by number.
+  final Map<int, (int, Map<int, Uint8List>)> _pieces = {};
+
+  Profile? profileOf(int? contact) => _profiles[contact];
+  ui.Image? faceOf(int? contact) => _faces[contact];
+  ui.Image? get myFace => _faces[0];
 
   Chat? _open;
   StreamSubscription<MeshEvent>? _events;
@@ -283,12 +363,25 @@ class ChatStore extends ChangeNotifier {
       for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
         _checked[int.parse(c.key)] = c.value as String;
       }
+      if (j['me'] != null) me = Profile.from(j['me'] as Map<String, dynamic>);
+      for (final p in ((j['profiles'] as Map<String, dynamic>?) ?? {}).entries) {
+        _profiles[int.parse(p.key)] = Profile.from(p.value as Map<String, dynamic>);
+      }
+      for (final t in ((j['told'] as Map<String, dynamic>?) ?? {}).entries) {
+        final [int revision, ...ids] = t.value as List;
+        _told[int.parse(t.key)] = (revision, {...ids.cast<String>()});
+      }
+      for (final p in ((j['pieces'] as Map<String, dynamic>?) ?? {}).entries) {
+        final [int revision, Map<String, dynamic> parts] = p.value as List;
+        _pieces[int.parse(p.key)] = (revision, {for (final q in parts.entries) int.parse(q.key): base64Decode(q.value as String)});
+      }
       for (final c in j['chats'] as List) {
         final chat = Chat.from(c as Map<String, dynamic>);
         _chats[chat.key] = chat;
       }
     }
     await _people();
+    _openFaces();
     _go(next);
     // Subscribing afresh each time replays whatever was not acknowledged.
     late final StreamSubscription<MeshEvent> mine;
@@ -314,6 +407,11 @@ class ChatStore extends ChangeNotifier {
     _moved.clear();
     lost = [];
     _files.clear();
+    me = Profile();
+    _profiles.clear();
+    _faces.clear();
+    _told.clear();
+    _pieces.clear();
     contacts = {};
     groups = {};
   }
@@ -464,6 +562,20 @@ class ChatStore extends ChangeNotifier {
       if (lost.isNotEmpty) 'lost': lost,
       if (_moved.isNotEmpty) 'moved': _moved.toList(),
       'checked': {for (final c in _checked.entries) '${c.key}': c.value},
+      if (me.revision > 0) 'me': me.toJson(),
+      if (_profiles.isNotEmpty) 'profiles': {for (final p in _profiles.entries) '${p.key}': p.value.toJson()},
+      if (_told.isNotEmpty)
+        'told': {
+          for (final t in _told.entries) '${t.key}': [t.value.$1, ...t.value.$2],
+        },
+      if (_pieces.isNotEmpty)
+        'pieces': {
+          for (final p in _pieces.entries)
+            '${p.key}': [
+              p.value.$1,
+              {for (final q in p.value.$2.entries) '${q.key}': base64Encode(q.value)},
+            ],
+        },
       'chats': [for (final c in _chats.values) c.toJson()],
     }),
   );
@@ -477,6 +589,67 @@ class ChatStore extends ChangeNotifier {
     for (final g in groups.keys) {
       chatWith(group: g);
     }
+    await _tell();
+  }
+
+  /// Sends [me] to every contact who has not got it.
+  Future<void> _tell() async {
+    if (me.revision == 0) return;
+    final all = me.picture ?? Uint8List(0);
+    const size = MeshProfilePart.maxBytes;
+    final of = all.isEmpty ? 1 : (all.length / size).ceil();
+    for (final c in contacts.keys.where((c) => _told[c]?.$1 != me.revision)) {
+      final ids = <String>{};
+      for (var part = 0; part < of; part++) {
+        final to = (part + 1) * size;
+        final piece = Uint8List.sublistView(all, part * size, to < all.length ? to : all.length);
+        ids.add(await mesh.sendProfilePart(c, revision: me.revision, part: part, of: of, bio: me.bio, picture: piece));
+      }
+      _told[c] = (me.revision, ids);
+    }
+  }
+
+  /// [picture] comes from [packFace]. Null takes it away.
+  Future<void> setProfile(String bio, Uint8List? picture) => _do(() async {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    me = Profile(revision: now > me.revision ? now : me.revision + 1, bio: bio, picture: picture);
+    await _openFace(0, me);
+    await _tell();
+  });
+
+  Future<void> _openFace(int who, Profile p) async {
+    final face = p.picture == null ? null : await openFace(p.picture!);
+    // It may have changed or been locked meanwhile.
+    if ((who == 0 ? me : _profiles[who]) != p) return;
+    face == null ? _faces.remove(who) : _faces[who] = face;
+    notifyListeners();
+  }
+
+  /// One after another, so that the first screen does not wait for them.
+  Future<void> _openFaces() async {
+    for (final (who, p) in [(0, me), for (final p in _profiles.entries) (p.key, p.value)]) {
+      if (p.picture != null) await _openFace(who, p);
+    }
+  }
+
+  void _gotPiece(MeshProfilePart e) {
+    if (!contacts.containsKey(e.contact) || e.revision <= (_profiles[e.contact]?.revision ?? 0)) return;
+    final before = _pieces[e.contact];
+    if (before != null && before.$1 > e.revision) return;
+    final parts = before?.$1 == e.revision ? before!.$2 : <int, Uint8List>{};
+    parts[e.part] = e.picture;
+    _pieces[e.contact] = (e.revision, parts);
+    if (!Iterable.generate(e.of).every(parts.containsKey)) return;
+    _pieces.remove(e.contact);
+    final all = Uint8List.fromList([for (var i = 0; i < e.of; i++) ...parts[i]!]);
+    final p = Profile(
+      revision: e.revision,
+      bio: e.bio.replaceAll(RegExp(r'\s+'), ' ').trim(),
+      picture: all.isEmpty ? null : all,
+      warnings: e.warnings,
+    );
+    _profiles[e.contact] = p;
+    _openFace(e.contact, p);
   }
 
   Future<void> _tick() async {
@@ -562,15 +735,24 @@ class ChatStore extends ChangeNotifier {
           }
         }
       case MeshDelivered():
+        _told[e.contact]?.$2.remove(e.messageId);
         _mine(e.messageId)
           ?..delivered.add(e.contact)
           ..via = e.via;
       case MeshExpired():
+        if (_told[e.contact]?.$2.contains(e.messageId) ?? false) {
+          _told.remove(e.contact);
+          await _tell();
+        }
         _mine(e.messageId)?.failed = true;
+      case MeshProfilePart():
+        _gotPiece(e);
       case MeshGroupChanged():
         await _people();
       case MeshRestored():
         _moved.add(e.contact);
+        // Their new phone has never seen it.
+        _told.remove(e.contact);
         await _people();
       case MeshLostContact():
         if (!lost.contains(e.name)) lost.add(e.name);
@@ -716,6 +898,9 @@ class ChatStore extends ChangeNotifier {
     _chats.remove(c.key);
     _checked.remove(c.contact);
     _moved.remove(c.contact);
+    for (final m in [_profiles, _faces, _told, _pieces]) {
+      m.remove(c.contact);
+    }
     await _people();
   });
 

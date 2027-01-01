@@ -77,7 +77,11 @@ class MeshStatus {
     required this.nearby,
     this.hasRecovery = false,
     this.wait = Duration.zero,
+    this.name = '',
   });
+
+  /// This person's own name. Empty while locked.
+  final String name;
 
   final int links;
   final int carrying;
@@ -146,6 +150,16 @@ sealed class MeshEvent {
         text: (e['emoji'] ?? e['text']) as String? ?? '',
       ),
       'file' when e['stored'] != null => MeshFileReady(id, file as String, e['stored'] as int, warnings()),
+      'profile' => MeshProfilePart(
+        id,
+        contact: contact,
+        revision: e['revision'] as int,
+        part: e['part'] as int,
+        of: e['of'] as int,
+        bio: e['bio'] as String,
+        picture: base64Decode(e['picture'] as String),
+        warnings: warnings(),
+      ),
       'group' => MeshGroupChanged(id, e['group'] as String),
       'locked_message' => MeshLockedMessage(id),
       'delivered' => MeshDelivered(id, contact, message, via),
@@ -158,6 +172,29 @@ sealed class MeshEvent {
       _ => null,
     };
   }
+}
+
+/// A piece of what a contact shows about themselves. The bio is in each piece,
+/// and the picture is whole once all [of] pieces of a [revision] are there.
+class MeshProfilePart extends MeshEvent {
+  const MeshProfilePart(
+    super.id, {
+    required this.contact,
+    required this.revision,
+    required this.part,
+    required this.of,
+    required this.bio,
+    required this.picture,
+    required this.warnings,
+  });
+
+  final int contact, revision, part, of;
+  final String bio;
+  final Uint8List picture;
+  final List<String> warnings;
+
+  /// The most that [MeshBle.sendProfilePart] takes of a picture, and how many times.
+  static const maxBytes = 2200, maxParts = 5, maxBioBytes = 480;
 }
 
 class MeshMessage extends MeshEvent {
@@ -408,6 +445,25 @@ class MeshBle {
   Future<void> delete(String messageId, {int? contact, String? group}) =>
       _send({'cmd': 'delete', 'contact': ?contact, 'group': ?group, 'to': messageId});
 
+  /// Sends one contact a piece of this person's profile. A [MeshDelivered] with
+  /// the returned id follows, or a [MeshExpired] after three days.
+  Future<String> sendProfilePart(
+    int contact, {
+    required int revision,
+    required int part,
+    required int of,
+    required String bio,
+    required Uint8List picture,
+  }) => _send({
+    'cmd': 'send_profile',
+    'contact': contact,
+    'revision': revision,
+    'part': part,
+    'of': of,
+    'bio': bio,
+    'picture': base64Encode(picture),
+  });
+
   /// Tells [contact] that everything up to this message was read.
   Future<void> markRead(int contact, String messageId) =>
       _send({'cmd': 'read', 'contact': contact, 'to': messageId});
@@ -544,6 +600,7 @@ class MeshBle {
       hasPin: r['has_pin'] as bool,
       hasRecovery: r['has_recovery'] as bool,
       wait: Duration(seconds: r['wait_secs'] as int),
+      name: r['name'] as String? ?? '',
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

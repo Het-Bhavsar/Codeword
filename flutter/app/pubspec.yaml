@@ -10,6 +10,7 @@ dependencies:
   cupertino_icons: ^2.0.0
   flutter:
     sdk: flutter
+  image: ^4.15.1
   image_picker: ^1.2.4
   material_ui: ^1.14.0
   mesh_ble:

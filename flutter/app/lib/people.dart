@@ -251,7 +251,13 @@ class _NewGroupPageState extends State<NewGroupPage> {
                                 scale: 0,
                                 turn: -2,
                                 curve: bouncy,
-                                child: Avatar(widget.store.nameOf(id), seed: id, size: 64, isChecked: widget.store.isChecked(id)),
+                                child: Avatar(
+                                  widget.store.nameOf(id),
+                                  picture: widget.store.faceOf(id),
+                                  seed: id,
+                                  size: 64,
+                                  isChecked: widget.store.isChecked(id),
+                                ),
                               ),
                           ],
                         ),
@@ -265,7 +271,13 @@ class _NewGroupPageState extends State<NewGroupPage> {
                 for (final c in widget.store.contacts.values)
                   CheckboxListTile(
                     value: _picked.contains(c.id),
-                    secondary: Avatar(c.name, seed: c.id, size: 48, isChecked: widget.store.isChecked(c.id)),
+                    secondary: Avatar(
+                      c.name,
+                      picture: widget.store.faceOf(c.id),
+                      seed: c.id,
+                      size: 48,
+                      isChecked: widget.store.isChecked(c.id),
+                    ),
                     title: Text(c.name),
                     onChanged: (on) => setState(() => on! ? _picked.add(c.id) : _picked.remove(c.id)),
                   ),
@@ -337,7 +349,14 @@ class _InfoPageState extends State<InfoPage> {
                 scale: .3,
                 turn: -1,
                 curve: bouncy,
-                child: Avatar(title, seed: seedOf(chat), size: 148, isGroup: chat.isGroup, isChecked: checked),
+                child: Avatar(
+                  title,
+                  picture: store.faceOf(chat.contact),
+                  seed: seedOf(chat),
+                  size: 168,
+                  isGroup: chat.isGroup,
+                  isChecked: checked,
+                ),
               ),
             ),
             const SizedBox(height: 12),
@@ -346,6 +365,16 @@ class _InfoPageState extends State<InfoPage> {
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w800),
             ),
+            if (store.profileOf(chat.contact)?.bio case final bio? when bio.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(32, 6, 32, 4),
+                child: Text(bio, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18.5, height: 1.3)),
+              ),
+            if (store.profileOf(chat.contact)?.warnings.isNotEmpty ?? false)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(24, 6, 24, 6),
+                child: Notice('Something in this text looks like a scam. Don’t open links or send money because of it.'),
+              ),
             if (!chat.isGroup)
               Padding(
                 padding: const EdgeInsets.fromLTRB(32, 4, 32, 0),
@@ -423,7 +452,7 @@ class _InfoPageState extends State<InfoPage> {
                 ),
                 for (final id in group.members)
                   ListTile(
-                    leading: Avatar(store.nameOf(id), seed: id, size: 42, isChecked: store.isChecked(id)),
+                    leading: Avatar(store.nameOf(id), picture: store.faceOf(id), seed: id, size: 42, isChecked: store.isChecked(id)),
                     title: Text(store.nameOf(id)),
                   ),
                 if (group.strangers > 0)

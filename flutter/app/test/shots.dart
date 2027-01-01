@@ -1,4 +1,5 @@
 // Draws the screens with made-up chats: `flutter test test/shots.dart --update-goldens`
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -10,6 +11,7 @@ import 'package:meshchat/main.dart';
 import 'package:meshchat/store.dart';
 
 import 'fake.dart';
+import 'portrait.dart';
 
 Future<void> fonts() async {
   final root = Platform.environment['FLUTTER_ROOT'] ?? '/opt/flutter';
@@ -140,6 +142,20 @@ void main() {
         state: MsgState.read,
       );
       add('c4', Msg('1', from: 4, text: 'See you next week 👋', at: at(9, 15, 4)));
+      final faces = (await tester.runAsync(() async => [for (var i = 0; i < 4; i++) (await cutFace(await portrait(i)))!]))!;
+      await settle(tester, store.setProfile('Hills, tea and bad puns', faces[0]));
+      for (final (id, who, bio) in [(1, 1, 'Climbing on Sundays. Call me after 7'), (2, 2, 'Design student'), (4, 3, '')]) {
+        final face = faces[who];
+        final of = (face.length / 2200).ceil();
+        for (var i = 0; i < of; i++) {
+          final end = (i + 1) * 2200;
+          p.event({
+            'type': 'profile', 'contact': id, 'revision': 1, 'part': i, 'of': of, 'bio': bio, //
+            'picture': base64Encode(face.sublist(i * 2200, end < face.length ? end : face.length)),
+          });
+        }
+      }
+      await settle(tester);
       await store.setChecked(1, true);
       await store.setChecked(4, true);
       await tester.pumpAndSettle();
@@ -196,6 +212,11 @@ void main() {
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
+      await tester.tap(find.text('Hills, tea and bad puns'));
+      await tester.pumpAndSettle();
+      await shot('profile');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
       await tester.tap(find.text('Sunday trek'));
@@ -236,6 +257,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'Asha');
       await tester.tap(find.text('Start'));
+      await tester.pumpAndSettle();
+      await shot('picture');
+      await tester.tap(find.text('Not now'));
       await tester.pumpAndSettle();
       for (final d in const ['4', '8', '2']) {
         await tester.tap(find.text(d));
@@ -319,6 +343,8 @@ void main() {
       await tester.enterText(find.byType(TextField), 'Asha');
       await roll(8);
       await tester.tap(find.text('Start'));
+      await roll(24);
+      await tester.tap(find.text('Not now'));
       await roll(24);
       for (final d in '482913482913'.split('')) {
         await tester.tap(find.text(d));

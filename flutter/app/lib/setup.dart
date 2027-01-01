@@ -7,6 +7,7 @@ import 'package:mesh_ble/mesh_ble.dart';
 
 import 'look.dart';
 import 'motion.dart';
+import 'profile.dart';
 import 'start.dart';
 import 'store.dart';
 
@@ -14,7 +15,7 @@ IconData faceIcon(MeshBiometrics b) => b.name == 'Face ID' ? Icons.face : Icons.
 
 String get _cloud => defaultTargetPlatform == TargetPlatform.iOS ? 'iCloud' : 'Google';
 
-/// What comes after the name, once: a PIN, a face or finger, a recovery key.
+/// What comes after the name, once: a picture and bio, a PIN, a face or finger, a recovery key.
 class SetupPage extends StatefulWidget {
   const SetupPage(this.store, {super.key});
   final ChatStore store;
@@ -23,10 +24,10 @@ class SetupPage extends StatefulWidget {
   State<SetupPage> createState() => _SetupPageState();
 }
 
-enum _Step { pin, face, key }
+enum _Step { profile, pin, face, key }
 
 class _SetupPageState extends State<SetupPage> {
-  _Step _step = _Step.pin;
+  _Step _step = _Step.profile;
   String _pin = '';
 
   ChatStore get s => widget.store;
@@ -64,7 +65,8 @@ class _SetupPageState extends State<SetupPage> {
                       spins: 1,
                     ),
                   const Spacer(),
-                  if (_step == _Step.pin) TextButton(onPressed: () => _go(_Step.key), child: _quiet(context, 'Not now')),
+                  if (_step == _Step.profile || _step == _Step.pin)
+                    TextButton(onPressed: () => _go(_step == _Step.profile ? _Step.pin : _Step.key), child: _quiet(context, 'Not now')),
                 ],
               ),
             ),
@@ -75,6 +77,7 @@ class _SetupPageState extends State<SetupPage> {
               from: const Offset(0, 60),
               scale: .9,
               child: switch (_step) {
+                _Step.profile => ProfileEditor(s, title: 'Show your friends who you are', onDone: () => _go(_Step.pin)),
                 _Step.pin => NewPin(note: 'It opens the app, and locks your chats if someone takes your phone.', onDone: _setPin),
                 _Step.face => _FaceStep(s, () => _pin, () => _go(_Step.key)),
                 _Step.key => RecoveryKey(s, isUsedUp: s.isRecovered, onDone: s.finishSetup, onLater: s.finishSetup),

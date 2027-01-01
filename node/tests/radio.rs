@@ -2,6 +2,7 @@
 
 use mesh_node::{Action, Node};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -672,4 +673,30 @@ fn recovery_words_must_be_confirmed_and_hide_from_the_decoy() {
     assert_eq!(air.cmd(0, json!({"cmd": "status"}))["ok"]["has_recovery"], true);
     air.new_recovery(0);
     assert_eq!(air.phones[0].backup, file, "the decoy must not replace the real backup");
+}
+
+#[test]
+fn a_bio_and_picture_reach_a_contact_without_counting_as_a_message() {
+    let mut air = Air::new(&["Asha", "Ben", "Cara"]);
+    let ben = air.befriend(0, 1);
+    air.dial(0, 1, 182);
+    air.dial(1, 2, 182);
+    let part = |n: u8, size: usize| B64.encode(vec![n; size]);
+    let send = |part: u8, picture: String| json!({"cmd": "send_profile", "contact": ben, "revision": 3, "part": part, "of": 2, "bio": "Hills & tea", "picture": picture});
+    assert_eq!(air.cmd(0, send(2, part(1, 10)))["error"], "TooBig");
+    assert_eq!(air.cmd(0, send(0, part(1, 2201)))["error"], "TooBig");
+    assert_eq!(air.cmd(0, send(0, "?".into()))["error"], "BadPicture");
+    let ids: Vec<Value> = (0..2).map(|n| air.cmd(0, send(n, part(n, 2200)))["ok"]["msg"].clone()).collect();
+    air.wait(60);
+    let got: Vec<_> = air.phones[1].events.iter().filter(|e| e["type"] == "profile").collect();
+    assert_eq!(got.len(), 2);
+    for e in got {
+        assert_eq!((&e["revision"], &e["of"], &e["bio"]), (&json!(3), &json!(2), &json!("Hills & tea")));
+        assert_eq!(e["picture"], part(e["part"].as_u64().unwrap() as u8, 2200));
+    }
+    assert!(!air.phones[1].events.iter().any(|e| e["type"] == "message"));
+    assert!(!air.phones[2].events.iter().any(|e| e["type"] == "profile"), "a stranger in range gets nothing");
+    for id in ids {
+        assert!(air.phones[0].events.iter().any(|e| e["type"] == "delivered" && e["msg"] == id));
+    }
 }

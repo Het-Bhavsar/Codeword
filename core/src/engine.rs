@@ -67,6 +67,10 @@ pub enum Body {
     PqDone,
     /// Lets the receiver start this chat again from a backup, once.
     Spare(Spare),
+    /// What a contact chose to show: a line about them and a small picture, in
+    /// `of` parts that share a revision. Only contacts get it, never strangers.
+    /// `pad` keeps it too big for satellites, where each message costs money.
+    Profile { revision: u32, part: u8, of: u8, bio: String, picture: Vec<u8>, pad: Vec<u8> },
 }
 
 /// A way back into a chat after losing the phone. Backups hold these instead of
@@ -610,8 +614,10 @@ impl Engine {
         let (token, raw) = build(c.send_keys(), kind, &sealed, now).ok_or(Error::TooLong)?;
         let near = now < c.last_near + NEAR_SECS;
         let post_at = if near { now + INTERNET_DELAY_SECS } else { now };
-        let silent =
-            !matches!(l.body, Body::Text { .. } | Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. } | Body::File { .. });
+        let silent = !matches!(
+            l.body,
+            Body::Text { .. } | Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. } | Body::File { .. } | Body::Profile { .. }
+        );
         let pending = Pending { contact, msg: l.id, raw: raw.clone(), post_at, posted: false, silent };
         self.outbox.insert(id_of(&token), pending);
         Ok(self.router.insert(raw, true, now))
@@ -704,6 +710,11 @@ impl Engine {
 
     pub fn is_ready(&self, link: LinkId) -> bool {
         self.links.get(&link).is_some_and(Link::is_ready)
+    }
+
+    /// This person's own name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn revision(&self) -> u64 {
@@ -1360,6 +1371,7 @@ fn message(contact: ContactId, letter: Letter) -> Event {
     let warnings = match &letter.body {
         Body::Text { text, .. } | Body::Edit { text, .. } => scan::text(text),
         Body::File { file, caption } => [scan::text(caption), scan::file(&file.name, &file.mime, None)].concat(),
+        Body::Profile { bio, .. } => scan::text(bio),
         _ => vec![],
     };
     Event::Message { contact, letter, warnings }

@@ -287,7 +287,14 @@ class _ChatPageState extends State<ChatPage> {
             child: Row(
               spacing: 11,
               children: [
-                Avatar(title, seed: seedOf(chat), size: 46, isGroup: chat.isGroup, isChecked: s.isChecked(chat.contact)),
+                Avatar(
+                  title,
+                  picture: s.faceOf(chat.contact),
+                  seed: seedOf(chat),
+                  size: 46,
+                  isGroup: chat.isGroup,
+                  isChecked: s.isChecked(chat.contact),
+                ),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -361,6 +368,7 @@ class _ChatPageState extends State<ChatPage> {
                               curve: bouncy,
                               child: Avatar(
                                 title,
+                                picture: s.faceOf(chat.contact),
                                 seed: seedOf(chat),
                                 size: 130,
                                 isGroup: chat.isGroup,

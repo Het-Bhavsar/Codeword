@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -9,7 +10,8 @@ import 'motion.dart';
 
 /// Someone in Bluetooth range.
 class Someone {
-  const Someone(this.id, this.name, {required this.isChecked, required this.unread});
+  const Someone(this.id, this.name, {required this.isChecked, required this.unread, this.picture});
+  final ui.Image? picture;
   final int id;
   final String name;
   final bool isChecked;
@@ -227,50 +229,86 @@ class _Blob extends StatelessWidget {
                 angle: p.isChecked ? field._clock * .16 + b.at.dx * .006 : 0,
                 child: Morph(p.isChecked ? checkedShape(p.id) : unchecked, color: hueFor(p.id)),
               ),
+              if (p.picture != null)
+                Padding(
+                  padding: EdgeInsets.all(b.size * .035),
+                  child: InShape(
+                    p.isChecked ? checkedShape(p.id) : unchecked,
+                    spin: p.isChecked ? field._clock * .16 + b.at.dx * .006 : 0,
+                    child: RawImage(image: p.picture, fit: BoxFit.cover, filterQuality: FilterQuality.medium),
+                  ),
+                ),
               child!,
             ],
           ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: ExcludeSemantics(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  FittedBox(
-                    child: Text(
-                      p.name,
-                      textScaler: TextScaler.noScaling,
-                      style: const TextStyle(color: ink, fontSize: 22, height: 1.1, fontWeight: FontWeight.w700),
+          child: p.picture != null
+              ? _Tag(p)
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: ExcludeSemantics(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        FittedBox(
+                          child: Text(
+                            p.name,
+                            textScaler: TextScaler.noScaling,
+                            style: const TextStyle(color: ink, fontSize: 22, height: 1.1, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        PopIn(
+                          key: ValueKey(p.unread),
+                          isOn: p.unread > 0,
+                          from: Offset.zero,
+                          curve: bouncy,
+                          child: p.unread > 0
+                              ? Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                                  decoration: BoxDecoration(color: ink, borderRadius: BorderRadius.circular(12)),
+                                  child: Text(
+                                    '${p.unread} new',
+                                    textScaler: TextScaler.noScaling,
+                                    style: TextStyle(color: hueFor(p.id), fontSize: 14, fontWeight: FontWeight.w600),
+                                  ),
+                                )
+                              : const Text(
+                                  'In range',
+                                  textScaler: TextScaler.noScaling,
+                                  style: TextStyle(color: ink, fontSize: 14, fontWeight: FontWeight.w500),
+                                ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 3),
-                  PopIn(
-                    key: ValueKey(p.unread),
-                    isOn: p.unread > 0,
-                    from: Offset.zero,
-                    curve: bouncy,
-                    child: p.unread > 0
-                        ? Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-                            decoration: BoxDecoration(color: ink, borderRadius: BorderRadius.circular(12)),
-                            child: Text(
-                              '${p.unread} new',
-                              textScaler: TextScaler.noScaling,
-                              style: TextStyle(color: hueFor(p.id), fontSize: 14, fontWeight: FontWeight.w600),
-                            ),
-                          )
-                        : const Text(
-                            'In range',
-                            textScaler: TextScaler.noScaling,
-                            style: TextStyle(color: ink, fontSize: 14, fontWeight: FontWeight.w500),
-                          ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+                ),
         ),
       ),
     );
   }
+}
+
+/// The name over someone's picture.
+class _Tag extends StatelessWidget {
+  const _Tag(this.p);
+  final Someone p;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: Align(
+      alignment: const Alignment(0, .96),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5),
+          decoration: BoxDecoration(color: hueFor(p.id), borderRadius: BorderRadius.circular(18)),
+          child: Text(
+            p.unread > 0 ? '${p.name}, ${p.unread} new' : p.name,
+            textScaler: TextScaler.noScaling,
+            style: const TextStyle(color: ink, fontSize: 17, height: 1.15, fontWeight: FontWeight.w700),
+          ),
+        ),
+      ),
+    ),
+  );
 }

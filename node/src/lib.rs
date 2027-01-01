@@ -17,6 +17,7 @@ pub mod recovery;
 mod seal;
 
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::Key, vault::Vault};
 use pipe::{Joiner, Splitter};
 use rand::{RngCore, rngs::OsRng};
@@ -461,6 +462,18 @@ impl Node {
                     Body::Read { up_to } => {
                         v["type"] = json!("read");
                         v["to"] = json!(hex(&up_to));
+                    }
+                    Body::Profile { revision, part, of, bio, picture, .. } if letter.group.is_none() => {
+                        let ok = part < of && u64::from(of) <= commands::PICTURE_PARTS && picture.len() <= commands::PICTURE_PART;
+                        if !ok || bio.len() > commands::BIO_BYTES {
+                            return None;
+                        }
+                        v["type"] = json!("profile");
+                        v["revision"] = json!(revision);
+                        v["part"] = json!(part);
+                        v["of"] = json!(of);
+                        v["bio"] = json!(bio);
+                        v["picture"] = json!(B64.encode(&picture));
                     }
                     _ => return None,
                 }
