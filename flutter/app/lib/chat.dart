@@ -1018,7 +1018,7 @@ class _Photo extends StatelessWidget {
       child: ClipRRect(
         borderRadius: BorderRadius.circular(17),
         child: file.stored == null
-            ? box(const Text('Photo on its way'))
+            ? box(Text(file.isElsewhere ? 'Photo is on your phone' : 'Photo on its way'))
             : FutureBuilder(
                 future: store.file(file.stored!),
                 builder: (context, r) => r.connectionState != ConnectionState.done
@@ -1079,7 +1079,10 @@ class _FileRow extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: ink, fontWeight: FontWeight.w600),
                   ),
-                  Text(file.stored == null ? '$size, on its way' : size, style: TextStyle(color: soft, fontSize: 14)),
+                  Text(
+                    file.stored == null ? (file.isElsewhere ? '$size, on your phone' : '$size, on its way') : size,
+                    style: TextStyle(color: soft, fontSize: 14),
+                  ),
                 ],
               ),
             ),

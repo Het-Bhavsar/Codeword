@@ -27,12 +27,13 @@ class SetupPage extends StatefulWidget {
 enum _Step { profile, pin, face, key }
 
 class _SetupPageState extends State<SetupPage> {
-  _Step _step = _Step.profile;
+  // A linked device gets the profile from the main phone, which also has the recovery key.
+  late _Step _step = s.isLinked ? _Step.pin : _Step.profile;
   String _pin = '';
 
   ChatStore get s => widget.store;
 
-  void _go(_Step next) => setState(() => _step = next);
+  void _go(_Step next) => next == _Step.key && s.isLinked ? s.finishSetup() : setState(() => _step = next);
 
   Future<void> _setPin(String pin) async {
     try {
@@ -57,7 +58,7 @@ class _SetupPageState extends State<SetupPage> {
               child: Row(
                 spacing: 8,
                 children: [
-                  for (final (i, step) in _Step.values.indexed)
+                  for (final (i, step) in _Step.values.indexed.where((x) => !s.isLinked || x.$2 == _Step.pin || x.$2 == _Step.face))
                     Morph(
                       step.index <= _step.index ? checkedShape(i) : unchecked,
                       color: step.index <= _step.index ? hues[i] : Look.of(context).line,

@@ -162,7 +162,7 @@ class VoiceRow extends StatelessWidget {
                   size: 46,
                   child: Icon(
                     file.stored == null
-                        ? Icons.hourglass_empty
+                        ? (file.isElsewhere ? Icons.smartphone : Icons.hourglass_empty)
                         : mine && p.isPlaying
                         ? Icons.pause
                         : Icons.play_arrow,

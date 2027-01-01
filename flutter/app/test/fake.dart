@@ -86,6 +86,8 @@ class FakePhone extends Phone {
   String pin = '', chats = '', name = 'Asha';
   List<Map<String, Object?>> contacts = [], groups = [];
   List<int> nearby = [];
+  bool linked = false;
+  List<Map<String, Object?>> devices = [];
   List<Object?>? biometrics;
   String? facePin, recovery, backup;
   int wait = 0;
@@ -175,7 +177,7 @@ class FakePhone extends Phone {
       case 'status':
         return {
           'name': name, 'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
-          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby,
+          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby, 'linked': linked,
         };
       case 'helps' || 'help_come':
         return {'calls': helps};
@@ -207,6 +209,17 @@ class FakePhone extends Phone {
         locked = false;
       case 'invite':
         return {'card': 'MYCODE' * 42};
+      case 'devices':
+        return devices;
+      case 'link_device':
+        if (c['card'] != 'NEWDEVICE' * 30) return 'BadCard';
+        devices.add({'id': 77, 'name': 'Tablet', 'ready': false, 'main': false});
+        return {'device': 77, 'card': 'ANSWER' * 42};
+      case 'finish_link':
+        if (c['card'] != 'ANSWER' * 42) return 'BadCard';
+        devices.add({'id': 70, 'name': 'Main phone', 'ready': true, 'main': true});
+      case 'unlink':
+        devices.removeWhere((d) => d['id'] == c['device']);
       case 'finish':
         if (c['card'] != 'ANSWER') return 'BadCard';
         contacts.add({'id': 9, 'name': 'Zoya', 'safety': '12345 ' * 12});
@@ -236,6 +249,8 @@ class FakePhone extends Phone {
         chats = '';
         contacts = [];
         groups = [];
+        devices = [];
+        linked = false;
         kept.clear();
     }
     return <String, Object>{};

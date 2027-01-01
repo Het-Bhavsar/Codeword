@@ -78,7 +78,12 @@ class MeshStatus {
     this.hasRecovery = false,
     this.wait = Duration.zero,
     this.name = '',
+    this.isLinked = false,
   });
+
+  /// Whether this device was added to the account of another phone, which alone
+  /// can add people and devices.
+  final bool isLinked;
 
   /// This person's own name. Empty while locked.
   final String name;
@@ -100,6 +105,17 @@ class MeshStatus {
 
   /// Until another PIN can be tried, after too many wrong ones.
   final Duration wait;
+}
+
+/// Another device of the same person.
+class MeshDevice {
+  const MeshDevice(this.id, this.name, {required this.isReady, required this.isMain});
+  final int id;
+  final String name;
+
+  /// Has been in touch since it was linked.
+  final bool isReady;
+  final bool isMain;
 }
 
 /// Opening with a face or finger instead of typing the PIN.
@@ -138,6 +154,7 @@ sealed class MeshEvent {
         file: file is Map ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int) : null,
         warnings: warnings(),
         via: via,
+        isMine: e['mine'] == true,
       ),
       'reaction' || 'edit' || 'delete' || 'read' => MeshChange(
         id,
@@ -146,6 +163,7 @@ sealed class MeshEvent {
         kind: MeshChangeKind.values.byName(e['type'] as String),
         messageId: e['to'] as String,
         text: (e['emoji'] ?? e['text']) as String? ?? '',
+        isMine: e['mine'] == true,
       ),
       'file' when e['stored'] != null => MeshFileReady(id, file as String, e['stored'] as int, warnings()),
       'profile' => MeshProfilePart(
@@ -158,6 +176,11 @@ sealed class MeshEvent {
         picture: base64Decode(e['picture'] as String),
         warnings: warnings(),
       ),
+      'linked' => MeshLinked(id),
+      'unlinked' => MeshUnlinked(id),
+      'people' => MeshPeopleChanged(id),
+      'shared' => MeshShared(id, e['data'] as String),
+      'history' => MeshHistory(id, e['file'] as String),
       'group' => MeshGroupChanged(id, e['group'] as String),
       'locked_message' => MeshLockedMessage(id),
       'delivered' => MeshDelivered(id, contact, message, via),
@@ -210,8 +233,11 @@ class MeshMessage extends MeshEvent {
     required this.file,
     required this.warnings,
     this.via,
+    this.isMine = false,
   });
 
+  /// Written by this person on another device, to [contact] or [group].
+  final bool isMine;
   final int contact;
   final String name;
   final String messageId;
@@ -240,8 +266,10 @@ enum MeshChangeKind { reaction, edit, delete, read }
 /// Something about an earlier message. Before an edit or a delete, check that
 /// [contact] wrote the original: the engine keeps no history and cannot.
 class MeshChange extends MeshEvent {
-  const MeshChange(super.id, {required this.contact, required this.group, required this.kind, required this.messageId, required this.text});
+  const MeshChange(super.id, {required this.contact, required this.group, required this.kind, required this.messageId, required this.text, this.isMine = false});
 
+  /// Done by this person on another device.
+  final bool isMine;
   final int contact;
   final String? group;
   final MeshChangeKind kind;
@@ -257,6 +285,33 @@ class MeshFileReady extends MeshEvent {
   final String fileId;
   final int stored;
   final List<String> warnings;
+}
+
+/// This device belongs to the other phone's account now.
+class MeshLinked extends MeshEvent {
+  const MeshLinked(super.id);
+}
+
+/// The main phone took this device off. Everything on it is already erased.
+class MeshUnlinked extends MeshEvent {
+  const MeshUnlinked(super.id);
+}
+
+/// Read [MeshBle.contacts] again.
+class MeshPeopleChanged extends MeshEvent {
+  const MeshPeopleChanged(super.id);
+}
+
+/// What the app gave to [MeshBle.share] on another device.
+class MeshShared extends MeshEvent {
+  const MeshShared(super.id, this.data);
+  final String data;
+}
+
+/// The chats from the main phone are coming, as a file with this id.
+class MeshHistory extends MeshEvent {
+  const MeshHistory(super.id, this.fileId);
+  final String fileId;
 }
 
 /// A group was made, changed or left. Read [MeshBle.groups] again.
@@ -437,6 +492,28 @@ class MeshBle {
   }
 
   Future<int> finish(String card) async => (await _command({'cmd': 'finish', 'card': card}))['contact'] as int;
+
+  // Several devices of one person. The new one shows [invite], the main phone
+  // passes it to [linkDevice] and shows the answer, and the new one takes that
+  // with [finishLink]. [MeshLinked] follows once the two have been in touch.
+
+  Future<String> linkDevice(String card) async => (await _command({'cmd': 'link_device', 'card': card}))['card'] as String;
+
+  Future<void> finishLink(String card) => _command({'cmd': 'finish_link', 'card': card});
+
+  Future<List<MeshDevice>> devices() async => [
+    for (final d in await _command({'cmd': 'devices'}) as List)
+      MeshDevice(d['id'] as int, d['name'] as String, isReady: d['ready'] as bool, isMain: d['main'] as bool),
+  ];
+
+  /// It erases itself when it hears of this, and gets nothing more.
+  Future<void> unlink(int device) => _command({'cmd': 'unlink', 'device': device});
+
+  /// Sends the app's own [data] to this person's other devices, as [MeshShared].
+  Future<void> share(String data) => _command({'cmd': 'share', 'data': data});
+
+  /// Sends the app's chats to a new device, through the relay.
+  Future<void> sendHistory(int device, String chats) => _command({'cmd': 'send_history', 'device': device, 'chats': chats});
 
   Future<List<MeshContact>> contacts() async => [
     for (final c in await _command({'cmd': 'contacts'}) as List)
@@ -667,6 +744,7 @@ class MeshBle {
       hasRecovery: r['has_recovery'] as bool,
       wait: Duration(seconds: r['wait_secs'] as int),
       name: r['name'] as String? ?? '',
+      isLinked: r['linked'] == true,
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

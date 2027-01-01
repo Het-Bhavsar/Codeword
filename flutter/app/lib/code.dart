@@ -28,6 +28,7 @@ class CodeCatcher {
   int of = 0;
   final _got = <int, String>{};
   int get have => _got.length;
+  String get note => have == 0 ? 'It flickers. That is how a big key fits.' : 'Hold still. $have of $of';
 
   /// The whole code once it is complete.
   String? add(String seen) {
@@ -156,110 +157,150 @@ class _TogetherPageState extends State<TogetherPage> {
   @override
   Widget build(BuildContext context) {
     final name = widget.store.nameOf(_added);
-    final code = _code;
-    return Scaffold(
-      backgroundColor: const Color(0xFF0B110E),
-      appBar: AppBar(backgroundColor: Colors.transparent, foregroundColor: Colors.white),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: Center(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      children: [
-                        SizedBox.square(
-                          dimension: 322,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              if (_scans)
-                                InShape(
-                                  const Petal(12, .035),
-                                  child: SizedBox.square(
-                                    dimension: 318,
-                                    child: Phone.on.scanner(
-                                      _seen,
-                                      () => setState(() {
-                                        _scans = false;
-                                        _error = 'No access to the camera. Allow it in your phone’s settings.';
-                                      }),
-                                    ),
-                                  ),
-                                )
-                              else if (code != null)
-                                PopIn(
-                                  key: ValueKey(code),
-                                  scale: .2,
-                                  turn: -.5,
-                                  curve: bouncy,
-                                  child: ClipRRect(borderRadius: BorderRadius.circular(30), child: MovingCode(code)),
-                                ),
-                              if (_scans) const IgnorePointer(child: Morph(Petal(12, .035), color: sun, size: 322, stroke: 7)),
-                            ],
-                          ),
+    return CodeStage(
+      code: _code,
+      isScanning: _scans,
+      onSeen: _seen,
+      onRefused: () => setState(() {
+        _scans = false;
+        _error = noCamera;
+      }),
+      title: _scans
+          ? 'Point at their code'
+          : _added != null
+          ? '$name is added. Now they scan you'
+          : 'Let them scan this',
+      error: _error,
+      note: _scans
+          ? _catcher.note
+          : _added != null
+          ? 'Keep this open until their phone says it worked.'
+          : 'Then scan theirs, and you’re both checked.',
+      icon: _added != null
+          ? Icons.check
+          : _scans
+          ? Icons.qr_code
+          : Icons.qr_code_scanner,
+      button: _added != null
+          ? 'It worked on theirs'
+          : _scans
+          ? 'Show my code'
+          : 'Scan their code',
+      onButton: () => _added != null
+          ? _done(_added!)
+          : setState(() {
+              _scans = !_scans;
+              _error = null;
+            }),
+    );
+  }
+}
+
+const noCamera = 'No access to the camera. Allow it in your phone’s settings.';
+
+/// A dark page that shows a moving code or the camera.
+class CodeStage extends StatelessWidget {
+  const CodeStage({
+    super.key,
+    required this.code,
+    required this.isScanning,
+    required this.onSeen,
+    required this.onRefused,
+    required this.title,
+    required this.note,
+    required this.icon,
+    required this.button,
+    required this.onButton,
+    this.error,
+    this.middle,
+    this.onBack,
+  });
+  final String? code, error;
+  final bool isScanning;
+  final void Function(String piece) onSeen;
+  final VoidCallback onRefused, onButton;
+  final String title, note, button;
+  final IconData icon;
+
+  /// Instead of a code or the camera.
+  final Widget? middle;
+
+  /// For a page with nothing behind it.
+  final VoidCallback? onBack;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: const Color(0xFF0B110E),
+    appBar: AppBar(
+      backgroundColor: Colors.transparent,
+      foregroundColor: Colors.white,
+      leading: onBack == null ? null : IconButton(tooltip: 'Cancel', icon: const Icon(Icons.close), onPressed: onBack),
+    ),
+    body: SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Center(
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      SizedBox.square(
+                        dimension: 322,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            if (middle != null)
+                              middle!
+                            else if (isScanning)
+                              InShape(
+                                const Petal(12, .035),
+                                child: SizedBox.square(dimension: 318, child: Phone.on.scanner(onSeen, onRefused)),
+                              )
+                            else if (code != null)
+                              PopIn(
+                                key: ValueKey(code),
+                                scale: .2,
+                                turn: -.5,
+                                curve: bouncy,
+                                child: ClipRRect(borderRadius: BorderRadius.circular(30), child: MovingCode(code!)),
+                              ),
+                            if (isScanning && middle == null)
+                              const IgnorePointer(child: Morph(Petal(12, .035), color: sun, size: 322, stroke: 7)),
+                          ],
                         ),
-                        const SizedBox(height: 24),
-                        Text(
-                          _scans
-                              ? 'Point at their code'
-                              : _added != null
-                              ? '$name is added. Now they scan you'
-                              : 'Let them scan this',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Colors.white, fontSize: 28, height: 1.15, fontWeight: FontWeight.w800),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          _error ??
-                              (_scans
-                                  ? _catcher.have == 0
-                                        ? 'It flickers. That is how a big key fits.'
-                                        : 'Hold still. ${_catcher.have} of ${_catcher.of}'
-                                  : _added != null
-                                  ? 'Keep this open until their phone says it worked.'
-                                  : 'Then scan theirs, and you’re both checked.'),
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: _error == null ? const Color(0xFFC9D6D0) : sun, fontSize: 17, height: 1.35),
-                        ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        title,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white, fontSize: 28, height: 1.15, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        error ?? note,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: error == null ? const Color(0xFFC9D6D0) : sun, fontSize: 17, height: 1.35),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(backgroundColor: sun, foregroundColor: ink),
-                onPressed: () => _added != null
-                    ? _done(_added!)
-                    : setState(() {
-                        _scans = !_scans;
-                        _error = null;
-                      }),
-                icon: Icon(
-                  _added != null
-                      ? Icons.check
-                      : _scans
-                      ? Icons.qr_code
-                      : Icons.qr_code_scanner,
-                ),
-                label: Text(
-                  _added != null
-                      ? 'It worked on theirs'
-                      : _scans
-                      ? 'Show my code'
-                      : 'Scan their code',
-                ),
-              ),
-            ],
-          ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(backgroundColor: sun, foregroundColor: ink),
+              onPressed: onButton,
+              icon: Icon(icon),
+              label: Text(button),
+            ),
+          ],
         ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 /// How to add someone: side by side, or from afar.

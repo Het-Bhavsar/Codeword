@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 
+import 'devices.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
@@ -183,25 +184,40 @@ class SettingsPage extends StatelessWidget {
               'Messages still arrive while the app is locked. If you forget your PIN, the only way back is to delete everything '
               'and use your recovery key. Your chats are gone then.',
         ),
-        Section('If you lose this phone', [
+        Section(null, [
           ListTile(
-            leading: Icon(Icons.key, color: st?.hasRecovery ?? true ? null : l.warn),
-            title: Text(st?.hasRecovery ?? true ? 'Make a new recovery key' : 'Make a recovery key'),
+            leading: const Icon(Icons.devices_outlined),
+            title: const Text('Your devices'),
             subtitle: Text(
-              st?.hasRecovery ?? true
-                  ? 'The old words stop working with new backups'
-                  : 'You have none. Without it, a lost phone is a lost account.',
+              st?.isLinked ?? false
+                  ? 'Linked to your main phone'
+                  : store.devices.isEmpty
+                  ? 'Use your account on a tablet or second phone'
+                  : store.devices.map((d) => d.name).join(', '),
             ),
-            onTap: () => _newKey(context),
+            onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => DevicesPage(store))),
           ),
-          if (st?.hasRecovery ?? false)
+        ]),
+        if (!(st?.isLinked ?? false))
+          Section('If you lose this phone', [
             ListTile(
-              leading: const Icon(Icons.save_alt),
-              title: const Text('Save the backup file'),
-              subtitle: const Text('Again after you add people'),
-              onTap: () => saveCopy(context, store),
+              leading: Icon(Icons.key, color: st?.hasRecovery ?? true ? null : l.warn),
+              title: Text(st?.hasRecovery ?? true ? 'Make a new recovery key' : 'Make a recovery key'),
+              subtitle: Text(
+                st?.hasRecovery ?? true
+                    ? 'The old words stop working with new backups'
+                    : 'You have none. Without it, a lost phone is a lost account.',
+              ),
+              onTap: () => _newKey(context),
             ),
-        ], note: 'The key brings back your account, contacts and groups. Chats stay only on this phone.'),
+            if (st?.hasRecovery ?? false)
+              ListTile(
+                leading: const Icon(Icons.save_alt),
+                title: const Text('Save the backup file'),
+                subtitle: const Text('Again after you add people'),
+                onTap: () => saveCopy(context, store),
+              ),
+          ], note: 'The key brings back your account, contacts and groups. Chats stay only on this phone.'),
         Section('Emergency', [
           ListTile(
             leading: Icon(Icons.campaign_outlined, color: l.warn),
@@ -249,7 +265,7 @@ class SettingsPage extends StatelessWidget {
               final ok = await confirm(
                 context,
                 'Delete everything?',
-                'Your chats, contacts and account are erased from this phone. Chats never come back. The account does only if you have your recovery key and a copy of the backup file somewhere else.',
+                store.isLinked ? 'Your chats are erased from this device. Your main phone keeps everything.' : 'Your chats, contacts and account are erased from this phone. Chats never come back. The account does only if you have your recovery key and a copy of the backup file somewhere else.',
                 'Delete',
               );
               if (ok) await store.wipe();

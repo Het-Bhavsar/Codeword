@@ -231,7 +231,7 @@ fn handle(req: &mut Request, store: &Mutex<Store>, now: u64) -> Option<(u16, Vec
     req.as_reader().take(limit).read_to_end(&mut body).ok()?;
     let url = req.url().to_string();
     if url == "/" {
-        return Some((200, b"Airmate test relay. It cannot read what it carries.".to_vec()));
+        return Some((200, b"Codeword test relay. It cannot read what it carries.".to_vec()));
     }
     let mut parts = url.trim_start_matches('/').split('/');
     let (kind, name) = (parts.next()?, parts.next().unwrap_or(""));

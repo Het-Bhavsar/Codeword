@@ -22,11 +22,15 @@ class Attachment {
   /// Where the phone keeps it. Null until it has arrived.
   int? stored;
 
+  /// Came with the old chats of the main phone, which has the contents.
+  bool isElsewhere = false;
+
   bool get isImage => const ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].contains(mime);
 
-  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'mime': mime, 'size': size, 'stored': stored};
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'mime': mime, 'size': size, 'stored': stored, if (isElsewhere) 'else': true};
   static Attachment from(Map<String, dynamic> j) =>
-      Attachment(j['id'] as String, j['name'] as String, j['mime'] as String, j['size'] as int, j['stored'] as int?);
+      Attachment(j['id'] as String, j['name'] as String, j['mime'] as String, j['size'] as int, j['stored'] as int?)
+        ..isElsewhere = j['else'] == true;
 }
 
 class Msg {
@@ -202,7 +206,8 @@ Future<ui.Image?> openFace(Uint8List jpeg) async {
 }
 
 /// [setup] comes once, after the name: a PIN, a face or finger, and a recovery key.
-enum Stage { loading, welcome, setup, locked, ready }
+/// [linking] is a new device that waits for the main phone.
+enum Stage { loading, welcome, linking, setup, locked, ready }
 
 /// Everything the screens show. The engine keeps no history, so this does, and
 /// saves it through the engine so that it sits behind the PIN.
@@ -262,6 +267,23 @@ class ChatStore extends ChangeNotifier {
   /// Pieces of a new profile by contact: its revision, and the pieces by number.
   final Map<int, (int, Map<int, Uint8List>)> _pieces = {};
 
+  /// Changes that came before the message they are about.
+  final _early = <MeshEvent>[];
+
+  /// This person's other devices.
+  List<MeshDevice> devices = [];
+
+  /// Whether this one is being added to another phone's account.
+  bool isLinking = false;
+
+  /// New devices that still have to get the old chats.
+  final _owed = <int>{};
+
+  /// The file with the old chats, on its way to this new device.
+  String? _history;
+
+  bool get isLinked => status?.isLinked ?? false;
+
   /// Calls for help going on nearby.
   List<MeshHelp> _helps = [];
 
@@ -307,7 +329,10 @@ class ChatStore extends ChangeNotifier {
 
   bool hasMoved(int? contact) => _moved.contains(contact);
 
-  Future<void> trustMove(int contact) => _do(() async => _moved.remove(contact));
+  Future<void> trustMove(int contact) => _do(() async {
+    _moved.remove(contact);
+    await _share({'trusted': contact});
+  });
 
   /// Someone added earlier under the same name, whose key is another one.
   MeshContact? twinOf(int? contact) {
@@ -322,6 +347,7 @@ class ChatStore extends ChangeNotifier {
   Future<void> setChecked(int contact, bool on) => _do(() async {
     final number = contacts[contact]?.safetyNumber;
     on && number != null ? _checked[contact] = number : _checked.remove(contact);
+    await _share({'checked': contact, 'number': on ? number : null});
   });
 
   /// The hidden list is open. Closes when the app is left.
@@ -333,7 +359,10 @@ class ChatStore extends ChangeNotifier {
   /// Contacts to offer in lists. Leaves out the hidden ones.
   List<MeshContact> get people => contacts.values.where((c) => !(_chats['c${c.id}']?.isHidden ?? false)).toList();
 
-  Future<void> setHidden(Chat c, bool on) => _do(() async => c.isHidden = on);
+  Future<void> setHidden(Chat c, bool on) => _do(() async {
+    c.isHidden = on;
+    await _share({'chat': c.key, 'hidden': on});
+  });
 
   void showHidden(bool on) {
     if (isShowingHidden == on) return;
@@ -413,6 +442,112 @@ class ChatStore extends ChangeNotifier {
     await _enter(Stage.setup);
   }
 
+  // Several devices.
+
+  /// On a new device: makes it ready to be added to another phone.
+  Future<void> startLinking(String name) async {
+    isLinking = true;
+    await start(name);
+    if (stage == Stage.welcome) isLinking = false;
+  }
+
+  Future<void> finishLink(String code) => _do(() async {
+    await mesh.finishLink(code);
+    devices = await mesh.devices();
+  });
+
+  /// On the main phone. Returns the code that the new device has to scan.
+  Future<String> linkDevice(String code) async {
+    late String answer;
+    await _do(() async {
+      final before = {for (final d in await mesh.devices()) d.id};
+      answer = await mesh.linkDevice(code);
+      devices = await mesh.devices();
+      _owed.addAll(devices.map((d) => d.id).where((d) => !before.contains(d)));
+      // The new one has no profile yet.
+      _told.remove(0);
+      await _tell();
+    });
+    return answer;
+  }
+
+  Future<void> unlink(MeshDevice d) => _do(() async {
+    await mesh.unlink(d.id);
+    _owed.remove(d.id);
+    devices = await mesh.devices();
+  });
+
+  /// Tells this person's other devices about a setting of a chat.
+  Future<void> _share(Map<String, Object?> what) async {
+    if (devices.isNotEmpty) await mesh.share(jsonEncode(what));
+  }
+
+  void _shared(Map<String, dynamic> j) {
+    if (j['trusted'] case final int contact) _moved.remove(contact);
+    if (j['checked'] case final int contact) {
+      final number = j['number'] as String?;
+      number == null ? _checked.remove(contact) : _checked[contact] = number;
+    }
+    final key = j['chat'] as String?;
+    if (key == null) return;
+    final c = key.startsWith('g') ? chatWith(group: key.substring(1)) : chatWith(contact: int.parse(key.substring(1)));
+    if (j.containsKey('hidden')) c.isHidden = j['hidden'] == true;
+    if (j.containsKey('vanish')) c.vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int);
+    if (j['seen'] case final String id) _seenElsewhere(c, c.find(id));
+  }
+
+  /// Everything up to [m] was read on another device.
+  void _seenElsewhere(Chat c, Msg? m) {
+    if (m == null) return;
+    c.unread = c.messages.where((o) => !o.isMine && o.at.isAfter(m.at)).length.clamp(0, c.unread);
+    for (final o in c.messages.where((o) => !o.isMine && o.vanish != null && !o.at.isAfter(m.at))) {
+      o.goesAt ??= DateTime.now().add(o.vanish!);
+    }
+  }
+
+  /// Gives new devices the old chats, once they have been in touch.
+  Future<void> _giveHistory() async {
+    if (_owed.isEmpty || !isOnline) return;
+    devices = await mesh.devices();
+    final chats = jsonEncode({
+      'checked': {for (final c in _checked.entries) '${c.key}': c.value},
+      if (_moved.isNotEmpty) 'moved': _moved.toList(),
+      if (_profiles.isNotEmpty) 'profiles': {for (final p in _profiles.entries) '${p.key}': p.value.toJson()},
+      'chats': [for (final c in _chats.values) c.toJson()],
+    });
+    for (final d in devices.where((d) => d.isReady && _owed.contains(d.id)).toList()) {
+      await mesh.sendHistory(d.id, chats);
+      _owed.remove(d.id);
+    }
+    _owed.retainWhere((id) => devices.any((d) => d.id == id));
+  }
+
+  /// Puts the main phone's chats under what has arrived here since.
+  void _takeHistory(Map<String, dynamic> j) {
+    for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
+      _checked.putIfAbsent(int.parse(c.key), () => c.value as String);
+    }
+    _moved.addAll([...?(j['moved'] as List?)?.cast<int>()]);
+    for (final p in ((j['profiles'] as Map<String, dynamic>?) ?? {}).entries) {
+      final who = int.parse(p.key), old = Profile.from(p.value as Map<String, dynamic>);
+      if (old.revision > (_profiles[who]?.revision ?? 0)) _profiles[who] = old;
+    }
+    for (final raw in j['chats'] as List) {
+      final old = Chat.from(raw as Map<String, dynamic>);
+      final c = chatWith(contact: old.contact, group: old.group)
+        ..vanish = old.vanish
+        ..isHidden = old.isHidden;
+      for (final m in old.messages.where((m) => !c.messages.any((o) => o.id == m.id && o.from == m.from))) {
+        m.file
+          ?..stored = null
+          ..isElsewhere = true;
+        c.messages.add(m);
+      }
+      c.messages.sort((a, b) => a.at.compareTo(b.at));
+    }
+    _openFaces();
+  }
+
   void finishSetup() {
     isRecovered = false;
     _go(Stage.ready);
@@ -431,6 +566,9 @@ class ChatStore extends ChangeNotifier {
       lockAfter = j['lock_after'] as int? ?? 60;
       _hasRelay = j['has_relay'] == true;
       isHelpOn = j['help'] != false;
+      isLinking = j['linking'] == true;
+      _owed.addAll([...?(j['owed'] as List?)?.cast<int>()]);
+      _history = j['history'] as String?;
       lost = [...?(j['lost'] as List?)?.cast<String>()];
       _moved.addAll([...?(j['moved'] as List?)?.cast<int>()]);
       for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
@@ -458,19 +596,20 @@ class ChatStore extends ChangeNotifier {
       status = await mesh.status();
     }
     _hasRelay = true;
+    devices = await mesh.devices();
     await _people();
     _openFaces();
-    _go(next);
+    if (isLinking) await save();
+    _go(isLinking ? Stage.linking : next);
     // Subscribing afresh each time replays whatever was not acknowledged.
     late final StreamSubscription<MeshEvent> mine;
     mine = _events = mesh.events().listen(
       (e) => _queue(() async {
         if (_events != mine) return;
         await _apply(e);
-        if (e.id > 0) {
-          await save();
-          await mesh.acknowledge(e);
-        }
+        // With a person, their chat goes, and it has to be gone from the disk too.
+        if (e.id > 0 || e is MeshPeopleChanged) await save();
+        if (e.id > 0) await mesh.acknowledge(e);
         notifyListeners();
       }),
     );
@@ -491,6 +630,10 @@ class ChatStore extends ChangeNotifier {
     _faces.clear();
     _told.clear();
     _pieces.clear();
+    _early.clear();
+    _owed.clear();
+    _history = null;
+    devices = [];
     contacts = {};
     groups = {};
   }
@@ -615,7 +758,12 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> wipe() async {
     await mesh.wipe();
+    _startOver();
+  }
+
+  void _startOver() {
     _forget();
+    isLinking = false;
     _timer?.cancel();
     _timer = null;
     status = null;
@@ -645,6 +793,9 @@ class ChatStore extends ChangeNotifier {
       'lock_after': lockAfter,
       if (_hasRelay) 'has_relay': true,
       if (!isHelpOn) 'help': false,
+      if (isLinking) 'linking': true,
+      if (_owed.isNotEmpty) 'owed': _owed.toList(),
+      'history': ?_history,
       if (lost.isNotEmpty) 'lost': lost,
       if (_moved.isNotEmpty) 'moved': _moved.toList(),
       'checked': {for (final c in _checked.entries) '${c.key}': c.value},
@@ -667,8 +818,15 @@ class ChatStore extends ChangeNotifier {
   );
 
   Future<void> _people() async {
+    final was = {for (final c in contacts.keys) 'c$c', for (final g in groups.keys) 'g$g'};
     contacts = {for (final c in await mesh.contacts()) c.id: c};
     groups = {for (final g in await mesh.groups()) g.id: g};
+    // Removed, maybe on another device of this person.
+    for (final key in was.where(
+      (k) => k[0] == 'c' ? !contacts.containsKey(int.parse(k.substring(1))) : !groups.containsKey(k.substring(1)),
+    )) {
+      _dropChat(key);
+    }
     for (final c in contacts.keys) {
       chatWith(contact: c);
     }
@@ -678,20 +836,23 @@ class ChatStore extends ChangeNotifier {
     await _tell();
   }
 
-  /// Sends [me] to every contact who has not got it.
+  /// Sends [me] to every contact who has not got it, and to this person's other
+  /// devices as contact 0. Only the main phone tells contacts, so that they
+  /// do not get it twice.
   Future<void> _tell() async {
     if (me.revision == 0) return;
+    final to = [if (devices.isNotEmpty) 0, if (!isLinked) ...contacts.keys];
     final all = me.picture ?? Uint8List(0);
     const size = MeshProfilePart.maxBytes;
     final of = all.isEmpty ? 1 : (all.length / size).ceil();
-    for (final c in contacts.keys.where((c) => _told[c]?.$1 != me.revision)) {
+    for (final c in to.where((c) => _told[c]?.$1 != me.revision)) {
       final ids = <String>{};
       for (var part = 0; part < of; part++) {
         final to = (part + 1) * size;
         final piece = Uint8List.sublistView(all, part * size, to < all.length ? to : all.length);
         ids.add(await mesh.sendProfilePart(c, revision: me.revision, part: part, of: of, bio: me.bio, picture: piece));
       }
-      _told[c] = (me.revision, ids);
+      _told[c] = (me.revision, c == 0 ? {} : ids);
     }
   }
 
@@ -718,8 +879,10 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
-  void _gotPiece(MeshProfilePart e) {
-    if (!contacts.containsKey(e.contact) || e.revision <= (_profiles[e.contact]?.revision ?? 0)) return;
+  Future<void> _gotPiece(MeshProfilePart e) async {
+    final isMine = e.contact == 0;
+    if (!isMine && !contacts.containsKey(e.contact)) return;
+    if (e.revision <= (isMine ? me.revision : _profiles[e.contact]?.revision ?? 0)) return;
     final before = _pieces[e.contact];
     if (before != null && before.$1 > e.revision) return;
     final parts = before?.$1 == e.revision ? before!.$2 : <int, Uint8List>{};
@@ -734,8 +897,15 @@ class ChatStore extends ChangeNotifier {
       picture: all.isEmpty ? null : all,
       warnings: e.warnings,
     );
-    _profiles[e.contact] = p;
-    _openFace(e.contact, p);
+    if (isMine) {
+      me = p;
+      // All of this person's devices got it from the one it was made on.
+      _told[0] = (p.revision, {});
+      await _tell();
+    } else {
+      _profiles[e.contact] = p;
+    }
+    _openFace(e.contact, p).ignore();
   }
 
   Future<void> _tick() async {
@@ -743,10 +913,18 @@ class ChatStore extends ChangeNotifier {
       status = await mesh.status();
       // Asked for and not waited for, because nothing tells of it while locked.
       _helps = await mesh.helps();
-      if (stage == Stage.ready && !status!.isLocked) await sweep(DateTime.now());
+      if (stage == Stage.ready && !status!.isLocked) {
+        await sweep(DateTime.now());
+        if (_owed.isNotEmpty && isOnline) await _do(_giveHistory);
+      }
       notifyListeners();
     } on MeshException {
-      // Being wiped or stopped.
+      // Being wiped or stopped. Or taken off the account while locked, when no events come.
+      if (stage != Stage.welcome && stage != Stage.loading && !await mesh.isSetUp()) {
+        _startOver();
+        problem = 'Unlinked';
+        notifyListeners();
+      }
     }
   }
 
@@ -775,14 +953,15 @@ class ChatStore extends ChangeNotifier {
   Future<void> _apply(MeshEvent e) async {
     switch (e) {
       case MeshMessage():
-        if (!contacts.containsKey(e.contact) || (e.group != null && !groups.containsKey(e.group))) await _people();
+        if ((e.contact != 0 && !contacts.containsKey(e.contact)) || (e.group != null && !groups.containsKey(e.group))) await _people();
         final c = chatWith(contact: e.group == null ? e.contact : null, group: e.group);
-        if (c.messages.any((m) => m.id == e.messageId && m.from == e.contact)) return;
+        final from = e.isMine ? null : e.contact;
+        if (c.messages.any((m) => m.id == e.messageId && m.from == from)) return;
         final f = e.file;
         final m =
             Msg(
                 e.messageId,
-                from: e.contact,
+                from: from,
                 text: e.text,
                 // A wrong clock on the other phone must not put it in the future.
                 at: e.sentAt.isAfter(DateTime.now()) ? DateTime.now() : e.sentAt,
@@ -791,39 +970,63 @@ class ChatStore extends ChangeNotifier {
                 vanish: e.vanishAfter,
               )
               ..warnings = [...e.warnings]
-              ..via = e.via;
+              ..via = e.isMine ? null : e.via;
         final at = c.messages.lastIndexWhere((o) => !o.at.isAfter(m.at));
         c.messages.insert(at + 1, m);
-        c.unread++;
-        if (c == _open) await _seen(c);
+        if (e.isMine) {
+          if (m.vanish != null) m.goesAt = m.at.add(m.vanish!);
+        } else {
+          c.unread++;
+          if (c == _open) await _seen(c);
+        }
+        for (final x in [..._early]) {
+          final about = switch (x) {
+            MeshChange() => x.messageId,
+            MeshDelivered() => x.messageId,
+            _ => '',
+          };
+          if (about == m.id && _early.remove(x)) await _apply(x);
+        }
       case MeshChange():
         final c = chatWith(contact: e.group == null ? e.contact : null, group: e.group);
         final m = c.find(e.messageId);
-        if (m == null) return;
+        if (m == null) return _wait(e);
+        final who = e.isMine ? 0 : e.contact;
+        final isTheirs = e.isMine ? m.isMine : m.from == e.contact;
         switch (e.kind) {
           case MeshChangeKind.reaction:
-            e.text.isEmpty ? m.reactions.remove(e.contact) : m.reactions[e.contact] = e.text;
-          case MeshChangeKind.edit when m.from == e.contact && !m.deleted:
+            e.text.isEmpty ? m.reactions.remove(who) : m.reactions[who] = e.text;
+          case MeshChangeKind.edit when isTheirs && !m.deleted:
             m
               ..text = e.text
               ..edited = true;
-          case MeshChangeKind.delete when m.from == e.contact:
+          case MeshChangeKind.delete when isTheirs:
             _erase(m);
+          case MeshChangeKind.read when e.isMine:
+            _seenElsewhere(c, m);
           case MeshChangeKind.read when m.isMine && !c.isGroup:
             for (final o in c.messages.where((o) => o.isMine && !o.at.isAfter(m.at) && !o.failed)) {
               o.read = true;
             }
           default:
         }
+      case MeshFileReady() when e.fileId == _history:
+        final data = await mesh.openFile(e.stored);
+        if (data != null) _takeHistory(jsonDecode(utf8.decode(data)) as Map<String, dynamic>);
+        _history = null;
+        await mesh.deleteFile(e.stored);
       case MeshFileReady():
         for (final m in _chats.values.expand((c) => c.messages)) {
-          if (!m.isMine && m.file?.id == e.fileId && m.file!.stored == null) {
-            m.file!.stored = e.stored;
+          if (m.file?.id == e.fileId && m.file!.stored == null) {
+            m.file!
+              ..stored = e.stored
+              ..isElsewhere = false;
             m.warnings.addAll(e.warnings);
           }
         }
       case MeshDelivered():
-        _told[e.contact]?.$2.remove(e.messageId);
+        if (_told[e.contact]?.$2.remove(e.messageId) ?? false) return;
+        if (_mine(e.messageId) == null) return _wait(e);
         _mine(e.messageId)
           ?..delivered.add(e.contact)
           ..via = e.via;
@@ -832,9 +1035,26 @@ class ChatStore extends ChangeNotifier {
           _told.remove(e.contact);
           await _tell();
         }
-        _mine(e.messageId)?.failed = true;
+        // Another device of theirs, or of one's own, may have heard better.
+        if (_mine(e.messageId) case final m? when !m.delivered.contains(e.contact)) m.failed = true;
       case MeshProfilePart():
-        _gotPiece(e);
+        await _gotPiece(e);
+      case MeshLinked():
+        isLinking = false;
+        status = await mesh.status();
+        devices = await mesh.devices();
+        await _people();
+        if (stage == Stage.linking) _go(Stage.setup);
+      case MeshUnlinked():
+        _startOver();
+        problem = 'Unlinked';
+      case MeshPeopleChanged():
+        devices = await mesh.devices();
+        await _people();
+      case MeshShared():
+        _shared(jsonDecode(e.data) as Map<String, dynamic>);
+      case MeshHistory():
+        _history = e.fileId;
       case MeshGroupChanged():
         await _people();
       case MeshRestored():
@@ -851,6 +1071,11 @@ class ChatStore extends ChangeNotifier {
       case MeshNearby() || MeshRadioChanged() || MeshLockedMessage():
         status = await mesh.status();
     }
+  }
+
+  void _wait(MeshEvent e) {
+    _early.add(e);
+    if (_early.length > 300) _early.removeAt(0);
   }
 
   Msg? _mine(String id) => _chats.values.expand((c) => c.messages).where((m) => m.isMine && m.id == id).firstOrNull;
@@ -886,7 +1111,8 @@ class ChatStore extends ChangeNotifier {
     }
     final last = c.messages.where((m) => !m.isMine).lastOrNull;
     // Groups send none: each would cost a message to every member.
-    if (last != null && !c.isGroup) await mesh.markRead(c.contact!, last.id);
+    if (last == null) return;
+    c.isGroup ? await _share({'chat': c.key, 'seen': last.id}) : await mesh.markRead(c.contact!, last.id);
   }
 
   void _add(Chat c, Msg m) {
@@ -938,7 +1164,10 @@ class ChatStore extends ChangeNotifier {
     }
   });
 
-  Future<void> setVanish(Chat c, Duration? d) => _do(() async => c.vanish = d);
+  Future<void> setVanish(Chat c, Duration? d) => _do(() async {
+    c.vanish = d;
+    await _share({'chat': c.key, 'vanish': d?.inSeconds});
+  });
   Future<void> setLook(String l) => _do(() async => look = l);
   Future<void> setRelay(String? url) => _do(() async {
     await mesh.setRelay(url);
@@ -984,15 +1213,19 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> removeChat(Chat c) => _do(() async {
     c.isGroup ? await mesh.leaveGroup(c.group!) : await mesh.remove(c.contact!);
+    await _people();
+  });
+
+  void _dropChat(String key) {
+    final c = _chats.remove(key);
+    if (c == null) return;
     c.messages.forEach(_dropFile);
-    _chats.remove(c.key);
     _checked.remove(c.contact);
     _moved.remove(c.contact);
     for (final m in [_profiles, _faces, _told, _pieces]) {
       m.remove(c.contact);
     }
-    await _people();
-  });
+  }
 
   /// Runs [job] in turn with arriving events, saves, and passes errors on.
   Future<void> _do(Future<void> Function() job) {

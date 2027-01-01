@@ -534,22 +534,23 @@ class _InfoPageState extends State<InfoPage> {
                   ? 'To find it, pull your chat list down and hold, then enter your PIN. You get no sign of new messages in it.'
                   : null,
             ),
-            Section(null, [
-              ListTile(
-                title: Text(chat.isGroup ? 'Leave group' : 'Remove $title', style: TextStyle(color: l.warn)),
-                onTap: () async {
-                  final ok = await confirm(
-                    context,
-                    chat.isGroup ? 'Leave $title?' : 'Remove $title?',
-                    'The chat is deleted from this phone.${chat.isGroup ? '' : ' To write again you have to swap codes again.'}',
-                    chat.isGroup ? 'Leave' : 'Remove',
-                  );
-                  if (!ok || !context.mounted) return;
-                  Navigator.of(context).popUntil((r) => r.isFirst);
-                  await store.removeChat(chat);
-                },
-              ),
-            ]),
+            if (chat.isGroup || !store.isLinked)
+              Section(null, [
+                ListTile(
+                  title: Text(chat.isGroup ? 'Leave group' : 'Remove $title', style: TextStyle(color: l.warn)),
+                  onTap: () async {
+                    final ok = await confirm(
+                      context,
+                      chat.isGroup ? 'Leave $title?' : 'Remove $title?',
+                      'The chat is deleted from this phone.${chat.isGroup ? '' : ' To write again you have to swap codes again.'}',
+                      chat.isGroup ? 'Leave' : 'Remove',
+                    );
+                    if (!ok || !context.mounted) return;
+                    Navigator.of(context).popUntil((r) => r.isFirst);
+                    await store.removeChat(chat);
+                  },
+                ),
+              ]),
           ],
         ),
       ),

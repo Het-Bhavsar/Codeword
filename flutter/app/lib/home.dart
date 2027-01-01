@@ -211,13 +211,15 @@ class _HomePageState extends State<HomePage> {
             child: Builder(
               builder: (here) => Press(
                 tooltip: 'Add someone',
-                onTap: () => Navigator.of(context).push(
-                  GrowRoute<void>(
-                    from: placeOf(here),
-                    color: sun,
-                    builder: (_) => Theme(data: sunTheme(), child: WaysPage(s)),
-                  ),
-                ),
+                onTap: () => s.isLinked
+                    ? toast(context, 'Add people on your main phone. They show up here by themselves.')
+                    : Navigator.of(context).push(
+                        GrowRoute<void>(
+                          from: placeOf(here),
+                          color: sun,
+                          builder: (_) => Theme(data: sunTheme(), child: WaysPage(s)),
+                        ),
+                      ),
                 child: Container(
                   height: 58,
                   decoration: BoxDecoration(color: l.text, borderRadius: BorderRadius.circular(29)),

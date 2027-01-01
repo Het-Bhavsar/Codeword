@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'devices.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
@@ -36,6 +37,7 @@ class LoadingPage extends StatelessWidget {
 
 String explain(String code) => switch (code) {
   'NoPermission' => 'Bluetooth is not allowed. Turn it on for $appName in your phone’s settings.',
+  'Unlinked' => 'This device was taken off the account, and everything on it is erased.',
   'Damaged' => 'The saved data could not be read.',
   _ => 'Could not start ($code).',
 };
@@ -109,6 +111,13 @@ class _WelcomePageState extends State<WelcomePage> {
                   style: TextStyle(color: problem == null ? Look.of(context).faint : Look.of(context).warn, fontSize: 15, height: 1.35),
                 ),
                 const SizedBox(height: 14),
+                TextButton(
+                  onPressed: _busy ? null : () => nameDevice(context, widget.store),
+                  child: Text(
+                    'Link to my phone',
+                    style: TextStyle(color: Look.of(context).text, fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                ),
                 Builder(
                   builder: (here) => TextButton(
                     onPressed: () => Navigator.of(context).push(

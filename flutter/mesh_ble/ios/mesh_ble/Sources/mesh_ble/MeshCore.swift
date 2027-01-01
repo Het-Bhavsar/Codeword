@@ -256,7 +256,9 @@ public final class MeshCore: NSObject, MeshRadioListener {
       DispatchQueue.main.async { f(json) }
     }
     let isHelp = type == "help" && parsed?["what"] as? String == "call"
-    if isHelp || type == "message" || type == "locked_message" {
+    // What this person wrote on another device is no news.
+    let isNews = type == "message" && parsed?["mine"] as? Bool != true
+    if isHelp || isNews || type == "locked_message" {
       // iOS shows this only when the app is not open. No text: a locked screen
       // would show it to anyone.
       let content = UNMutableNotificationContent()

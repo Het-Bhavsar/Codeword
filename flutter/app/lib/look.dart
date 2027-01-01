@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'motion.dart';
 
-const appName = 'Airmate';
+const appName = 'Codeword';
 
 /// Used until the person sets another one or none. It can't read messages, but
 /// it sees internet addresses and times.

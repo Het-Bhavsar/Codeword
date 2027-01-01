@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'devices.dart';
 import 'help.dart';
 import 'home.dart';
 import 'look.dart';
@@ -85,6 +86,7 @@ class _MeshAppState extends State<MeshApp> with WidgetsBindingObserver {
       home: switch (store.stage) {
         Stage.loading => LoadingPage(store),
         Stage.welcome => WelcomePage(store),
+        Stage.linking => NewDevicePage(store),
         Stage.setup => SetupPage(store),
         Stage.locked => LockPage(store),
         Stage.ready => HomePage(store),
