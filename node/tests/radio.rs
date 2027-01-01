@@ -1057,3 +1057,37 @@ fn nothing_readable_leaves_or_is_stored() {
         }
     }
 }
+
+/// A text and a photo through a real relay, in both directions:
+/// `LIVE_RELAY=https://… LIVE_PHOTO=photo.png cargo test -p mesh-node --test radio live -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a relay on the internet"]
+fn live_relay_carries_a_text_and_a_photo() {
+    let relay = std::env::var("LIVE_RELAY").unwrap();
+    let photo = std::fs::read(std::env::var("LIVE_PHOTO").unwrap()).unwrap();
+    let mut air = Air::new(&["Asha", "Ben"]);
+    air.now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    air.relay = Some(relay.clone());
+    for i in 0..2 {
+        air.phones[i].online = true;
+        air.cmd(i, json!({"cmd": "set_relay", "url": relay}));
+    }
+    let ben = air.befriend(0, 1);
+    let start = std::time::Instant::now();
+    air.say(0, ben, "hello over the live relay");
+    air.wait(120);
+    println!("text there after {:?} and {} requests", start.elapsed(), air.requests);
+    assert_eq!(air.got(1, "hello over the live relay").len(), 1);
+    air.say(1, 1, "and back again");
+    let c = json!({"cmd": "send_file", "contact": ben, "name": "chat.png", "mime": "image/png", "caption": "a photo"});
+    let a = air.phones[0].node.command_with(&c, &photo, air.now);
+    air.run(0, a);
+    air.wait(120);
+    assert_eq!(air.got(0, "and back again").len(), 1);
+    let sealed = air.phones[1].files.values().next().expect("the photo arrived").clone();
+    assert_eq!(air.phones[1].node.open_file(&sealed).unwrap(), photo);
+    for words in ["hello over", "and back", "chat.png", "a photo", "Asha", "IHDR"] {
+        assert!(!has(&air.wire, words), "{words} could be read");
+    }
+    println!("photo of {} bytes arrived whole; {} requests, {:?}", photo.len(), air.requests, start.elapsed());
+}
