@@ -52,10 +52,10 @@ class Brand extends StatelessWidget {
     spacing: 12,
     children: [
       ClipRRect(
-        borderRadius: BorderRadius.circular(13),
-        child: Image.asset('assets/icon.png', width: 46, height: 46, excludeFromSemantics: true),
+        borderRadius: BorderRadius.circular(11),
+        child: Image.asset('assets/icon.png', width: 40, height: 40, excludeFromSemantics: true),
       ),
-      const Text(appName, style: TextStyle(fontSize: 27, fontWeight: FontWeight.w800)),
+      const Text(appName, style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800)),
     ],
   );
 }
@@ -98,9 +98,8 @@ class _WelcomePageState extends State<WelcomePage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const Brand(),
-                const SizedBox(height: 10),
                 const RouteStory(),
-                const SizedBox(height: 26),
+                const SizedBox(height: 18),
                 Text(
                   'Private chats, with or without internet',
                   textAlign: TextAlign.center,
@@ -112,7 +111,7 @@ class _WelcomePageState extends State<WelcomePage> {
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Look.of(context).faint, fontSize: 17.5, height: 1.4),
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 14),
                 TextField(
                   controller: _name,
                   maxLength: 40,

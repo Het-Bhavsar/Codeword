@@ -202,7 +202,13 @@ class FakePhone extends Phone {
       case 'status':
         return {
           'name': name, 'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
-          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby, 'linked': linked, 'tor': tor,
+          'has_recovery': recovery != null,
+          'wait_secs': wait,
+          'relay': relay,
+          'online': online,
+          'nearby': nearby,
+          'linked': linked,
+          'tor': tor,
         };
       case 'helps' || 'help_come':
         return {'calls': helps};

@@ -10,6 +10,8 @@ cd ../..
 case "$1" in
 android)
   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+  # The NDK itself has assumed NEON on 32-bit phones since r21. The speech code needs it.
+  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C target-feature=+neon"
   cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$here/android/src/main/jniLibs" build --release -p mesh-node
   ;;
 ios)

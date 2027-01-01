@@ -48,7 +48,7 @@ class _RouteStoryState extends State<RouteStory> with SingleTickerProviderStateM
     'Your message goes through their server. Even when it can’t read it, it can see who you write to, and when.',
   );
   static const _ours = (
-    appName,
+    'This app',
     'Near each other, it goes straight from your phone to your friend’s. Farther away, a relay passes it on and can’t read it.',
   );
 

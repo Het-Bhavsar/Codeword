@@ -1,13 +1,21 @@
 // Draws the screens with made-up chats: `flutter test test/shots.dart --update-goldens`
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchat/chat.dart';
+import 'package:meshchat/devices.dart';
+import 'package:meshchat/extras.dart';
+import 'package:meshchat/help.dart';
+import 'package:meshchat/home.dart';
 import 'package:meshchat/look.dart';
 import 'package:meshchat/main.dart';
+import 'package:meshchat/media.dart';
 import 'package:meshchat/store.dart';
 
 import 'fake.dart';
@@ -57,6 +65,125 @@ Future<Uint8List> picture() async {
   }
   final image = await r.endRecording().toImage(720, 540);
   return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+}
+
+/// The screens for media, hiding, help, devices and extras.
+Future<void> _more(
+  WidgetTester tester,
+  FakePhone p,
+  ChatStore store,
+  Future<void> Function(String) shot,
+  DateTime Function(int, int, [int]) at,
+) async {
+  Future<void> tap(Finder f) async {
+    await tester.ensureVisible(f);
+    await tester.pumpAndSettle();
+    await tester.tap(f);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> back() async {
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+  }
+
+  final ben = store.chatWith(contact: 1);
+  final bars = [for (var i = 0; i < 36; i++) .25 + .7 * math.sin(i * .9).abs() * math.sin(i * .23 + .4).abs()];
+  ben.messages.addAll([
+    Msg('v1', from: 1, text: '', at: at(0, 5), file: Attachment('v', voiceName(const Duration(seconds: 9), bars), 'audio/mp4', 9, 51))
+      ..words = 'Bring a warm jacket, it gets cold at the top after sunset',
+    Msg(
+      'v2',
+      from: null,
+      text: '',
+      at: at(0, 6),
+      file: Attachment('w', voiceName(const Duration(seconds: 4), bars.reversed.toList()), 'audio/mp4', 9, 52),
+    )..read = true,
+    Msg('f1', from: 1, text: '', at: at(0, 6), file: Attachment('p', 'Trail map.pdf', 'application/pdf', 1840000, 53)),
+  ]);
+  await store.setLanguage('en', (_) {});
+  await tap(find.text('Ben Roy').last);
+  await shot('voice');
+  await tap(find.byTooltip('Attach'));
+  await shot('attach');
+  await tester.tapAt(const Offset(200, 90));
+  await tester.pumpAndSettle();
+  await tap(find.byTooltip('Voice note'));
+  for (final b in [...bars, ...bars]) {
+    p.mic.level.add(b);
+  }
+  await tester.pumpAndSettle();
+  await shot('recording');
+  await tap(find.byTooltip('Delete'));
+  final context = tester.element(find.byType(ChatPage));
+  Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharedPage(store, ben))).ignore();
+  await tester.pumpAndSettle();
+  await settle(tester);
+  await shot('media');
+  await tap(find.bySemanticsLabel(RegExp('^Photo, ')).first);
+  await settle(tester);
+  await shot('photo');
+  await back();
+  await back();
+  await back();
+
+  await tap(find.text('Tara Shah').last);
+  for (final t in tester.widgetList<RichText>(find.byType(RichText))) {
+    t.text.visitChildren((s) {
+      if (s is TextSpan && s.recognizer is TapGestureRecognizer) (s.recognizer! as TapGestureRecognizer).onTap!();
+      return true;
+    });
+  }
+  await tester.pumpAndSettle();
+  await shot('link');
+  await tap(find.text('Don’t open it'));
+  await back();
+
+  await store.setHidden(store.chatWith(contact: 4), true);
+  store.showHidden(true);
+  final home = Navigator.of(tester.element(find.byType(HomePage)));
+  home.push(MaterialPageRoute<void>(builder: (_) => HiddenPage(store))).ignore();
+  await tester.pumpAndSettle();
+  await shot('hidden');
+  await back();
+  store.showHidden(false);
+  await store.setHidden(store.chatWith(contact: 4), false);
+
+  p.devices = [
+    {'id': 77, 'name': 'Tablet', 'ready': true, 'main': false},
+    {'id': 78, 'name': 'Work phone', 'ready': true, 'main': false},
+  ];
+  store.devices = await store.mesh.devices();
+  home.push(MaterialPageRoute<void>(builder: (_) => DevicesPage(store))).ignore();
+  await tester.pumpAndSettle();
+  await shot('devices');
+  await back();
+  p.devices = [];
+  store.devices = [];
+
+  home.push(MaterialPageRoute<void>(builder: (_) => ExtrasPage(store))).ignore();
+  await tester.pumpAndSettle();
+  await shot('extras');
+  await store.setTool(3);
+  await store.setShared(store.chats.firstWhere((c) => c.isGroup), true);
+  home.push(MaterialPageRoute<void>(builder: (_) => ToolPage(store))).ignore();
+  await tester.pumpAndSettle();
+  await shot('tool');
+  await back();
+  await back();
+  await store.setTool(null);
+
+  openHelp(tester.element(find.byType(HomePage)), store).ignore();
+  await tester.pumpAndSettle();
+  await shot('sos');
+  await back();
+  p.helps.add(p.help(name: 'Imran', place: 'Blue gate, second floor', reason: 1));
+  await tester.pump(const Duration(seconds: 4));
+  await tester.pumpAndSettle();
+  await shot('sos-in');
+  p.helps.clear();
+  await tester.pump(const Duration(seconds: 4));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -243,6 +370,7 @@ void main() {
       await shot('newgroup');
       await tester.pageBack();
       await tester.pumpAndSettle();
+      await _more(tester, p, store, shot, at);
       p.online = false;
       p.nearby = [1];
       store.status = await store.mesh.status();
@@ -259,13 +387,19 @@ void main() {
       await shot('lock');
       await store.wipe();
       await tester.pumpAndSettle();
+      await tester.runAsync(() => precacheImage(const AssetImage('assets/icon.png'), tester.element(find.byType(Scaffold).last)));
+      await tester.pumpAndSettle();
       await shot('welcome');
+      await tester.ensureVisible(find.text('I have a recovery key'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('I have a recovery key'));
       await tester.pumpAndSettle();
       await shot('recover');
       await tester.pageBack();
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'Asha');
+      await tester.ensureVisible(find.text('Start'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Start'));
       await tester.pumpAndSettle();
       await shot('picture');
@@ -397,22 +531,4 @@ void main() {
     variant: const TargetPlatformVariant({TargetPlatform.iOS}),
     skip: !const bool.fromEnvironment('clip'),
   );
-
-  testWidgets('icon', (tester) async {
-    tester.view
-      ..physicalSize = const Size(1024, 1024)
-      ..devicePixelRatio = 1;
-    await tester.pumpWidget(
-      const Directionality(
-        textDirection: TextDirection.ltr,
-        child: ColoredBox(
-          color: ink,
-          child: Center(child: Cluster(size: 760)),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await expectLater(find.byType(ColoredBox), matchesGoldenFile('shots/icon.png'));
-    tester.view.reset();
-  });
 }
