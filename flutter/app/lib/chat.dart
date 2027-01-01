@@ -729,7 +729,7 @@ class _Composer extends StatelessWidget {
             textCapitalization: TextCapitalization.sentences,
             // Keyboards may otherwise learn from private messages.
             enableIMEPersonalizedLearning: false,
-            decoration: const InputDecoration(hintText: 'Message'),
+            decoration: const InputDecoration(hintText: 'Message', hintMaxLines: 1),
           ),
         ),
         ListenableBuilder(

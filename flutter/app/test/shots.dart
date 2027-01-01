@@ -322,6 +322,8 @@ void main() {
           await tester.pumpAndSettle();
         }
       }
+      await tester.ensureVisible(find.textContaining('Meet at 5:30', findRichText: true).last);
+      await tester.pumpAndSettle();
       await tester.longPress(find.textContaining('Meet at 5:30', findRichText: true).last);
       await tester.pumpAndSettle();
       await shot('menu');
