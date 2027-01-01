@@ -6,5 +6,5 @@ RUN cargo build --release --locked -p mesh-relay
 
 FROM debian:stable-slim
 COPY --from=build /src/target/release/mesh-relay /usr/local/bin/
-USER nobody
-CMD ["mesh-relay"]
+# A mounted disk belongs to root. Hand it over, then run without any rights.
+CMD ["sh", "-c", "[ -z \"$DATA_DIR\" ] || chown -R nobody \"$DATA_DIR\"; exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs mesh-relay"]
