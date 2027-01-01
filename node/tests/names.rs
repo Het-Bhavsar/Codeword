@@ -50,7 +50,7 @@ impl Web {
         let (r, n) = (format!("http://{}", relay.server_addr()), format!("http://{}", names.server_addr()));
         let (a, b) = (clock.clone(), clock.clone());
         std::thread::spawn(move || mesh_relay::serve(&relay, &Default::default(), || a.load(SeqCst)));
-        std::thread::spawn(move || codeword_directory::serve(&names, book, None, || b.load(SeqCst), None));
+        std::thread::spawn(move || codeword_directory::serve(&names, book, None, || b.load(SeqCst), None, &mesh_relay::Budget::new(u64::MAX)));
         let phones = people.iter().enumerate().map(|(i, p)| Phone { node: Node::create(p, [i as u8 + 1; 32]), disk: Default::default(), backup: vec![], events: vec![] });
         let mut w = Self { now: T, clock, phones: phones.collect(), relay: r, names: n, book, wire: vec![], sizes: vec![], is_down: false };
         for i in 0..people.len() {

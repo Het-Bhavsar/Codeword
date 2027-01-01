@@ -17,10 +17,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tiny_http::{Method, Request, Response, Server};
 
 const MAX_PER_MAILBOX: usize = 200;
 const MAX_BYTES: usize = 256 << 20;
+/// What an answer costs on top of its contents, at most.
+const HEADERS: u64 = 400;
+/// How long a refused caller waits once the day's traffic is used up. Even
+/// saying no costs traffic, so a flood must not get many of them.
+const REFUSED_WAIT: Duration = Duration::from_secs(2);
 const WORKERS: usize = 16;
 const MAX_ANSWER: usize = 2 << 20;
 /// For each internet address. Whole neighbourhoods can share one behind a
@@ -31,8 +37,8 @@ const BYTES_PER_ADDRESS: usize = 64 << 20;
 const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
 type Name = [u8; 16];
 
-#[derive(Default)]
 pub struct Store {
+    max_bytes: usize,
     mail: HashMap<Name, BTreeMap<PacketId, (Vec<u8>, u64)>>,
     at: HashMap<PacketId, Name>,
     tokens: HashMap<PacketId, (Token, u64)>,
@@ -40,14 +46,25 @@ pub struct Store {
     bytes: usize,
 }
 
+impl Default for Store {
+    fn default() -> Self {
+        Self::new(MAX_BYTES)
+    }
+}
+
 impl Store {
+    /// Holds at most this many bytes of packets and file pieces.
+    pub fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, mail: HashMap::new(), at: HashMap::new(), tokens: HashMap::new(), blobs: HashMap::new(), bytes: 0 }
+    }
+
     pub fn put(&mut self, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
         let Some(id) = Packet::parse(&raw, now).map(|p| p.id()) else { return false };
         if self.tokens.contains_key(&id) || self.at.contains_key(&id) {
             return true;
         }
         let used = self.mail.get(&mailbox).map_or(0, BTreeMap::len);
-        if used >= MAX_PER_MAILBOX || self.bytes + raw.len() > MAX_BYTES {
+        if used >= MAX_PER_MAILBOX || self.bytes + raw.len() > self.max_bytes {
             return false;
         }
         self.bytes += raw.len();
@@ -95,7 +112,7 @@ impl Store {
     }
 
     pub fn put_blob(&mut self, id: Name, data: Vec<u8>, now: u64) -> bool {
-        if data.len() != PIECE + 16 || self.bytes + data.len() > MAX_BYTES || self.blobs.contains_key(&id) {
+        if data.len() != PIECE + 16 || self.bytes + data.len() > self.max_bytes || self.blobs.contains_key(&id) {
             return false;
         }
         self.bytes += data.len();
@@ -152,6 +169,43 @@ pub fn unhex(s: &str) -> Option<Name> {
     Some(out)
 }
 
+/// Outgoing traffic costs money, so there is only so much a day. A restart
+/// starts the day again.
+pub struct Budget {
+    max: u64,
+    day: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl Budget {
+    pub fn new(bytes_a_day: u64) -> Self {
+        Self { max: bytes_a_day, day: AtomicU64::new(0), sent: AtomicU64::new(0) }
+    }
+
+    /// From megabytes, as in DAILY_MB. No limit if it is missing.
+    pub fn read(megabytes: Option<String>) -> Self {
+        Self::new(megabytes.map_or(u64::MAX, |m| m.parse::<u64>().expect("DAILY_MB is not a number") << 20))
+    }
+
+    pub fn is_spent(&self, now: u64) -> bool {
+        if self.day.swap(now / 86400, Ordering::SeqCst) != now / 86400 {
+            self.sent.store(0, Ordering::SeqCst);
+        }
+        self.sent.load(Ordering::SeqCst) >= self.max
+    }
+
+    /// Answers, and counts it.
+    pub fn respond(&self, req: Request, code: u16, body: Vec<u8>) {
+        self.sent.fetch_add(body.len() as u64 + HEADERS, Ordering::SeqCst);
+        let _ = req.respond(Response::from_data(body).with_status_code(code));
+    }
+
+    pub fn refuse(&self, req: Request) {
+        std::thread::sleep(REFUSED_WAIT);
+        self.respond(req, 503, vec![]);
+    }
+}
+
 /// Slows down whoever asks too much.
 pub struct Guard {
     burst: f64,
@@ -204,10 +258,10 @@ pub fn caller(req: &Request, header: Option<&str>) -> String {
 }
 
 pub fn serve(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync) {
-    serve_behind(server, store, clock, None);
+    serve_behind(server, store, clock, None, &Budget::new(u64::MAX));
 }
 
-pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync, header: Option<&str>) {
+pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
     let cleaned = AtomicU64::new(clock());
     let guard = Mutex::new(Guard::new(BURST, PER_SECOND));
     std::thread::scope(|s| {
@@ -221,10 +275,14 @@ pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn()
                         store.lock().unwrap().clean(now);
                         guard.lock().unwrap().clean(now);
                     }
+                    if budget.is_spent(now) {
+                        budget.refuse(req);
+                        continue;
+                    }
                     let upload = req.body_length().unwrap_or(0);
                     let allowed = guard.lock().unwrap().allows(&caller(&req, header), upload, now);
                     let (code, body) = if allowed { handle(&mut req, store, now).unwrap_or((400, vec![])) } else { (429, vec![]) };
-                    let _ = req.respond(Response::from_data(body).with_status_code(code));
+                    budget.respond(req, code, body);
                 }
             });
         }
@@ -289,6 +347,26 @@ mod tests {
         assert_eq!(passed, BURST as usize);
         assert!(g.allows("b", 0, 100));
         assert!(g.allows("a", 0, 101), "a second later there is room again");
+    }
+
+    #[test]
+    fn traffic_stops_for_the_day_when_it_is_used_up() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("{}", server.server_addr());
+        let clock = Arc::new(AtomicU64::new(86400 * 20_000));
+        let c = clock.clone();
+        std::thread::spawn(move || serve_behind(&server, &Default::default(), || c.load(Ordering::SeqCst), None, &Budget::new(1000)));
+        let get = || {
+            use std::io::Write;
+            let mut s = std::net::TcpStream::connect(&url).unwrap();
+            s.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out.split(' ').nth(1).unwrap().to_string()
+        };
+        assert_eq!([get(), get(), get(), get()], ["200", "200", "200", "503"]);
+        clock.fetch_add(86400, Ordering::SeqCst);
+        assert_eq!(get(), "200");
     }
 
     #[test]

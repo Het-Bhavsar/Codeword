@@ -10,14 +10,14 @@
 
 use mesh_core::crypto::DAY_SECS;
 use mesh_core::names::{BAD, FULL, Id, LETTER_SECS, MAX_LETTER, NONE, OK, Put, TAKEN, Take, Work, letter_id, read_work};
-use mesh_relay::{Guard, caller, unhex};
+use mesh_relay::{Budget, Guard, caller, unhex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tiny_http::{Method, Request, Response, Server};
+use tiny_http::{Method, Request, Server};
 
 /// A name that is not renewed lapses. Phones renew theirs every month.
 pub const LAPSE: u64 = 365 * DAY_SECS;
@@ -195,7 +195,7 @@ fn store(book: &Mutex<Book>, file: &Path) {
 }
 
 /// Runs until the program ends. Without a file, everything stays in memory.
-pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: impl Fn() -> u64 + Sync, header: Option<&str>) {
+pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
     let cleaned = AtomicU64::new(clock());
     // For each internet address. Many people can share one at a mobile carrier.
     let all = Mutex::new(Guard::new(600.0, 2.0));
@@ -219,6 +219,10 @@ pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: 
                         book.lock().unwrap().clean(now);
                         [&all, &finds, &puts].into_iter().for_each(|g| g.lock().unwrap().clean(now));
                     }
+                    if budget.is_spent(now) {
+                        budget.refuse(req);
+                        continue;
+                    }
                     let who = caller(&req, header);
                     let own = match req.url() {
                         "/n/find" => Some(&finds),
@@ -227,7 +231,7 @@ pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: 
                     };
                     let ok = all.lock().unwrap().allows(&who, 0, now) && own.is_none_or(|g| g.lock().unwrap().allows(&who, 0, now));
                     let (code, body) = if ok { handle(&mut req, book, now).map_or((400, vec![]), |b| (200, b)) } else { (429, vec![]) };
-                    let _ = req.respond(Response::from_data(body).with_status_code(code));
+                    budget.respond(req, code, body);
                 }
             });
         }
