@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
 import 'package:mesh_ble/mesh_ble.dart';
 
+import 'look.dart' show homeRelay;
+import 'phone.dart';
+
 enum MsgState { waiting, delivered, read, failed }
 
 class Attachment {
@@ -231,6 +234,9 @@ class ChatStore extends ChangeNotifier {
   /// A photo or file picker is open, which looks like leaving.
   bool isPicking = false;
 
+  /// Whether the first relay was set, so that taking it out again lasts.
+  bool _hasRelay = false;
+
   /// `system`, `light` or `dark`. Kept with the chats.
   String look = 'system';
 
@@ -307,6 +313,7 @@ class ChatStore extends ChangeNotifier {
   // Starting and locking.
 
   Future<void> begin() async {
+    Phone.on.tidy().ignore();
     if (!await mesh.isSetUp()) {
       foundBackup = await mesh.hasBackup();
       return _go(Stage.welcome);
@@ -358,6 +365,7 @@ class ChatStore extends ChangeNotifier {
       final j = jsonDecode(saved) as Map<String, dynamic>;
       look = j['look'] as String;
       lockAfter = j['lock_after'] as int? ?? 60;
+      _hasRelay = j['has_relay'] == true;
       lost = [...?(j['lost'] as List?)?.cast<String>()];
       _moved.addAll([...?(j['moved'] as List?)?.cast<int>()]);
       for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
@@ -380,6 +388,11 @@ class ChatStore extends ChangeNotifier {
         _chats[chat.key] = chat;
       }
     }
+    if (!_hasRelay && status!.relay == null) {
+      await mesh.setRelay(homeRelay);
+      status = await mesh.status();
+    }
+    _hasRelay = true;
     await _people();
     _openFaces();
     _go(next);
@@ -542,6 +555,7 @@ class ChatStore extends ChangeNotifier {
     biometrics = null;
     foundBackup = isRecovered = false;
     lockAfter = 60;
+    _hasRelay = false;
     _go(Stage.welcome);
   }
 
@@ -559,6 +573,7 @@ class ChatStore extends ChangeNotifier {
     jsonEncode({
       'look': look,
       'lock_after': lockAfter,
+      if (_hasRelay) 'has_relay': true,
       if (lost.isNotEmpty) 'lost': lost,
       if (_moved.isNotEmpty) 'moved': _moved.toList(),
       'checked': {for (final c in _checked.entries) '${c.key}': c.value},

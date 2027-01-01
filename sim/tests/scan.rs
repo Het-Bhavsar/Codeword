@@ -121,3 +121,16 @@ fn every_received_message_and_edit_is_scanned() {
         .collect();
     assert_eq!(worst, [Some(Level::Danger); 3]);
 }
+
+#[test]
+fn a_link_is_split_at_the_name_someone_registered() {
+    use mesh_core::scan::owner;
+    let parts = |l: &str| owner(l).map(|(_, front, own)| (front, own));
+    let is = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+    assert_eq!(parts("https://mybank.com.login-check.example.com/x"), is("mybank.com.login-check.", "example.com"));
+    assert_eq!(parts("www.bbc.co.uk"), is("www.", "bbc.co.uk"));
+    assert_eq!(parts("https://paypal.com@evil.net/"), is("", "evil.net"));
+    assert_eq!(parts("http://10.0.0.1/a"), is("", "10.0.0.1"));
+    assert_eq!(owner("example.com/Path").unwrap().0, "https://example.com/Path");
+    assert_eq!((owner("javascript://x.com/%0aalert(1)"), owner("intent://x.com"), owner("")), (None, None, None));
+}

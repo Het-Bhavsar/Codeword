@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'chat.dart';
+import 'code.dart';
 import 'look.dart';
+import 'media.dart';
 import 'motion.dart';
 import 'near.dart';
 import 'people.dart';
@@ -181,7 +183,7 @@ class _HomePageState extends State<HomePage> {
                   GrowRoute<void>(
                     from: placeOf(here),
                     color: sun,
-                    builder: (_) => Theme(data: sunTheme(), child: AddPage(s)),
+                    builder: (_) => Theme(data: sunTheme(), child: WaysPage(s)),
                   ),
                 ),
                 child: Container(
@@ -305,6 +307,8 @@ String shortText(Msg m) => m.deleted
     ? ''
     : m.file!.isImage
     ? 'Photo'
+    : voiceOf(m.file) != null
+    ? 'Voice note'
     : m.file!.name;
 
 class _ChatRow extends StatelessWidget {

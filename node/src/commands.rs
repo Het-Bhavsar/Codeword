@@ -329,6 +329,10 @@ impl Node {
                 self.saved_backup = Default::default();
                 json!({})
             }
+            "link" => {
+                let (url, front, owner) = mesh_core::scan::owner(text("text")).ok_or("NotALink")?;
+                json!({"url": url, "front": front, "owner": owner, "warnings": crate::warned(&mesh_core::scan::text(text("text")))})
+            }
             "set_relay" => {
                 let url = text("url").trim().trim_end_matches('/');
                 if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {

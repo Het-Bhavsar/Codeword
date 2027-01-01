@@ -135,9 +135,7 @@ sealed class MeshEvent {
         vanishAfter: e['vanish_secs'] == null ? null : Duration(seconds: e['vanish_secs'] as int),
         group: e['group'] as String?,
         replyTo: e['reply_to'] as String?,
-        file: file is Map
-            ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int)
-            : null,
+        file: file is Map ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int) : null,
         warnings: warnings(),
         via: via,
       ),
@@ -241,14 +239,7 @@ enum MeshChangeKind { reaction, edit, delete, read }
 /// Something about an earlier message. Before an edit or a delete, check that
 /// [contact] wrote the original: the engine keeps no history and cannot.
 class MeshChange extends MeshEvent {
-  const MeshChange(
-    super.id, {
-    required this.contact,
-    required this.group,
-    required this.kind,
-    required this.messageId,
-    required this.text,
-  });
+  const MeshChange(super.id, {required this.contact, required this.group, required this.kind, required this.messageId, required this.text});
 
   final int contact;
   final String? group;
@@ -324,6 +315,8 @@ class MeshRadioChanged extends MeshEvent {
   const MeshRadioChanged(super.id, this.what);
   final String what;
 }
+
+typedef MeshLink = ({String url, String front, String owner, List<String> warnings});
 
 class MeshBle {
   MeshBle._();
@@ -465,8 +458,7 @@ class MeshBle {
   });
 
   /// Tells [contact] that everything up to this message was read.
-  Future<void> markRead(int contact, String messageId) =>
-      _send({'cmd': 'read', 'contact': contact, 'to': messageId});
+  Future<void> markRead(int contact, String messageId) => _send({'cmd': 'read', 'contact': contact, 'to': messageId});
 
   Future<void> remove(int contact) => _command({'cmd': 'remove', 'contact': contact});
 
@@ -487,8 +479,7 @@ class MeshBle {
       (await _command({'cmd': 'create_group', 'name': name, 'members': members}))['group'] as String;
 
   /// Replaces the list, which also removes people.
-  Future<void> setMembers(String group, List<int> members) =>
-      _command({'cmd': 'set_members', 'group': group, 'members': members});
+  Future<void> setMembers(String group, List<int> members) => _command({'cmd': 'set_members', 'group': group, 'members': members});
 
   Future<void> leaveGroup(String group) => _command({'cmd': 'leave_group', 'group': group});
 
@@ -511,13 +502,33 @@ class MeshBle {
     Duration? vanishAfter,
   }) async {
     assert((contact == null) != (group == null));
-    final c = {'cmd': 'send_file', 'contact': ?contact, 'group': ?group, 'name': name, 'mime': mime, 'caption': caption, 'vanish_secs': ?vanishAfter?.inSeconds};
+    final c = {
+      'cmd': 'send_file',
+      'contact': ?contact,
+      'group': ?group,
+      'name': name,
+      'mime': mime,
+      'caption': caption,
+      'vanish_secs': ?vanishAfter?.inSeconds,
+    };
     final r = _result(await _invoke<String>('sendFile', [jsonEncode(c), data]));
     return (messageId: r['msg'] as String, stored: r['stored'] as int);
   }
 
   /// Null if the file was deleted or the app is locked.
   Future<Uint8List?> openFile(int stored) => _invoke<Uint8List>('openFile', stored);
+
+  /// The full address of a link in a message, with its host in two parts: what
+  /// anyone can put in front, and the name that someone really registered.
+  Future<MeshLink> readLink(String link) async {
+    final r = await _command({'cmd': 'link', 'text': link});
+    return (
+      url: r['url'] as String,
+      front: r['front'] as String,
+      owner: r['owner'] as String,
+      warnings: [for (final w in r['warnings'] as List) '${w['level']}: ${w['reason']} (${w['about']})'],
+    );
+  }
 
   Future<void> deleteFile(int stored) => _invoke<void>('deleteFile', stored);
 

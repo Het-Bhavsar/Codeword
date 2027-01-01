@@ -7,6 +7,10 @@ import 'motion.dart';
 
 const appName = 'Airmate';
 
+/// Used until the person sets another one or none. It can't read messages, but
+/// it sees internet addresses and times.
+const homeRelay = String.fromEnvironment('RELAY', defaultValue: 'https://relay-production-fcc176c9.up.railway.app');
+
 const ink = Color(0xFF15211C);
 
 /// The app's own colours, for light and dark. People bring their own, see [hueFor].

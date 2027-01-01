@@ -1,15 +1,17 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 
 import 'home.dart';
 import 'look.dart';
+import 'media.dart';
 import 'menu.dart';
 import 'motion.dart';
 import 'people.dart';
+import 'phone.dart';
 import 'store.dart';
 
 /// A clock until it gets there, two ticks once it has, an eye once read.
@@ -142,52 +144,105 @@ class _ChatPageState extends State<ChatPage> {
     _sending = false;
   }
 
-  Future<void> _photo(ImageSource from) async {
-    if (!s.isOnline) return toast(context, 'Photos need the internet. Text works over Bluetooth.');
-    final XFile? x;
-    // Opens another app, which should not lock this one.
+  /// Runs something that opens another app, which should not lock this one.
+  Future<T?> _away<T>(Future<T> Function() job, String refused) async {
     s.isPicking = true;
     try {
-      // Re-encoding also drops the place and camera details from the photo.
-      x = await ImagePicker().pickImage(source: from, maxWidth: 2048, maxHeight: 2048, imageQuality: 85, requestFullMetadata: false);
+      return await job();
+    } on FileTooBig {
+      if (mounted) toast(context, 'That file is too big. The limit is 16 MB.');
     } on PlatformException {
-      if (mounted) toast(context, 'No access to photos. Allow it in your phone’s settings.');
-      return;
+      if (mounted) toast(context, refused);
     } finally {
       s.isPicking = false;
     }
-    if (x == null) return;
-    final data = await x.readAsBytes();
-    final mime = _pictureType(data);
-    if (mime == null) {
-      if (mounted) toast(context, 'That picture type is not supported yet.');
-      return;
+    return null;
+  }
+
+  bool _canSend(String what) {
+    if (s.isOnline) return true;
+    toast(context, '$what need the internet. Text works over Bluetooth.');
+    return false;
+  }
+
+  Future<void> _photos(Future<List<Uint8List>> Function() pick) async {
+    if (!_canSend('Photos')) return;
+    final all = await _away(pick, 'No access to photos. Allow it in your phone’s settings.') ?? [];
+    for (final data in all) {
+      final mime = _pictureType(data);
+      if (mime == null) {
+        if (mounted) toast(context, 'That picture type is not supported yet.');
+        continue;
+      }
+      await _guard(() => s.sendFile(chat, data, 'photo.${mime.split('/').last}', mime));
     }
-    await _guard(() => s.sendFile(chat, data, 'photo.${mime.split('/').last}', mime));
+  }
+
+  Future<void> _file() async {
+    if (!_canSend('Files')) return;
+    final f = await _away(Phone.on.pickFile, 'That file could not be opened.');
+    if (f == null || !mounted) return;
+    if (f.data.isEmpty) return toast(context, 'That file is empty.');
+    await _guard(() => s.sendFile(chat, f.data, f.name, f.mime));
+  }
+
+  Future<void> _voice() async {
+    if (!_canSend('Voice notes')) return;
+    _focus.unfocus();
+    await Player.one.stop();
+    final r = await _away(Phone.on.record, 'The microphone is not available.');
+    if (!mounted) return r?.cancel();
+    if (r == null) return toast(context, 'No access to the microphone. Allow it in your phone’s settings.');
+    final hue = hueFor(seedOf(chat));
+    final note = await Navigator.of(context).push<VoiceNote>(
+      GrowRoute<VoiceNote>(
+        color: hue,
+        builder: (_) => Tinted(hue, child: RecordPage(r, hue: hue)),
+      ),
+    );
+    if (note != null) await _guard(() => s.sendFile(chat, note.data, note.name, 'audio/mp4'));
   }
 
   void _attach() => showModalBottomSheet<void>(
     context: context,
     builder: (sheet) => SafeArea(
-      minimum: const EdgeInsets.symmetric(vertical: 12),
+      minimum: const EdgeInsets.fromLTRB(16, 24, 16, 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          ListTile(
-            leading: const Icon(Icons.photo_library_outlined),
-            title: const Text('Photo'),
-            onTap: () {
-              Navigator.pop(sheet);
-              _photo(ImageSource.gallery);
-            },
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              for (final (icon, hue, name, job) in [
+                (Icons.photo_library_outlined, hues[0], 'Photos', () => _photos(Phone.on.pickPhotos)),
+                (Icons.photo_camera_outlined, hues[2], 'Camera', () => _photos(() async => [?await Phone.on.takePhoto()])),
+                (Icons.insert_drive_file_outlined, hues[3], 'File', _file),
+              ])
+                Press(
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    job();
+                  },
+                  child: Column(
+                    spacing: 7,
+                    children: [
+                      Morph(
+                        const Petal(6, .1),
+                        color: hue,
+                        size: 74,
+                        child: Icon(icon, color: ink, size: 34),
+                      ),
+                      Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                    ],
+                  ),
+                ),
+            ],
           ),
-          ListTile(
-            leading: const Icon(Icons.photo_camera_outlined),
-            title: const Text('Camera'),
-            onTap: () {
-              Navigator.pop(sheet);
-              _photo(ImageSource.camera);
-            },
+          const SizedBox(height: 18),
+          Text(
+            'Photos lose their place and camera details before they go. Files go as they are.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 15, height: 1.35, color: Look.of(sheet).faint),
           ),
         ],
       ),
@@ -443,6 +498,7 @@ class _ChatPageState extends State<ChatPage> {
                                         isLast: !joins(i + 1),
                                         onTap: onTap,
                                         onMenu: onMenu,
+                                        onReply: () => _reply(m),
                                       );
                                       return Visibility.maintain(
                                         visible: _lifted != m,
@@ -488,7 +544,7 @@ class _ChatPageState extends State<ChatPage> {
                 null => const SizedBox(width: double.infinity),
               },
             ),
-            _Composer(input: _input, focus: _focus, hue: hue, onSend: _send, onAttach: _attach),
+            _Composer(input: _input, focus: _focus, hue: hue, onSend: _send, onAttach: _attach, onVoice: _voice),
           ],
         ),
       ),
@@ -636,11 +692,18 @@ class _Quote extends StatelessWidget {
 }
 
 class _Composer extends StatelessWidget {
-  const _Composer({required this.input, required this.focus, required this.hue, required this.onSend, required this.onAttach});
+  const _Composer({
+    required this.input,
+    required this.focus,
+    required this.hue,
+    required this.onSend,
+    required this.onAttach,
+    required this.onVoice,
+  });
   final TextEditingController input;
   final FocusNode focus;
   final Color hue;
-  final VoidCallback onSend, onAttach;
+  final VoidCallback onSend, onAttach, onVoice;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -668,13 +731,13 @@ class _Composer extends StatelessWidget {
           builder: (context, _) {
             final ready = input.text.trim().isNotEmpty;
             return Press(
-              tooltip: 'Send',
-              onTap: ready ? onSend : null,
+              tooltip: ready ? 'Send' : 'Voice note',
+              onTap: ready ? onSend : onVoice,
               child: Morph(
-                ready ? const Petal(6, .1) : unchecked,
-                color: ready ? hue : Look.of(context).raised,
+                ready ? const Petal(6, .1) : const Petal(5, .12),
+                color: hue,
                 size: 52,
-                child: Icon(Icons.arrow_upward, size: 26, color: ready ? ink : Look.of(context).faint),
+                child: Icon(ready ? Icons.arrow_upward : Icons.mic, size: 26, color: ink),
               ),
             );
           },
@@ -684,7 +747,7 @@ class _Composer extends StatelessWidget {
   );
 }
 
-class _Bubble extends StatelessWidget {
+class _Bubble extends StatefulWidget {
   const _Bubble({
     required this.store,
     required this.chat,
@@ -694,6 +757,7 @@ class _Bubble extends StatelessWidget {
     required this.isLast,
     required this.onTap,
     required this.onMenu,
+    this.onReply,
   });
 
   final ChatStore store;
@@ -701,7 +765,51 @@ class _Bubble extends StatelessWidget {
   final Msg m;
   final Color hue;
   final bool isFirst, isLast;
-  final VoidCallback? onTap, onMenu;
+  final VoidCallback? onTap, onMenu, onReply;
+
+  @override
+  State<_Bubble> createState() => _BubbleState();
+}
+
+class _BubbleState extends State<_Bubble> {
+  ChatStore get store => widget.store;
+  Chat get chat => widget.chat;
+  Msg get m => widget.m;
+  Color get hue => widget.hue;
+  bool get isFirst => widget.isFirst;
+  bool get isLast => widget.isLast;
+  VoidCallback? get onTap => widget.onTap;
+  VoidCallback? get onMenu => widget.onMenu;
+  VoidCallback? get onReply => widget.onReply;
+
+  final _taps = <String, TapGestureRecognizer>{};
+
+  @override
+  void dispose() {
+    for (final t in _taps.values) {
+      t.dispose();
+    }
+    super.dispose();
+  }
+
+  /// The text, with links that can be tapped.
+  List<InlineSpan> _spans(BuildContext context) {
+    final out = <InlineSpan>[];
+    var at = 0;
+    for (final l in linksIn(m.text)) {
+      out
+        ..add(TextSpan(text: m.text.substring(at, l.start)))
+        ..add(
+          TextSpan(
+            text: l.link,
+            style: const TextStyle(decoration: TextDecoration.underline),
+            recognizer: _taps.putIfAbsent(l.link, TapGestureRecognizer.new)..onTap = () => openLink(this.context, store, l.link),
+          ),
+        );
+      at = l.end;
+    }
+    return out..add(TextSpan(text: m.text.substring(at)));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -770,7 +878,12 @@ class _Bubble extends StatelessWidget {
               ],
             ),
           ),
-        if (file != null) file.isImage ? _Photo(store, file) : _FileRow(file, ink: text, soft: soft),
+        if (file != null)
+          file.isImage
+              ? _Photo(store, chat, m, onReply)
+              : voiceOf(file) != null
+              ? VoiceRow(store, file, color: text, button: mine ? ink : hue, onButton: mine ? hue : ink)
+              : _FileRow(store, m, ink: text, soft: soft),
         if (m.warnings.isNotEmpty && !m.deleted) _Warning(m.warnings),
         Stack(
           children: [
@@ -780,7 +893,8 @@ class _Bubble extends StatelessWidget {
                 TextSpan(
                   children: [
                     TextSpan(
-                      text: m.deleted ? 'Message deleted' : m.text,
+                      children: m.deleted ? null : _spans(context),
+                      text: m.deleted ? 'Message deleted' : null,
                       style: TextStyle(
                         fontSize: onlyEmoji ? 52 : 17.5,
                         height: onlyEmoji ? 1.2 : 1.3,
@@ -888,12 +1002,15 @@ bool _isEmoji(String t) =>
     t.characters.every((c) => c.runes.first >= 0x1F000 || (c.runes.first >= 0x2600 && c.runes.first <= 0x27BF));
 
 class _Photo extends StatelessWidget {
-  const _Photo(this.store, this.file);
+  const _Photo(this.store, this.chat, this.m, this.onReply);
   final ChatStore store;
-  final Attachment file;
+  final Chat chat;
+  final Msg m;
+  final VoidCallback? onReply;
 
   @override
   Widget build(BuildContext context) {
+    final file = m.file!;
     Widget box(Widget child) =>
         Container(width: 272, height: 196, alignment: Alignment.center, color: Colors.black.withValues(alpha: .12), child: child);
     return Padding(
@@ -913,11 +1030,7 @@ class _Photo extends StatelessWidget {
                           GrowRoute<void>(
                             from: placeOf(context),
                             color: Colors.black,
-                            builder: (_) => Scaffold(
-                              backgroundColor: Colors.black,
-                              appBar: AppBar(backgroundColor: Colors.black, foregroundColor: Colors.white),
-                              body: Center(child: InteractiveViewer(maxScale: 6, child: Image.memory(r.data!))),
-                            ),
+                            builder: (_) => PhotoPage(store, chat, m, onReply: onReply),
                           ),
                         ),
                         child: Image.memory(
@@ -938,35 +1051,40 @@ class _Photo extends StatelessWidget {
 }
 
 class _FileRow extends StatelessWidget {
-  const _FileRow(this.file, {required this.ink, required this.soft});
-  final Attachment file;
+  const _FileRow(this.store, this.m, {required this.ink, required this.soft});
+  final ChatStore store;
+  final Msg m;
   final Color ink, soft;
 
   @override
   Widget build(BuildContext context) {
-    final size = file.size < 1 << 20 ? '${(file.size / 1024).ceil()} KB' : '${(file.size / (1 << 20)).toStringAsFixed(1)} MB';
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        spacing: 10,
-        children: [
-          Icon(Icons.insert_drive_file_outlined, color: ink, size: 32),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  file.name,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: ink, fontWeight: FontWeight.w600),
-                ),
-                Text(file.stored == null ? '$size, on its way' : size, style: TextStyle(color: soft, fontSize: 14)),
-              ],
+    final file = m.file!;
+    final size = sizeOf(file);
+    return GestureDetector(
+      onTap: file.stored == null ? null : () => shareOut(context, store, m),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 10,
+          children: [
+            Icon(Icons.insert_drive_file_outlined, color: ink, size: 32),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    safeName(file.name),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: ink, fontWeight: FontWeight.w600),
+                  ),
+                  Text(file.stored == null ? '$size, on its way' : size, style: TextStyle(color: soft, fontSize: 14)),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -974,20 +1092,7 @@ class _FileRow extends StatelessWidget {
 
 class _Warning extends StatelessWidget {
   const _Warning(this.warnings);
-
-  /// As the library gives them: `Danger: LookalikeLetters (paypa1.com)`.
   final List<String> warnings;
-
-  static String _plain(String w) => switch (RegExp(r': (\w+) ').firstMatch(w)?.group(1)) {
-    'HiddenUser' || 'NamesABrandItIsNot' || 'LookalikeLetters' => 'This link pretends to be another site',
-    'RunsCode' || 'DownloadsAProgram' => 'This link can install or run something',
-    'BareAddress' || 'ShortenedLink' || 'FreeHosting' => 'You can’t tell who runs this link',
-    'Program' || 'ArchiveWithProgram' => 'This file is a program',
-    'DisguisedName' || 'NotWhatItClaims' => 'This file is not what its name says',
-    'LockedArchive' => 'This file is locked, so it could not be checked',
-    'Macros' || 'ActivePdf' || 'WebPage' => 'This file can run code when opened',
-    _ => 'Something about this looks wrong',
-  };
 
   @override
   Widget build(BuildContext context) => Container(
@@ -1001,7 +1106,7 @@ class _Warning extends StatelessWidget {
         const Icon(Icons.warning_amber_rounded, size: 18, color: Color(0xFF5A3A00)),
         Flexible(
           child: Text(
-            '${{for (final w in warnings) _plain(w)}.join('. ')}. Ask before you open it.',
+            '${{for (final w in warnings) plainWarning(w)}.join('. ')}. Ask before you open it.',
             style: const TextStyle(fontSize: 15, color: Color(0xFF3D2800)),
           ),
         ),

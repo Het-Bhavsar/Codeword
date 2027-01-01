@@ -206,6 +206,16 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
+      await shot('ways');
+      await tester.tap(find.text('You’re together'));
+      await tester.pumpAndSettle();
+      await shot('together');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Add someone'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('They’re far away'));
+      await tester.pumpAndSettle();
       await shot('add');
       await tester.pageBack();
       await tester.pumpAndSettle();

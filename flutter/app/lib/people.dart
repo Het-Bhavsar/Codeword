@@ -3,9 +3,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 import 'package:qr/qr.dart';
 
+import 'code.dart';
 import 'home.dart';
 import 'look.dart';
+import 'media.dart';
 import 'motion.dart';
+import 'phone.dart';
 import 'store.dart';
 
 class QrCodeView extends StatelessWidget {
@@ -79,7 +82,7 @@ class _AddPageState extends State<AddPage> {
   }
 
   Future<void> _use() async {
-    final code = _paste.text.trim();
+    final code = findCode(_paste.text);
     if (code.isEmpty) return;
     try {
       final r = await widget.store.useCode(code);
@@ -131,13 +134,18 @@ class _AddPageState extends State<AddPage> {
             const SizedBox(height: 16),
             Center(
               child: code == null
-                  ? const SizedBox.square(dimension: 282, child: Center(child: CircularProgressIndicator()))
+                  ? const SizedBox.square(dimension: 150, child: Center(child: CircularProgressIndicator()))
                   : PopIn(
                       key: ValueKey(code),
                       scale: .2,
                       turn: -.5,
                       curve: bouncy,
-                      child: ClipRRect(borderRadius: BorderRadius.circular(34), child: QrCodeView(code)),
+                      child: const Morph(
+                        Petal(6, .1),
+                        color: ink,
+                        size: 150,
+                        child: Icon(Icons.key, color: sun, size: 70),
+                      ),
                     ),
             ),
             const SizedBox(height: 16),
@@ -150,6 +158,27 @@ class _AddPageState extends State<AddPage> {
                     },
               icon: const Icon(Icons.copy),
               label: Text(_answerFor == null ? 'Copy my code' : 'Copy the answer'),
+            ),
+            const SizedBox(height: 8),
+            Builder(
+              builder: (here) => OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(56), foregroundColor: ink),
+                onPressed: code == null
+                    ? null
+                    : () async {
+                        final s = widget.store..isPicking = true;
+                        try {
+                          await Phone.on.shareText(
+                            'Add me in $appName. Copy this whole message, then open Add someone > They’re far away > Paste.\n\n$code',
+                            placeOf(here)()!,
+                          );
+                        } finally {
+                          s.isPicking = false;
+                        }
+                      },
+                icon: const Icon(Icons.ios_share),
+                label: const Text('Send it with another app', style: TextStyle(fontSize: 17)),
+              ),
             ),
             if (_answerFor == null) ...[
               const SizedBox(height: 28),
@@ -177,7 +206,7 @@ class _AddPageState extends State<AddPage> {
             ],
             const SizedBox(height: 20),
             Text(
-              'Show the code in person if you can. If you send it through another app, compare safety numbers afterwards: '
+              'The other app could swap the code on the way, so compare safety numbers afterwards: '
               'open the chat and tap the name.',
               style: TextStyle(color: l.text, fontSize: 16, height: 1.4),
             ),
@@ -389,6 +418,22 @@ class _InfoPageState extends State<InfoPage> {
                 ),
               ),
             const SizedBox(height: 22),
+            Section(null, [
+              Builder(
+                builder: (here) => ListTile(
+                  leading: const Icon(Icons.perm_media_outlined),
+                  title: const Text('Photos, voice, files and links'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    GrowRoute<void>(
+                      from: placeOf(here),
+                      color: hue,
+                      builder: (_) => Tinted(hue, child: SharedPage(store, chat)),
+                    ),
+                  ),
+                ),
+              ),
+            ]),
             if (safety != null)
               Section('Safety number', [
                 Padding(

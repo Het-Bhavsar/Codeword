@@ -423,11 +423,6 @@ impl Node {
 
     /// The event as JSON, and the contents if it is a finished file.
     fn describe(&self, e: Event) -> Option<(Value, Option<Vec<u8>>)> {
-        let warned = |w: &[mesh_core::scan::Finding]| -> Vec<Value> {
-            w.iter()
-                .map(|w| json!({"level": format!("{:?}", w.level), "reason": format!("{:?}", w.reason), "about": w.about}))
-                .collect()
-        };
         let v = match e {
             Event::Message { contact, letter, warnings } => {
                 let mut v = json!({
@@ -494,4 +489,11 @@ impl Node {
         };
         Some((v, None))
     }
+}
+
+/// What the scan found, for the app.
+fn warned(w: &[mesh_core::scan::Finding]) -> Vec<Value> {
+    w.iter()
+        .map(|w| json!({"level": format!("{:?}", w.level), "reason": format!("{:?}", w.reason), "about": w.about}))
+        .collect()
 }

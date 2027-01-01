@@ -500,6 +500,8 @@ void main() {
     Future<void> paste(String code) async {
       await tester.tap(find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('They’re far away'));
+      await tester.pumpAndSettle();
       p.clipboard = code;
       await tester.scrollUntilVisible(find.byTooltip('Paste'), 200, scrollable: find.byType(Scrollable).first);
       await tester.tap(find.byTooltip('Paste'));
@@ -530,7 +532,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Attach'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Photo'));
+    await tester.tap(find.text('Photos'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Photos need the internet'), findsOneWidget);
     await type(tester, 'text is fine');

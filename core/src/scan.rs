@@ -145,6 +145,28 @@ fn link(w: &str) -> Option<Vec<Finding>> {
     Some(out)
 }
 
+/// The address to open for a link in a message, and its host in two parts: what
+/// anyone can put in front, and the name that someone really registered.
+pub fn owner(link: &str) -> Option<(String, String, String)> {
+    let link = link.trim();
+    let lower = link.to_lowercase();
+    let full = if lower.starts_with("https://") || lower.starts_with("http://") {
+        link.to_string()
+    } else if lower.contains("://") {
+        return None;
+    } else {
+        format!("https://{link}")
+    };
+    let url = Url::parse(&full).ok()?;
+    let host = match url.host()? {
+        Host::Domain(d) => d.trim_end_matches('.').to_string(),
+        other => return Some((url.to_string(), String::new(), other.to_string())),
+    };
+    let owned = List.domain(host.as_bytes()).and_then(|d| std::str::from_utf8(d.as_bytes()).ok())?.to_string();
+    let front = host.strip_suffix(&owned).unwrap_or("").to_string();
+    Some((url.to_string(), front, owned))
+}
+
 /// Undoes digit swaps such as "paypa1" and "g00gle".
 fn undisguise(host: &str) -> String {
     host.chars()

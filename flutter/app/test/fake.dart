@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:meshchat/phone.dart';
 
 const _list = [
   'ocean', 'tiger', 'velvet', 'ladder', 'cousin', 'museum', 'pepper', 'glory', 'sunset', 'anchor', 'winter', 'random', //
@@ -9,9 +12,54 @@ const _list = [
 ];
 
 /// Stands in for the phone side: answers commands and sends events.
-class FakePhone {
+class FakePhone extends Phone {
+  // The phone's own parts.
+  Picked? toPick;
+  List<Uint8List> photos = [];
+  bool hasMic = true;
+  void Function(String)? camera;
+  final opened = <Uri>[];
+  final shared = <(String, int)>[];
+  String? sharedText;
+  final mic = FakeMic();
+  final sounds = <FakeSound>[];
+
+  @override
+  Future<Picked?> pickFile() async => toPick;
+  @override
+  Future<List<Uint8List>> pickPhotos() async => photos;
+  @override
+  Future<Uint8List?> takePhoto() async => photos.firstOrNull;
+  @override
+  Future<bool> openLink(Uri link) async {
+    opened.add(link);
+    return true;
+  }
+
+  @override
+  Future<void> shareText(String text, Rect from) async => sharedText = text;
+  @override
+  Future<void> shareFile(Uint8List data, String name, String mime, Rect from) async => shared.add((name, data.length));
+  @override
+  Future<Recording?> record() async => hasMic ? mic : null;
+  @override
+  Sound play(Uint8List data, String mime) {
+    sounds.add(FakeSound());
+    return sounds.last;
+  }
+
+  @override
+  Widget scanner(void Function(String code) onCode, VoidCallback onRefused) {
+    camera = onCode;
+    return const ColoredBox(color: Color(0xFF334455));
+  }
+
+  @override
+  Future<void> tidy() async {}
+
   FakePhone(WidgetTester tester) {
     final m = tester.binding.defaultBinaryMessenger;
+    Phone.on = this;
     m.setMockMethodCallHandler(const MethodChannel('mesh_ble'), _call);
     m.setMockStreamHandler(
       const EventChannel('mesh_ble/events'),
@@ -153,6 +201,17 @@ class FakePhone {
         if (c['card'] != 'INVITE') return 'BadCard';
         contacts.add({'id': 9, 'name': 'Zoya', 'safety': '12345 ' * 12});
         return {'contact': 9, 'card': 'REPLY'};
+      case 'link':
+        final t = c['text'] as String;
+        final bad = t.contains('paypa1');
+        return {
+          'url': t.startsWith('http') ? t : 'https://$t',
+          'front': bad ? 'paypa1.com.' : 'www.',
+          'owner': bad ? 'evil.net' : 'example.org', //
+          'warnings': [
+            if (bad) {'level': 'Danger', 'reason': 'NamesABrandItIsNot', 'about': t},
+          ],
+        };
       case 'create_group':
         groups.add({'id': 'g1', 'name': c['name'], 'admin': true, 'members': c['members'], 'strangers': 0});
         return {'group': 'g1'};
@@ -182,4 +241,41 @@ class FakePhone {
     'type': 'message', 'contact': from, 'name': 'x', 'msg': id, 'text': text, 'group': group, 'reply_to': replyTo, //
     'sent_at': (at ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000, 'vanish_secs': vanish, 'file': file, 'warnings': warnings,
   };
+}
+
+class FakeMic implements Recording {
+  final level = StreamController<double>.broadcast();
+  final did = <String>[];
+  @override
+  Stream<double> get levels => level.stream;
+  @override
+  Future<void> pause() async => did.add('pause');
+  @override
+  Future<void> resume() async => did.add('resume');
+  @override
+  Future<void> cancel() async => did.add('cancel');
+  @override
+  Future<Uint8List?> finish() async {
+    did.add('finish');
+    return Uint8List.fromList([1, 2, 3]);
+  }
+}
+
+class FakeSound implements Sound {
+  final at = StreamController<Duration>.broadcast(), end = StreamController<void>.broadcast();
+  final did = <String>[];
+  @override
+  Stream<Duration> get position => at.stream;
+  @override
+  Stream<void> get done => end.stream;
+  @override
+  Future<void> start() async => did.add('start');
+  @override
+  Future<void> pause() async => did.add('pause');
+  @override
+  Future<void> resume() async => did.add('resume');
+  @override
+  Future<void> seek(Duration to) async => did.add('seek');
+  @override
+  Future<void> dispose() async => did.add('dispose');
 }

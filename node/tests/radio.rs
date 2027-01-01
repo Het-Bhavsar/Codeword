@@ -700,3 +700,12 @@ fn a_bio_and_picture_reach_a_contact_without_counting_as_a_message() {
         assert!(air.phones[0].events.iter().any(|e| e["type"] == "delivered" && e["msg"] == id));
     }
 }
+
+#[test]
+fn a_tapped_link_is_checked_again() {
+    let mut air = Air::new(&["Asha"]);
+    let bad = air.cmd(0, json!({"cmd": "link", "text": "http://paypa1.com.evil.net/"}));
+    assert_eq!((&bad["ok"]["owner"], &bad["ok"]["warnings"][0]["level"]), (&json!("evil.net"), &json!("Danger")));
+    assert_eq!(air.cmd(0, json!({"cmd": "link", "text": "example.org"}))["ok"]["warnings"], json!([]));
+    assert_eq!(air.cmd(0, json!({"cmd": "link", "text": "file:///etc/hosts"}))["error"], "NotALink");
+}

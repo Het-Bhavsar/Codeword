@@ -75,8 +75,10 @@
 		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Records the voice notes you send.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Takes photos for a chat or your profile.</string>
+	<string>Takes photos, and scans a friend’s code to add them.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Lets you pick photos for a chat or your profile.</string>
 </dict>
