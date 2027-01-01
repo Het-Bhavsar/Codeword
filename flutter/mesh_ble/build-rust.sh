@@ -13,14 +13,19 @@ android)
   cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$here/android/src/main/jniLibs" build --release -p mesh-node
   ;;
 ios)
-  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+  rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
   export IPHONEOS_DEPLOYMENT_TARGET=15.0
   cargo build --release -p mesh-node --target aarch64-apple-ios
   cargo build --release -p mesh-node --target aarch64-apple-ios-sim
+  # Flutter builds simulator apps for Intel Macs too.
+  cargo build --release -p mesh-node --target x86_64-apple-ios
+  mkdir -p target/ios-sim
+  lipo -create -output target/ios-sim/libmesh_node.a \
+    target/aarch64-apple-ios-sim/release/libmesh_node.a target/x86_64-apple-ios/release/libmesh_node.a
   rm -rf "$here/ios/mesh_ble/MeshNode.xcframework"
   xcodebuild -create-xcframework \
     -library target/aarch64-apple-ios/release/libmesh_node.a -headers node/include \
-    -library target/aarch64-apple-ios-sim/release/libmesh_node.a -headers node/include \
+    -library target/ios-sim/libmesh_node.a -headers node/include \
     -output "$here/ios/mesh_ble/MeshNode.xcframework"
   ;;
 *) echo "usage: $0 android|ios" >&2; exit 1 ;;

@@ -1,8 +1,8 @@
-# Builds the iPhone test app on a cloud Mac. It uses no Apple account and no
+# Builds the iPhone app on a cloud Mac. It uses no Apple account and no
 # secrets: the result is unsigned, and is signed later by whoever installs it.
 # A private repository pays for Mac minutes, so this runs only when asked:
 # by hand, or by pushing to the branch `iphone-build`.
-name: iPhone test app
+name: iPhone app
 on:
   workflow_dispatch:
   push:
@@ -30,21 +30,21 @@ jobs:
           xcodebuild -version
           flutter/mesh_ble/build-rust.sh ios
       - name: Build the app for iPhones
-        working-directory: flutter/mesh_ble/example
+        working-directory: flutter/app
         run: |
           flutter config --no-analytics
           flutter build ios --release --no-codesign
           mkdir -p "$RUNNER_TEMP/out/Payload"
           cp -R build/ios/iphoneos/Runner.app "$RUNNER_TEMP/out/Payload/"
-          cd "$RUNNER_TEMP/out" && zip -qry mesh-test-unsigned.ipa Payload
+          cd "$RUNNER_TEMP/out" && zip -qry mesh-unsigned.ipa Payload
       - uses: actions/upload-artifact@v7
         with:
-          name: mesh-test-iphone
-          path: ${{ runner.temp }}/out/mesh-test-unsigned.ipa
+          name: mesh-iphone
+          path: ${{ runner.temp }}/out/mesh-unsigned.ipa
           retention-days: 14
       # A simulator has no Bluetooth, but it shows whether the app opens.
       - name: Open the app in a simulator
-        working-directory: flutter/mesh_ble/example
+        working-directory: flutter/app
         run: |
           flutter build ios --simulator --debug
           id=$(xcrun simctl list devices available -j |
@@ -55,6 +55,9 @@ jobs:
           xcrun simctl launch "$id" "$app"
           sleep 20
           xcrun simctl io "$id" screenshot "$RUNNER_TEMP/out/opened.png"
+          # A small copy in the log, for reading where files cannot be fetched.
+          sips -s format jpeg -s formatOptions 50 -Z 900 "$RUNNER_TEMP/out/opened.png" --out "$RUNNER_TEMP/small.jpg" > /dev/null
+          echo "SHOT $(base64 -i "$RUNNER_TEMP/small.jpg" | tr -d '\n')"
           # Fails if the app is no longer running.
           xcrun simctl spawn "$id" launchctl list | grep "$app"
       - uses: actions/upload-artifact@v7

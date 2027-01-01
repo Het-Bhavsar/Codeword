@@ -66,6 +66,8 @@ class MeshStatus {
     required this.isLocked,
     required this.hasPin,
     required this.relay,
+    required this.isOnline,
+    required this.nearby,
   });
 
   final int links;
@@ -73,6 +75,12 @@ class MeshStatus {
   final bool isLocked;
   final bool hasPin;
   final String? relay;
+
+  /// Whether the phone has internet.
+  final bool isOnline;
+
+  /// Contacts connected over Bluetooth right now.
+  final List<int> nearby;
 }
 
 sealed class MeshEvent {
@@ -97,10 +105,19 @@ sealed class MeshEvent {
         sentAt: DateTime.fromMillisecondsSinceEpoch((e['sent_at'] as int) * 1000),
         vanishAfter: e['vanish_secs'] == null ? null : Duration(seconds: e['vanish_secs'] as int),
         group: e['group'] as String?,
+        replyTo: e['reply_to'] as String?,
         file: file is Map
             ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int)
             : null,
         warnings: warnings(),
+      ),
+      'reaction' || 'edit' || 'delete' || 'read' => MeshChange(
+        id,
+        contact: contact,
+        group: e['group'] as String?,
+        kind: MeshChangeKind.values.byName(e['type'] as String),
+        messageId: e['to'] as String,
+        text: (e['emoji'] ?? e['text']) as String? ?? '',
       ),
       'file' when e['stored'] != null => MeshFileReady(id, file as String, e['stored'] as int, warnings()),
       'group' => MeshGroupChanged(id, e['group'] as String),
@@ -125,6 +142,7 @@ class MeshMessage extends MeshEvent {
     required this.sentAt,
     required this.vanishAfter,
     required this.group,
+    required this.replyTo,
     required this.file,
     required this.warnings,
   });
@@ -140,10 +158,34 @@ class MeshMessage extends MeshEvent {
 
   /// Null for a private message.
   final String? group;
+  final String? replyTo;
   final MeshFileInfo? file;
 
   /// What the on-phone scan found. Empty does not mean safe.
   final List<String> warnings;
+}
+
+enum MeshChangeKind { reaction, edit, delete, read }
+
+/// Something about an earlier message. Before an edit or a delete, check that
+/// [contact] wrote the original: the engine keeps no history and cannot.
+class MeshChange extends MeshEvent {
+  const MeshChange(
+    super.id, {
+    required this.contact,
+    required this.group,
+    required this.kind,
+    required this.messageId,
+    required this.text,
+  });
+
+  final int contact;
+  final String? group;
+  final MeshChangeKind kind;
+  final String messageId;
+
+  /// The emoji, empty if taken back, or the new text.
+  final String text;
 }
 
 /// A file's contents arrived. Read them with [MeshBle.openFile].
@@ -292,10 +334,27 @@ class MeshBle {
   ];
 
   /// Returns the message's id. It is kept for 72 hours until it gets through.
-  Future<String> send(int contact, String text, {Duration? vanishAfter}) async {
-    final r = await _command({'cmd': 'send', 'contact': contact, 'text': text, 'vanish_secs': vanishAfter?.inSeconds});
-    return r['msg'] as String;
-  }
+  Future<String> send(int contact, String text, {String? replyTo, Duration? vanishAfter}) =>
+      _send({'cmd': 'send', 'contact': contact, 'text': text, 'to': ?replyTo, 'vanish_secs': ?vanishAfter?.inSeconds});
+
+  Future<String> _send(Map<String, dynamic> c) async => (await _command(c))['msg'] as String;
+
+  // About an earlier message. Give either [contact] or [group].
+
+  /// An empty [emoji] takes the reaction back.
+  Future<void> react(String messageId, String emoji, {int? contact, String? group}) =>
+      _send({'cmd': 'react', 'contact': ?contact, 'group': ?group, 'to': messageId, 'emoji': emoji});
+
+  Future<void> edit(String messageId, String text, {int? contact, String? group}) =>
+      _send({'cmd': 'edit', 'contact': ?contact, 'group': ?group, 'to': messageId, 'text': text});
+
+  /// Asks the other phones to delete it. They may have seen or copied it.
+  Future<void> delete(String messageId, {int? contact, String? group}) =>
+      _send({'cmd': 'delete', 'contact': ?contact, 'group': ?group, 'to': messageId});
+
+  /// Tells [contact] that everything up to this message was read.
+  Future<void> markRead(int contact, String messageId) =>
+      _send({'cmd': 'read', 'contact': contact, 'to': messageId});
 
   Future<void> remove(int contact) => _command({'cmd': 'remove', 'contact': contact});
 
@@ -321,34 +380,34 @@ class MeshBle {
 
   Future<void> leaveGroup(String group) => _command({'cmd': 'leave_group', 'group': group});
 
-  Future<String> sendToGroup(String group, String text, {Duration? vanishAfter}) async {
-    final r = await _command({'cmd': 'send', 'group': group, 'text': text, 'vanish_secs': vanishAfter?.inSeconds});
-    return r['msg'] as String;
-  }
+  Future<String> sendToGroup(String group, String text, {String? replyTo, Duration? vanishAfter}) =>
+      _send({'cmd': 'send', 'group': group, 'text': text, 'to': ?replyTo, 'vanish_secs': ?vanishAfter?.inSeconds});
 
   // The internet, which is off until there is a relay. Files need it.
 
   /// An `https://` address, or null to use only Bluetooth.
   Future<void> setRelay(String? url) => _command({'cmd': 'set_relay', 'url': url ?? ''});
 
-  /// Give either [contact] or [group]. Returns the message's id.
-  Future<String> sendFile(
+  /// Give either [contact] or [group]. `stored` opens the sender's own copy.
+  Future<({String messageId, int stored})> sendFile(
     Uint8List data, {
     int? contact,
     String? group,
     required String name,
     required String mime,
     String caption = '',
+    Duration? vanishAfter,
   }) async {
     assert((contact == null) != (group == null));
-    final c = {'cmd': 'send_file', 'contact': ?contact, 'group': ?group, 'name': name, 'mime': mime, 'caption': caption};
-    return _result(await _invoke<String>('sendFile', [jsonEncode(c), data]))['msg'] as String;
+    final c = {'cmd': 'send_file', 'contact': ?contact, 'group': ?group, 'name': name, 'mime': mime, 'caption': caption, 'vanish_secs': ?vanishAfter?.inSeconds};
+    final r = _result(await _invoke<String>('sendFile', [jsonEncode(c), data]));
+    return (messageId: r['msg'] as String, stored: r['stored'] as int);
   }
 
   /// Null if the file was deleted or the app is locked.
-  Future<Uint8List?> openFile(MeshFileReady file) => _invoke<Uint8List>('openFile', file.stored);
+  Future<Uint8List?> openFile(int stored) => _invoke<Uint8List>('openFile', stored);
 
-  Future<void> deleteFile(MeshFileReady file) => _invoke<void>('deleteFile', file.stored);
+  Future<void> deleteFile(int stored) => _invoke<void>('deleteFile', stored);
 
   // The PIN. Messages still arrive while locked, but stay sealed.
 
@@ -381,6 +440,8 @@ class MeshBle {
       isLocked: r['locked'] as bool,
       hasPin: r['has_pin'] as bool,
       relay: r['relay'] as String?,
+      isOnline: r['online'] as bool,
+      nearby: (r['nearby'] as List).cast<int>(),
     );
   }
 

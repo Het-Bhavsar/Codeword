@@ -1,0 +1,422 @@
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mesh_ble/mesh_ble.dart';
+import 'package:qr/qr.dart';
+
+import 'home.dart';
+import 'look.dart';
+import 'store.dart';
+
+class PeopleTab extends StatelessWidget {
+  const PeopleTab(this.store, {super.key});
+  final ChatStore store;
+
+  @override
+  Widget build(BuildContext context) {
+    final people = store.contacts.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return Column(
+      children: [
+        const BigTitle('People'),
+        Expanded(
+          child: ListView(
+            children: [
+              ListTile(
+                leading: CircleAvatar(
+                  radius: 22,
+                  backgroundColor: Look.of(context).raised,
+                  child: Icon(Icons.person_add_alt_1, color: Theme.of(context).colorScheme.primary),
+                ),
+                title: const Text('Add someone', style: TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: const Text('Swap codes, no phone number needed'),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AddPage(store))),
+              ),
+              for (final c in people)
+                ListTile(
+                  leading: Avatar(c.name, size: 44, isNearby: store.isNearby(c.id)),
+                  title: Text(c.name),
+                  subtitle: store.isNearby(c.id) ? const Text('Nearby') : null,
+                  onTap: () => openChat(context, store, store.chatWith(contact: c.id)),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class QrCodeView extends StatelessWidget {
+  const QrCodeView(this.text, {super.key, this.size = 250});
+  final String text;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: 'QR code',
+    child: Container(
+      // Scanners need dark on white with a margin, also in dark mode.
+      color: Colors.white,
+      padding: const EdgeInsets.all(16),
+      child: CustomPaint(size: Size.square(size), painter: _QrPainter(text)),
+    ),
+  );
+}
+
+class _QrPainter extends CustomPainter {
+  _QrPainter(this.text)
+    : image = QrImage(QrCode(payload: QrPayload.fromString(text), errorCorrectLevel: QrErrorCorrectLevel.low));
+  final String text;
+  final QrImage image;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = image.moduleCount;
+    final d = size.width / n;
+    final p = Path();
+    for (var y = 0; y < n; y++) {
+      for (var x = 0; x < n; x++) {
+        if (image.isDark(y, x)) p.addRect(Rect.fromLTWH(x * d, y * d, d + .3, d + .3));
+      }
+    }
+    canvas.drawPath(p, Paint()..color = Colors.black);
+  }
+
+  @override
+  bool shouldRepaint(_QrPainter old) => old.text != text;
+}
+
+/// Adding someone: one shows a code, the other answers with theirs.
+class AddPage extends StatefulWidget {
+  const AddPage(this.store, {super.key});
+  final ChatStore store;
+
+  @override
+  State<AddPage> createState() => _AddPageState();
+}
+
+class _AddPageState extends State<AddPage> {
+  final _paste = TextEditingController();
+  String? _code;
+  String? _answerFor;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.mesh.invite().then(
+      (c) => mounted && _answerFor == null ? setState(() => _code = c) : null,
+      onError: (Object e) => mounted ? setState(() => _error = 'Could not make a code.') : null,
+    );
+  }
+
+  @override
+  void dispose() {
+    _paste.dispose();
+    super.dispose();
+  }
+
+  Future<void> _use() async {
+    final code = _paste.text.trim();
+    if (code.isEmpty) return;
+    try {
+      final r = await widget.store.useCode(code);
+      _paste.clear();
+      if (!mounted) return;
+      final name = widget.store.nameOf(r.contact);
+      if (r.answer == null) {
+        final chat = widget.store.chatWith(contact: r.contact);
+        final nav = Navigator.of(context)..pop();
+        toast(nav.context, '$name added');
+        openChat(nav.context, widget.store, chat);
+        return;
+      }
+      setState(() {
+        _code = r.answer;
+        _answerFor = name;
+        _error = null;
+      });
+    } on MeshException {
+      if (mounted) setState(() => _error = 'That code did not work. It may be cut off or already used.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = Look.of(context);
+    final code = _code;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Add someone')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+          children: [
+            Text(
+              _answerFor == null
+                  ? '1. Send your code to the other person.'
+                  : '$_answerFor is added. Now send this answer back, so they can add you.',
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: code == null
+                  ? const SizedBox.square(dimension: 282, child: Center(child: CircularProgressIndicator()))
+                  : ClipRRect(borderRadius: BorderRadius.circular(16), child: QrCodeView(code)),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: code == null
+                  ? null
+                  : () {
+                      Clipboard.setData(ClipboardData(text: code));
+                      toast(context, 'Copied. It works once, for one person.');
+                    },
+              icon: const Icon(Icons.copy),
+              label: Text(_answerFor == null ? 'Copy my code' : 'Copy the answer'),
+            ),
+            if (_answerFor == null) ...[
+              const SizedBox(height: 28),
+              const Text('2. Paste the code they send you.', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _paste,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  hintText: 'Their code',
+                  errorText: _error,
+                  errorMaxLines: 3,
+                  suffixIcon: IconButton(
+                    tooltip: 'Paste',
+                    icon: const Icon(Icons.content_paste),
+                    onPressed: () async {
+                      _paste.text = (await Clipboard.getData('text/plain'))?.text ?? '';
+                      await _use();
+                    },
+                  ),
+                ),
+                onSubmitted: (_) => _use(),
+              ),
+            ],
+            const SizedBox(height: 20),
+            Text(
+              'Show the code in person if you can. If you send it through another app, compare safety numbers afterwards: '
+              'open the chat and tap the name.',
+              style: TextStyle(color: l.faint, height: 1.4),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class NewGroupPage extends StatefulWidget {
+  const NewGroupPage(this.store, {super.key});
+  final ChatStore store;
+
+  @override
+  State<NewGroupPage> createState() => _NewGroupPageState();
+}
+
+class _NewGroupPageState extends State<NewGroupPage> {
+  final _name = TextEditingController();
+  final _picked = <int>{};
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _make() async {
+    try {
+      final c = await widget.store.newGroup(_name.text.trim(), _picked.toList());
+      if (!mounted) return;
+      final nav = Navigator.of(context)..pop();
+      openChat(nav.context, widget.store, c);
+    } on MeshException catch (e) {
+      if (mounted) toast(context, 'Could not make the group (${e.code}).');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('New group')),
+    body: SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: TextField(
+              controller: _name,
+              maxLength: 40,
+              decoration: const InputDecoration(hintText: 'Group name', counterText: ''),
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              children: [
+                for (final c in widget.store.contacts.values)
+                  CheckboxListTile(
+                    value: _picked.contains(c.id),
+                    secondary: Avatar(c.name, size: 42),
+                    title: Text(c.name),
+                    onChanged: (on) => setState(() => on! ? _picked.add(c.id) : _picked.remove(c.id)),
+                  ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: ListenableBuilder(
+              listenable: _name,
+              builder: (_, _) => FilledButton(
+                onPressed: _picked.isEmpty || _name.text.trim().isEmpty ? null : _make,
+                child: const Text('Make group'),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+const _times = <(Duration?, String)>[
+  (null, 'Off'),
+  (Duration(minutes: 5), '5 minutes'),
+  (Duration(hours: 1), '1 hour'),
+  (Duration(days: 1), '1 day'),
+  (Duration(days: 7), '1 week'),
+];
+
+/// About one person or group.
+class InfoPage extends StatelessWidget {
+  const InfoPage(this.store, this.chat, {super.key});
+  final ChatStore store;
+  final Chat chat;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(listenable: store, builder: (context, _) => _page(context));
+
+  Widget _page(BuildContext context) {
+    final l = Look.of(context);
+    final title = store.titleOf(chat);
+    final group = store.groups[chat.group];
+    final safety = store.contacts[chat.contact]?.safetyNumber?.replaceAll(RegExp(r'\s'), '');
+    return Scaffold(
+      appBar: AppBar(),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.only(bottom: 24),
+          children: [
+            Center(child: Avatar(title, size: 96, isGroup: chat.isGroup)),
+            const SizedBox(height: 12),
+            Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 20),
+            if (safety != null)
+              Section('Safety number', [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                  child: Column(
+                    children: [
+                      Text(
+                        [for (var i = 0; i + 5 <= safety.length; i += 5) safety.substring(i, i + 5) + ((i ~/ 5) % 4 == 3 ? '\n' : '  ')]
+                            .join()
+                            .trim(),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 18, height: 1.6, fontFeatures: [FontFeature.tabularFigures()]),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '$title should see the same number. If not, someone is in the middle. Compare it in person or on a call.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: l.faint, fontSize: 13.5),
+                      ),
+                    ],
+                  ),
+                ),
+              ]),
+            if (group != null)
+              Section('${group.members.length + 1} people', [
+                const ListTile(title: Text('You')),
+                for (final id in group.members)
+                  ListTile(leading: Avatar(store.nameOf(id), size: 38), title: Text(store.nameOf(id))),
+                if (group.strangers > 0)
+                  ListTile(
+                    leading: Icon(Icons.info_outline, color: l.warn),
+                    title: Text('${group.strangers} more you have not added. They can’t read what you send.'),
+                  ),
+              ]),
+            Section('Disappearing messages', [
+              for (final (time, name) in _times)
+                ListTile(
+                  title: Text(name),
+                  trailing: chat.vanish == time ? Icon(Icons.check, color: Theme.of(context).colorScheme.primary) : null,
+                  onTap: () => store.setVanish(chat, time),
+                ),
+            ]),
+            Section(null, [
+              ListTile(
+                title: Text(chat.isGroup ? 'Leave group' : 'Remove $title', style: TextStyle(color: l.warn)),
+                onTap: () async {
+                  final ok = await confirm(
+                    context,
+                    chat.isGroup ? 'Leave $title?' : 'Remove $title?',
+                    'The chat is deleted from this phone.${chat.isGroup ? '' : ' To write again you have to swap codes again.'}',
+                    chat.isGroup ? 'Leave' : 'Remove',
+                  );
+                  if (!ok || !context.mounted) return;
+                  Navigator.of(context).popUntil((r) => r.isFirst);
+                  await store.removeChat(chat);
+                },
+              ),
+            ]),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A titled group of rows on a raised card.
+class Section extends StatelessWidget {
+  const Section(this.title, this.children, {super.key, this.note});
+  final String? title;
+  final String? note;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = Look.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (title != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 14, bottom: 7),
+              child: Text(title!, style: TextStyle(color: l.faint, fontSize: 13.5, fontWeight: FontWeight.w600)),
+            ),
+          Material(
+            color: l.raised,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (i, c) in children.indexed) ...[if (i > 0) const Divider(indent: 16), c],
+              ],
+            ),
+          ),
+          if (note != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 7, 14, 0),
+              child: Text(note!, style: TextStyle(color: l.faint, fontSize: 13, height: 1.35)),
+            ),
+        ],
+      ),
+    );
+  }
+}

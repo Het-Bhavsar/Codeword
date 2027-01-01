@@ -29,7 +29,7 @@ void main() {
               'groups' => [
                 {'id': 'g1', 'name': 'Trek', 'admin': true, 'members': [1], 'strangers': 0},
               ],
-              'status' => {'links': 1, 'carrying': 0, 'locked': locked, 'has_pin': true, 'relay': null},
+              'status' => {'links': 1, 'carrying': 0, 'locked': locked, 'has_pin': true, 'relay': null, 'online': true, 'nearby': <int>[]},
               'send' => {'msg': 'abc'},
               _ => <String, Object>{},
             },

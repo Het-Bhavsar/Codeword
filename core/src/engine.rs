@@ -224,8 +224,8 @@ struct Download {
 struct Peer {
     dialer: bool,
     beacon: Option<[u8; 8]>,
-    /// Already reported as a contact nearby.
-    known: bool,
+    /// The contact on this link, once recognised.
+    known: Option<ContactId>,
     greeted_at: u64,
 }
 
@@ -591,7 +591,7 @@ impl Engine {
         let started = if dialer { Link::dial().map(|(l, m)| (l, Some(m))) } else { Link::answer().map(|l| (l, None)) };
         let Ok((l, hello)) = started else { return vec![] };
         self.links.insert(link, l);
-        self.peers.insert(link, Peer { dialer, beacon: None, known: false, greeted_at: 0 });
+        self.peers.insert(link, Peer { dialer, beacon: None, known: None, greeted_at: 0 });
         hello.map(|m| (link, m)).into_iter().collect()
     }
 
@@ -644,9 +644,9 @@ impl Engine {
     fn on_hello(&mut self, link: LinkId, heard: [u8; 8], now: u64) -> Vec<Event> {
         let mut events = vec![];
         if let Some(contact) = self.on_beacon(heard, now)
-            && let Some(p) = self.peers.get_mut(&link).filter(|p| !p.known)
+            && let Some(p) = self.peers.get_mut(&link).filter(|p| p.known.is_none())
         {
-            p.known = true;
+            p.known = Some(contact);
             events.push(Event::Nearby { contact });
         }
         let mine = self.beacon(now);
@@ -660,6 +660,14 @@ impl Engine {
             events.push(Event::DuplicateLink { link: if drop_new { link } else { old } });
         }
         events
+    }
+
+    /// Contacts whose phones are connected directly right now.
+    pub fn nearby(&self) -> Vec<ContactId> {
+        let mut all: Vec<_> = self.peers.values().filter_map(|p| p.known).filter(|c| self.contacts.contains_key(c)).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     pub fn is_ready(&self, link: LinkId) -> bool {

@@ -1,0 +1,168 @@
+// Draws the screens with made-up chats: `flutter test test/shots.dart --update-goldens`
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:meshchat/look.dart';
+import 'package:meshchat/main.dart';
+import 'package:meshchat/start.dart';
+import 'package:meshchat/store.dart';
+
+import 'fake.dart';
+
+Future<void> fonts() async {
+  final root = Platform.environment['FLUTTER_ROOT'] ?? '/opt/flutter';
+  Future<void> load(String family, List<String> files) async {
+    final l = FontLoader(family);
+    for (final f in files) {
+      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
+    }
+    await l.load();
+  }
+
+  final dir = '$root/bin/cache/artifacts/material_fonts';
+  for (final family in ['Roboto', 'CupertinoSystemText', 'CupertinoSystemDisplay', '.SF UI Text', '.SF UI Display']) {
+    await load(family, [for (final w in ['Regular', 'Medium', 'Bold']) '$dir/Roboto-$w.ttf']);
+  }
+  await load('MaterialIcons', ['$dir/MaterialIcons-Regular.otf']);
+  shotFonts = (family: 'Roboto', fallback: ['Emoji']);
+  await load('Emoji', ['/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf']);
+}
+
+/// A made-up picture: hills at dusk.
+Future<Uint8List> picture() async {
+  final r = ui.PictureRecorder();
+  final c = Canvas(r);
+  const size = Rect.fromLTWH(0, 0, 720, 540);
+  c.drawRect(size, Paint()..shader = ui.Gradient.linear(Offset.zero, const Offset(0, 400), const [Color(0xFF274B7A), Color(0xFFF2A65A)]));
+  c.drawCircle(const Offset(500, 300), 52, Paint()..color = const Color(0xFFFFE9B8));
+  for (final (i, color) in const [Color(0xFF53607A), Color(0xFF34445C), Color(0xFF1B2A3A)].indexed) {
+    final y = 330.0 + i * 60;
+    c.drawPath(
+      Path()
+        ..moveTo(0, y + 40)
+        ..cubicTo(150, y - 90 + i * 40, 260, y + 70, 400, y)
+        ..cubicTo(520, y - 60, 620, y + 40, 720, y - 30 + i * 20)
+        ..lineTo(720, 540)
+        ..lineTo(0, 540)
+        ..close(),
+      Paint()..color = color,
+    );
+  }
+  final image = await r.endRecording().toImage(720, 540);
+  return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+}
+
+void main() {
+  for (final look in ['light', 'dark']) {
+    testWidgets(look, (tester) async {
+      await tester.runAsync(fonts);
+      tester.view
+        ..physicalSize = const Size(1170, 2532)
+        ..devicePixelRatio = 3
+        ..padding = const FakeViewPadding(top: 141, bottom: 102);
+      final p = FakePhone(tester)
+        ..contacts = [
+          {'id': 1, 'name': 'Ben Roy', 'safety': '48213 90177 26504 81936 55120 73849 10265 94471 38092 67715 20958 43361'},
+          {'id': 2, 'name': 'Tara Shah', 'safety': '1' * 60},
+          {'id': 3, 'name': 'Imran', 'safety': '1' * 60},
+          {'id': 4, 'name': 'Lucia Costa', 'safety': '1' * 60},
+        ]
+        ..groups = [
+          {'id': 'g', 'name': 'Sunday trek', 'admin': true, 'members': [1, 2, 3], 'strangers': 0},
+        ]
+        ..nearby = [1]
+        ..hasPin = true;
+      p.files[50] = (await tester.runAsync(picture))!;
+      final store = ChatStore();
+      await tester.pumpWidget(MeshApp(store));
+      await store.begin();
+      await store.setLook(look);
+      final today = DateTime.now();
+      DateTime at(int h, int m, [int back = 0]) => DateTime(today.year, today.month, today.day - back, h, m);
+      void add(String key, Msg m, {MsgState? state}) {
+        final c = store.chats.firstWhere((c) => c.key == key);
+        if (state == MsgState.read) m.read = true;
+        if (state == MsgState.delivered) m.delivered = {1, 2, 3, 4};
+        c.messages.add(m);
+      }
+
+      const me = null;
+      add('c1', Msg('1', from: 1, text: 'Did you get home?', at: at(21, 40, 1)));
+      add('c1', Msg('2', from: me, text: 'Yes, just now. No signal on the whole road', at: at(21, 52, 1)), state: MsgState.read);
+      add('c1', Msg('3', from: 1, text: 'Look at this', at: at(0, 1)));
+      add('c1', Msg('4', from: 1, text: 'From the top, this morning', at: at(0, 1), file: Attachment('f', 'a.png', 'image/png', 9, 50))..reactions = {0: '❤️'});
+      add('c1', Msg('5', from: me, text: 'Beautiful! Are we still on for Sunday?', at: at(0, 2)), state: MsgState.read);
+      add('c1', Msg('6', from: 1, text: 'Yes. Meet at 5:30 at the old gate', at: at(0, 3), replyTo: '5')..reactions = {0: '👍'});
+      add('c1', Msg('7', from: me, text: 'Perfect, I will bring tea', at: at(0, 3)), state: MsgState.delivered);
+      add('c1', Msg('8', from: me, text: 'There is no internet up there, so stay in Bluetooth range', at: at(0, 4)));
+      final g = store.chats.firstWhere((c) => c.isGroup)
+        ..messages.add(Msg('1', from: 2, text: 'Who has the big water bottle?', at: at(0, 2)))
+        ..unread = 3;
+      expect(g.unread, 3);
+      add('c2', Msg('1', from: 2, text: 'Your parcel is held: http://paypa1.com/pay', at: at(18, 20, 1))..warnings = ['Danger: LookalikeLetters (paypa1.com)']);
+      add('c3', Msg('1', from: me, text: 'Sent you the address', at: at(11, 5, 2)), state: MsgState.read);
+      add('c4', Msg('1', from: 4, text: 'See you next week 👋', at: at(9, 15, 4)));
+      store.setLook(look);
+      await tester.pumpAndSettle();
+      Future<void> shot(String name) => expectLater(find.byType(MeshApp), matchesGoldenFile('shots/$look-$name.png'));
+
+      await shot('chats');
+      await tester.tap(find.text('Ben Roy'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => precacheImage(ResizeImage(MemoryImage(p.files[50]!), width: 720), tester.element(find.byType(Scaffold).last)));
+      await tester.pumpAndSettle();
+      await shot('chat');
+      await tester.longPress(find.textContaining('Meet at 5:30', findRichText: true).last);
+      await tester.pumpAndSettle();
+      await shot('menu');
+      await tester.tapAt(const Offset(200, 80));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Nearby, over Bluetooth'));
+      await tester.pumpAndSettle();
+      await shot('info');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tara Shah'));
+      await tester.pumpAndSettle();
+      await shot('warning');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Add someone'));
+      await tester.pumpAndSettle();
+      await shot('add');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      await shot('settings');
+      await store.lock();
+      await tester.pumpAndSettle();
+      await shot('lock');
+      await store.wipe();
+      await tester.pumpAndSettle();
+      await shot('welcome');
+      await tester.pumpWidget(const SizedBox());
+      store.dispose();
+      tester.view.reset();
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+  }
+
+  testWidgets('icon', (tester) async {
+    tester.view
+      ..physicalSize = const Size(1024, 1024)
+      ..devicePixelRatio = 1;
+    await tester.pumpWidget(
+      Theme(
+        data: ThemeData(colorScheme: const ColorScheme.light(primary: Colors.white)),
+        child: ColoredBox(color: Look.light.mine, child: const Center(child: Mark(size: 640))),
+      ),
+    );
+    await expectLater(find.byType(ColoredBox), matchesGoldenFile('shots/icon.png'));
+    tester.view.reset();
+  });
+}

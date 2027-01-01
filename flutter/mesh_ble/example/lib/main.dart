@@ -91,6 +91,7 @@ class _TestPageState extends State<TestPage> {
         if (m.file != null) 'File ${m.file!.name}, ${m.file!.size} bytes, on its way',
         ...m.warnings,
       ].join('\n   '),
+      MeshChange c => '${c.kind.name} ${c.text}',
       MeshFileReady f => ['File arrived', ...f.warnings].join('\n   '),
       MeshGroupChanged _ => 'Groups changed',
       MeshLockedMessage _ => 'Something arrived. Unlock to see it',
@@ -102,9 +103,9 @@ class _TestPageState extends State<TestPage> {
     });
     _try(() async {
       if (e is MeshFileReady) {
-        final data = await _mesh.openFile(e);
+        final data = await _mesh.openFile(e.stored);
         _say('Opened it: ${data?.length} bytes, ${data != null && _isTestFile(data) ? 'intact' : 'NOT the test file'}');
-        await _mesh.deleteFile(e);
+        await _mesh.deleteFile(e.stored);
       }
       await _mesh.acknowledge(e);
     });

@@ -19,9 +19,13 @@ fn why(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
 }
 
-fn group_id(s: &str) -> Result<GroupId, String> {
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let bytes: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
-    bytes.and_then(|b| b.try_into().ok()).ok_or("UnknownGroup".into())
+    bytes?.try_into().ok()
+}
+
+fn group_id(s: &str) -> Result<GroupId, String> {
+    unhex(s).ok_or("UnknownGroup".into())
 }
 
 impl Node {
@@ -57,13 +61,20 @@ impl Node {
             return actions;
         }
         let mut out = vec![];
-        let result = self.chat_command(cmd, c, file, &mut out, now);
-        let mut actions = match cmd {
-            "status" | "contacts" | "groups" | "pending" => vec![],
-            _ => self.save(now),
-        };
-        if cmd == "send_file" {
+        let mut result = self.chat_command(cmd, c, file, &mut out, now);
+        let mut actions = vec![];
+        if let ("send_file", Ok(r)) = (cmd, &mut result) {
+            // The sender's own copy, kept like a received one.
+            let number = self.state.next_event;
+            self.state.next_event += 1;
+            if let Some(sealed) = seal::seal(&self.state.inbox_public, file) {
+                r["stored"] = json!(number);
+                actions.push(Action::SaveFile { file: number, sealed });
+            }
             actions.extend(self.save_bulk());
+        }
+        if !matches!(cmd, "status" | "contacts" | "groups" | "pending") {
+            actions.extend(self.save(now));
         }
         actions.extend(self.finish(out, vec![], now));
         actions.push(reply(result));
@@ -166,6 +177,8 @@ impl Node {
                 "locked": self.unlocked.is_none(),
                 "has_pin": self.state.has_pin,
                 "relay": self.state.relay,
+                "online": self.online,
+                "nearby": self.engine.nearby(),
             }),
             "invite" => json!({"card": self.engine.invite(now)}),
             "accept" => {
@@ -182,9 +195,20 @@ impl Node {
                 .contacts()
                 .map(|(id, n)| json!({"id": id, "name": n, "safety": self.engine.safety_number(id)}))
                 .collect(),
-            "send" | "send_file" => {
+            "send" | "send_file" | "react" | "edit" | "delete" | "read" => {
+                let to = unhex(text("to"));
+                let about = to.ok_or("UnknownMessage");
                 let body = if cmd == "send" {
-                    Body::Text { text: text("text").into(), reply_to: None }
+                    Body::Text { text: text("text").into(), reply_to: to }
+                } else if cmd == "react" {
+                    // An empty one takes the reaction back.
+                    Body::Reaction { to: about?, emoji: text("emoji").chars().take(16).collect() }
+                } else if cmd == "edit" {
+                    Body::Edit { target: about?, text: text("text").into() }
+                } else if cmd == "delete" {
+                    Body::Delete { target: about? }
+                } else if cmd == "read" {
+                    Body::Read { up_to: about? }
                 } else {
                     // Checked before the file is queued, or it would upload for nothing.
                     if text("caption").len() + text("name").len() + text("mime").len() > MAX_BODY / 2 {
@@ -210,7 +234,7 @@ impl Node {
                 }
                 .map_err(why)?;
                 *out = o;
-                json!({"msg": hex(&id), "file": sent_file})
+                json!({"msg": hex(&id), "file": sent_file, "sent_at": now})
             }
             "groups" => self
                 .engine

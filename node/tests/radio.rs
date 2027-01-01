@@ -484,3 +484,41 @@ fn a_relay_that_sends_junk_does_no_harm() {
     }
     assert!(air.cmd(0, json!({"cmd": "contacts"}))["ok"].is_array());
 }
+
+#[test]
+fn replies_reactions_edits_deletes_and_read_marks_arrive() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.dial(0, 1, 182);
+    air.wait(70);
+    assert_eq!(air.cmd(0, json!({"cmd": "status"}))["ok"]["nearby"], json!([ben]));
+    let first = air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "tea?"}))["ok"]["msg"].clone();
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "now?", "to": first}));
+    for c in [json!({"cmd": "react", "emoji": "👍"}), json!({"cmd": "edit", "text": "chai?"}), json!({"cmd": "delete"}), json!({"cmd": "read"})] {
+        let mut c = c;
+        c["contact"] = json!(ben);
+        assert_eq!(air.cmd(0, c.clone())["error"], "UnknownMessage");
+        c["to"] = first.clone();
+        assert!(air.cmd(0, c)["ok"].is_object());
+    }
+    air.wait(60);
+    let seen = |t: &str| air.phones[1].events.iter().find(|e| e["type"] == t && e["text"] != "tea?").unwrap().clone();
+    assert_eq!((&seen("message")["reply_to"], &seen("message")["text"]), (&first, &json!("now?")));
+    assert_eq!((&seen("reaction")["to"], &seen("reaction")["emoji"]), (&first, &json!("👍")));
+    assert_eq!((&seen("edit")["to"], &seen("edit")["text"]), (&first, &json!("chai?")));
+    assert_eq!((&seen("delete")["to"], &seen("read")["to"]), (&first, &first));
+}
+
+#[test]
+fn the_sender_keeps_a_copy_of_a_sent_file() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.start_relay();
+    let send = json!({"cmd": "send_file", "contact": ben, "name": "a.jpg", "mime": "image/jpeg", "caption": ""});
+    let a = air.phones[0].node.command_with(&send, b"picture", air.now);
+    let r = air.run(0, a).unwrap();
+    let number = r["ok"]["stored"].as_u64().unwrap();
+    let sealed = air.phones[0].files[&number].clone();
+    air.restart(0);
+    assert_eq!(air.phones[0].node.open_file(&sealed).unwrap(), b"picture");
+}

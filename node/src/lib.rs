@@ -105,6 +105,7 @@ pub struct Node {
     requests: BTreeMap<u64, Net>,
     next_request: u64,
     net_at: u64,
+    online: bool,
     saved_revision: u64,
     saved_at: u64,
     saved_bulk: Vec<Vec<u8>>,
@@ -182,6 +183,7 @@ impl Node {
             requests: BTreeMap::new(),
             next_request: 1,
             net_at: 0,
+            online: false,
             // Never matches, so the first change is saved.
             saved_revision: u64::MAX,
             saved_at: 0,
@@ -296,6 +298,7 @@ impl Node {
         for link in stuck {
             actions.extend(self.hang_up(link, now));
         }
+        self.online = online;
         let ask = online && self.state.relay.is_some() && now >= self.net_at + NET_EVERY_SECS;
         if ask {
             self.net_at = now;
@@ -388,7 +391,25 @@ impl Node {
                         v["text"] = json!(caption);
                         v["file"] = json!({"id": file_id(&file), "name": file.name, "mime": file.mime, "size": file.size});
                     }
-                    // Reactions, edits and the rest come with the real screens.
+                    // For these four, `to` is the message they are about.
+                    Body::Reaction { to, emoji } => {
+                        v["type"] = json!("reaction");
+                        v["to"] = json!(hex(&to));
+                        v["emoji"] = json!(emoji);
+                    }
+                    Body::Edit { target, text } => {
+                        v["type"] = json!("edit");
+                        v["to"] = json!(hex(&target));
+                        v["text"] = json!(text);
+                    }
+                    Body::Delete { target } => {
+                        v["type"] = json!("delete");
+                        v["to"] = json!(hex(&target));
+                    }
+                    Body::Read { up_to } => {
+                        v["type"] = json!("read");
+                        v["to"] = json!(hex(&up_to));
+                    }
                     _ => return None,
                 }
                 v

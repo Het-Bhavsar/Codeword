@@ -95,10 +95,10 @@ void main() {
     final f = got[1] as MeshFileReady;
     expect((m.group, m.file!.id, m.file!.size), ('g1', f.fileId, 5));
     expect((got[2] as MeshGroupChanged).group, 'g1');
-    expect(await MeshBle.instance.openFile(f), [7, 7]);
-    answer = (_) => {'ok': {'msg': 'abc'}};
-    final id = await MeshBle.instance.sendFile(Uint8List(3), group: 'g1', name: 'a', mime: 'b');
-    expect((id, sentFile), ('abc', 3));
+    expect(await MeshBle.instance.openFile(f.stored), [7, 7]);
+    answer = (_) => {'ok': {'msg': 'abc', 'stored': 9}};
+    final sent = await MeshBle.instance.sendFile(Uint8List(3), group: 'g1', name: 'a', mime: 'b');
+    expect((sent.messageId, sent.stored, sentFile), ('abc', 9, 3));
     expect(commands.last, {'cmd': 'send_file', 'group': 'g1', 'name': 'a', 'mime': 'b', 'caption': ''});
     await sub.cancel();
   });
