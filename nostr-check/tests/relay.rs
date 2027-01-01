@@ -49,7 +49,7 @@ async fn a_chat_and_its_receipt_cross_a_real_nostr_relay() {
     tokio::task::spawn_blocking(move || {
         let t = now();
         let (mut a, mut b) = (Engine::new("Asha"), Engine::new("Ben"));
-        let card = a.invite(t);
+        let card = a.invite(t).unwrap();
         let (_, reply) = b.accept(&card, t).unwrap();
         let ben = a.finish(&reply, t).unwrap();
         a.send(ben, Body::Text { text: "over nostr".into(), reply_to: None }, None, t).unwrap();

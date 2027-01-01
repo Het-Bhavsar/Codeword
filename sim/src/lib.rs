@@ -49,7 +49,7 @@ impl World {
 
     /// Two people scan each other's codes. Returns (a's contact, b's contact).
     pub fn befriend(&mut self, a: usize, b: usize) -> (u64, u64) {
-        let card = self.phones[a].engine.invite(self.now);
+        let card = self.phones[a].engine.invite(self.now).unwrap();
         let (b_sees_a, reply) = self.phones[b].engine.accept(&card, self.now).unwrap();
         (self.phones[a].engine.finish(&reply, self.now).unwrap(), b_sees_a)
     }
@@ -133,8 +133,9 @@ impl World {
                     e.on_posted(id);
                 }
             }
-            Net::Fetch { mailbox } => {
-                let body = get(format!("/m/{}", hex(&mailbox))).unwrap_or_default();
+            Net::Fetch { mailboxes } => {
+                let answer = ureq::post(format!("{url}/m")).send(&mailboxes.concat()[..]);
+                let body = answer.ok().and_then(|mut r| r.body_mut().read_to_vec().ok()).unwrap_or_default();
                 let mut rest = &body[..];
                 while rest.len() >= 2 {
                     let n = u16::from_be_bytes([rest[0], rest[1]]) as usize;

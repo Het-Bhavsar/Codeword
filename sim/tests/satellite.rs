@@ -131,8 +131,8 @@ fn a_text_goes_up_by_modem_and_the_reply_comes_down() {
     // Ben has ordinary internet.
     let collect = |w: &mut World, i: usize, relay: &Store| {
         for job in w.phones[i].engine.tick(now, Reach::Internet).1 {
-            if let Net::Fetch { mailbox } = job {
-                for raw in relay.list(&mailbox) {
+            if let Net::Fetch { mailboxes } = job {
+                for raw in mailboxes.iter().flat_map(|m| relay.list(m)) {
                     let ev = w.phones[i].engine.on_fetched(raw, now);
                     w.phones[i].events.extend(ev);
                 }

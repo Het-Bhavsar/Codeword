@@ -9,7 +9,7 @@ impl Node {
         let relay = self.state.relay.as_ref()?;
         let (method, path, body) = match &job {
             Net::Post { mailbox, raw, .. } => ("PUT", format!("m/{}", hex(mailbox)), raw.clone()),
-            Net::Fetch { mailbox } => ("GET", format!("m/{}", hex(mailbox)), vec![]),
+            Net::Fetch { mailboxes } => ("POST", "m".into(), mailboxes.concat()),
             Net::Check { id } => ("GET", format!("r/{}", hex(id)), vec![]),
             Net::Release { token } => ("POST", "r".into(), token.to_vec()),
             Net::PutBlob { id, data } => ("PUT", format!("b/{}", hex(id)), data.clone()),

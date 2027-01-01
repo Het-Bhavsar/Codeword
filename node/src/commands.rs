@@ -88,7 +88,7 @@ impl Node {
             }
             actions.extend(self.save_bulk());
         }
-        if !matches!(cmd, "status" | "contacts" | "groups" | "pending") {
+        if !matches!(cmd, "status" | "contacts" | "groups" | "pending" | "devices") {
             actions.extend(self.save(now));
         }
         actions.extend(self.finish(out, vec![], now));
@@ -232,8 +232,44 @@ impl Node {
                 "online": self.online,
                 "name": self.engine.name(),
                 "nearby": self.engine.nearby(),
+                // Whether this device belongs to the account of another phone.
+                "linked": self.engine.is_linked_device(),
             }),
-            "invite" => json!({"card": self.engine.invite(now)}),
+            // Other devices of this person. The new one shows an `invite`, the
+            // main phone answers, and the new one reads that.
+            "link_device" => {
+                let (id, card) = self.engine.link_device(text("card").trim(), now).map_err(why)?;
+                json!({"device": id, "card": card})
+            }
+            "finish_link" => {
+                self.engine.finish_link(text("card").trim(), now).map_err(why)?;
+                json!({})
+            }
+            "devices" => self
+                .engine
+                .devices()
+                .into_iter()
+                .map(|d| json!({"id": d.id, "name": d.name, "ready": d.is_ready, "main": d.is_main}))
+                .collect(),
+            "unlink" => {
+                self.engine.unlink(c["device"].as_u64().unwrap_or_default(), now).map_err(why)?;
+                json!({})
+            }
+            "share" => {
+                if text("data").len() > MAX_BODY / 2 {
+                    return Err("TooLong".into());
+                }
+                self.engine.share(text("data"), now);
+                json!({})
+            }
+            "send_history" => {
+                if self.state.relay.is_none() {
+                    return Err("NoRelay".into());
+                }
+                self.engine.send_history(c["device"].as_u64().unwrap_or_default(), text("chats").as_bytes(), now).map_err(why)?;
+                json!({})
+            }
+            "invite" => json!({"card": self.engine.invite(now).map_err(why)?}),
             "accept" => {
                 let (id, card) = self.engine.accept(text("card").trim(), now).map_err(why)?;
                 json!({"contact": id, "card": card})
@@ -345,6 +381,7 @@ impl Node {
                 json!({})
             }
             // Shown once. The one before keeps working until this one is kept.
+            "new_recovery" if self.engine.is_linked_device() => return Err("NotMain".into()),
             "new_recovery" => {
                 let (words, key) = recovery::new_words();
                 self.new_recovery = Some(key);

@@ -391,7 +391,11 @@ impl Node {
                 after.push(Action::Event(json!({"id": 0, "type": "help", "what": what})));
                 continue;
             }
-            let keep = !matches!(e, Event::Nearby { .. });
+            if e == Event::Unlinked {
+                // At once, even while locked. The app starts over when it hears.
+                return vec![Action::Wipe, Action::Event(json!({"id": 0, "type": "unlinked"}))];
+            }
+            let keep = !matches!(e, Event::Nearby { .. } | Event::PeopleChanged);
             let id = if keep { self.state.next_event } else { 0 };
             let Some((mut v, file)) = self.describe(e) else { continue };
             v["id"] = json!(id);
@@ -410,7 +414,7 @@ impl Node {
             }
             if self.inbox_key().is_some() {
                 after.push(Action::Event(v));
-            } else if self.unlocked.is_none() && v["type"] == "message" {
+            } else if self.unlocked.is_none() && v["type"] == "message" && v["mine"].is_null() {
                 // Enough for an alert, and nothing about who or what.
                 after.push(Action::Event(json!({"id": 0, "type": "locked_message"})));
             }
@@ -490,13 +494,22 @@ impl Node {
             Event::Nearby { contact } => json!({"type": "nearby", "contact": contact, "name": self.name_of(contact)}),
             Event::Restored { contact } => json!({"type": "restored", "contact": contact, "name": self.name_of(contact)}),
             Event::Unreadable { contact } => json!({"type": "unreadable", "contact": contact}),
+            Event::Mine { contact, letter } => {
+                let (mut v, file) = self.describe(Event::Message { contact, letter, warnings: vec![] })?;
+                v["mine"] = json!(true);
+                return Some((v, file));
+            }
+            Event::Linked => json!({"type": "linked"}),
+            Event::PeopleChanged => json!({"type": "people"}),
+            Event::Shared { data } => json!({"type": "shared", "data": data}),
+            Event::History { file } => json!({"type": "history", "file": file_id(&file)}),
             Event::GroupChanged { group } => json!({"type": "group", "group": hex(&group)}),
             Event::FileReady { file, data, warnings } => {
                 let v = json!({"type": "file", "file": file_id(&file), "name": file.name, "mime": file.mime,
                     "warnings": warned(&warnings)});
                 return Some((v, Some(data)));
             }
-            Event::DuplicateLink { .. } | Event::Help(_) => return None,
+            Event::DuplicateLink { .. } | Event::Help(_) | Event::Unlinked => return None,
         };
         Some((v, None))
     }

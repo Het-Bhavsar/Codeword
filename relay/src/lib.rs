@@ -4,11 +4,13 @@
 //! held in memory for up to an hour, only to slow down floods.
 //!
 //! PUT  /m/{mailbox}   store a packet      GET /m/{mailbox}  list its packets
+//! POST /m             list the packets of several mailboxes
 //! POST /r             reveal a token      GET /r/{id}       fetch a token
 //! PUT  /b/{id}        store a file piece  GET /b/{id}       fetch a file piece
 
 use mesh_core::attachment::PIECE;
 use mesh_core::crypto::{PacketId, Token, id_of};
+use mesh_core::engine::MAX_ASK;
 use mesh_core::satellite;
 use mesh_core::packet::{LIFETIME_HOURS, Packet, SIZES};
 use std::collections::{BTreeMap, HashMap};
@@ -20,6 +22,7 @@ use tiny_http::{Method, Request, Response, Server};
 const MAX_PER_MAILBOX: usize = 200;
 const MAX_BYTES: usize = 256 << 20;
 const WORKERS: usize = 16;
+const MAX_ANSWER: usize = 2 << 20;
 /// For each internet address. Whole neighbourhoods can share one behind a
 /// mobile carrier, so both are generous.
 const BURST: f64 = 3000.0;
@@ -240,6 +243,19 @@ fn handle(req: &mut Request, store: &Mutex<Store>, now: u64) -> Option<(u16, Vec
             let packets = s.list(&unhex(name)?);
             let framed = packets.iter().flat_map(|p| [&(p.len() as u16).to_be_bytes()[..], p].concat());
             Some((200, framed.collect()))
+        }
+        // Several mailboxes in one request. What does not fit comes next time,
+        // because phones release what they have read.
+        (Method::Post, "m") if body.len() % 16 == 0 && body.len() <= 16 * MAX_ASK => {
+            let mut out = vec![];
+            for p in body.chunks_exact(16).flat_map(|m| s.list(m.try_into().expect("16 bytes"))) {
+                if out.len() + p.len() + 2 > MAX_ANSWER {
+                    break;
+                }
+                out.extend((p.len() as u16).to_be_bytes());
+                out.extend(p);
+            }
+            Some((200, out))
         }
         (Method::Post, "r") => {
             s.release(body.try_into().ok()?, now);

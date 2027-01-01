@@ -132,7 +132,7 @@ fn a_listener_learns_no_names_text_or_stable_ids() {
 #[test]
 fn even_a_relaying_attacker_sees_only_random_looking_packets() {
     let (mut a, mut b) = (Engine::new("Asha"), Engine::new("Ben"));
-    let card = a.invite(START);
+    let card = a.invite(START).unwrap();
     let (_, reply) = b.accept(&card, START).unwrap();
     let ben = a.finish(&reply, START).unwrap();
     let mut raws: Vec<Vec<u8>> = vec![];
@@ -194,7 +194,7 @@ fn a_removed_contact_can_no_longer_follow_you() {
 #[test]
 fn tampered_packets_are_rejected_and_harmless() {
     let (mut a, mut b) = (Engine::new("Asha"), Engine::new("Ben"));
-    let card = a.invite(START);
+    let card = a.invite(START).unwrap();
     let (_, reply) = b.accept(&card, START).unwrap();
     let ben = a.finish(&reply, START).unwrap();
     a.send(ben, text("real"), None, START).unwrap();
@@ -221,13 +221,13 @@ fn tampered_packets_are_rejected_and_harmless() {
 #[test]
 fn cards_cannot_be_reused_or_forged() {
     let (mut a, mut b, mut c) = (Engine::new("A"), Engine::new("B"), Engine::new("C"));
-    let card = a.invite(START);
+    let card = a.invite(START).unwrap();
     let (b_sees_a, reply) = b.accept(&card, START).unwrap();
     let a_sees_b = a.finish(&reply, START).unwrap();
     assert_eq!(a.safety_number(a_sees_b), b.safety_number(b_sees_a));
     let (_, second) = c.accept(&card, START).unwrap();
     assert_eq!(a.finish(&second, START), Err(Error::UnknownInvite));
-    let old = a.invite(START);
+    let old = a.invite(START).unwrap();
     let (_, late) = c.accept(&old, START).unwrap();
     assert_eq!(a.finish(&late, START + 80 * 3600), Err(Error::UnknownInvite));
     for junk in ["", "mesh1:", "mesh1:AAAA", "hello"] {
@@ -337,7 +337,7 @@ fn damaged_file_pieces_are_refused() {
 fn length_limits_hold_for_first_and_later_messages() {
     let mut a = Engine::new("A");
     let mut b = Engine::new("B");
-    let (_, reply) = b.accept(&a.invite(START), START).unwrap();
+    let (_, reply) = b.accept(&a.invite(START).unwrap(), START).unwrap();
     let c = a.finish(&reply, START).unwrap();
     assert!(a.send(c, text(&"é".repeat((MAX_BODY - 20) / 2)), None, START).is_ok());
     assert_eq!(a.send(c, text(&"x".repeat(MAX_BODY + 1)), None, START).unwrap_err(), Error::TooLong);
@@ -500,7 +500,7 @@ fn replies_reactions_edits_deletes_and_timers_arrive_as_sent() {
 fn pin_lock_decoy_and_panic_wipe() {
     let device = [3; 32];
     let mut e = Engine::new("Asha");
-    e.invite(START);
+    e.invite(START).unwrap();
     let real = e.export(&[1; 32]);
     let mut v = Vault::create(&device, "4711", &real).unwrap();
     assert_eq!(v.open(&device, "4711").unwrap(), real);
