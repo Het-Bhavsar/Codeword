@@ -168,6 +168,66 @@ void main() {
     }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   }
 
+  // Frames of the motion, for a video: 30 a second into `test/shots/clip`.
+  testWidgets('clip', (tester) async {
+    await tester.runAsync(fonts);
+    tester.view
+      ..physicalSize = const Size(780, 1688)
+      ..devicePixelRatio = 2
+      ..padding = const FakeViewPadding(top: 94, bottom: 68);
+    final p = FakePhone(tester)
+      ..contacts = [
+        {'id': 1, 'name': 'Ben Roy', 'safety': '1' * 60},
+        {'id': 2, 'name': 'Tara Shah', 'safety': '2' * 60},
+        {'id': 3, 'name': 'Imran', 'safety': '3' * 60},
+        {'id': 4, 'name': 'Lucia Costa', 'safety': '4' * 60},
+      ]
+      ..nearby = [1, 2, 3];
+    final store = ChatStore();
+    await tester.pumpWidget(MeshApp(store));
+    await store.begin();
+    await store.setLook('light');
+    await store.setChecked(1, true);
+    p.event(p.message(4, 'l', 'See you next week'));
+    var n = 0;
+    Future<void> roll(int frames) async {
+      for (var i = 0; i < frames; i++) {
+        await tester.pump(const Duration(microseconds: 33333));
+        await expectLater(find.byType(MeshApp), matchesGoldenFile('shots/clip/${'${n++}'.padLeft(4, '0')}.png'));
+      }
+    }
+
+    await roll(36);
+    final g = await tester.startGesture(tester.getCenter(find.text('Ben Roy')));
+    for (var i = 0; i < 12; i++) {
+      await g.moveBy(Offset(11, 9 - i * 1.0), timeStamp: Duration(milliseconds: 33 * i));
+      await roll(1);
+    }
+    await g.up(timeStamp: const Duration(milliseconds: 400));
+    await roll(48);
+    p.event(p.message(1, 'a', 'Tea at 6?')..['via'] = 'bluetooth');
+    await roll(28);
+    await tester.tap(find.text('Ben Roy'));
+    await roll(34);
+    await tester.enterText(find.byType(TextField).last, 'Yes! I will bring snacks');
+    await roll(20);
+    await tester.tap(find.byTooltip('Send'));
+    await roll(34);
+    p.event({'type': 'delivered', 'contact': 1, 'msg': store.chatWith(contact: 1).last!.id, 'via': 'bluetooth'});
+    await roll(16);
+    p.event(p.message(1, 'b', 'Perfect', at: DateTime.now().add(const Duration(seconds: 2)))..['via'] = 'bluetooth');
+    await roll(28);
+    p.event({'type': 'reaction', 'contact': 1, 'msg': 'r', 'to': store.chatWith(contact: 1).messages[1].id, 'text': '❤️'});
+    await roll(24);
+    await tester.tap(find.textContaining('snacks', findRichText: true).last);
+    await roll(40);
+    await tester.pageBack();
+    await roll(30);
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
+    tester.view.reset();
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}), skip: !const bool.fromEnvironment('clip'));
+
   testWidgets('icon', (tester) async {
     tester.view
       ..physicalSize = const Size(1024, 1024)
