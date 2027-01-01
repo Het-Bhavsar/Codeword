@@ -18,6 +18,31 @@ Future<void> pull(WidgetTester tester, {Duration hold = const Duration(milliseco
 }
 
 void main() {
+  testWidgets('a pinned chat stays on top, also after a restart', (tester) async {
+    final (phone, store) = await launch(tester);
+    phone.event(phone.message(2, 'x1', 'older', at: DateTime.now().subtract(const Duration(hours: 2))));
+    phone.event(phone.message(1, 'x2', 'newer'));
+    await tester.pumpAndSettle();
+    List<String> order() => [for (final c in store.chats) store.titleOf(c)];
+    expect(order(), ['Ben Roy', 'Tara']);
+    await tester.longPress(find.text('Tara'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pin Tara to the top'));
+    await tester.pumpAndSettle();
+    expect(order(), ['Tara', 'Ben Roy']);
+    expect(tester.getTopLeft(find.text('Tara')).dy, lessThan(tester.getTopLeft(find.text('Ben Roy')).dy));
+    final again = ChatStore();
+    await again.begin();
+    expect(again.chats.first.isPinned, true);
+    again.dispose();
+    await tester.longPress(find.text('Tara'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unpin Tara'));
+    await tester.pumpAndSettle();
+    expect(order(), ['Ben Roy', 'Tara']);
+    await end(tester, store);
+  });
+
   testWidgets('a hidden chat leaves no trace until the list is pulled, held and unlocked', (tester) async {
     final (phone, store) = await launch(
       tester,
@@ -81,6 +106,8 @@ void main() {
     tester.state<NavigatorState>(find.byType(Navigator)).push(MaterialPageRoute<void>(builder: (_) => InfoPage(store, tara)));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Hide this chat'), 300, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(find.text('Hide this chat'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Hide this chat'));
     await tester.pumpAndSettle();
     expect(tara.isHidden, isFalse);

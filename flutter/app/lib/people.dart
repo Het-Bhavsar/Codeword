@@ -518,6 +518,12 @@ class _InfoPageState extends State<InfoPage> {
               null,
               [
                 SwitchListTile(
+                  secondary: const Icon(Icons.push_pin_outlined),
+                  title: const Text('Pin to the top'),
+                  value: chat.isPinned,
+                  onChanged: (on) => store.setPinned(chat, on),
+                ),
+                SwitchListTile(
                   secondary: const Icon(Icons.visibility_off_outlined),
                   title: const Text('Hide this chat'),
                   value: chat.isHidden,

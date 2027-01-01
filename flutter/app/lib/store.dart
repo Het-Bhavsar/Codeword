@@ -127,6 +127,9 @@ class Chat {
   /// Shown only in the hidden list, and nowhere else.
   bool isHidden = false;
 
+  /// Stays at the top of the list.
+  bool isPinned = false;
+
   /// New messages also go to this person's own AI tool.
   bool isShared = false;
 
@@ -141,6 +144,7 @@ class Chat {
     'unread': unread,
     'vanish': ?vanish?.inSeconds,
     if (isHidden) 'hidden': true,
+    if (isPinned) 'pinned': true,
     if (isShared) 'shared': true,
     'messages': [for (final m in messages) m.toJson()],
   };
@@ -150,6 +154,7 @@ class Chat {
       ..unread = j['unread'] as int
       ..vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int)
       ..isHidden = j['hidden'] == true
+      ..isPinned = j['pinned'] == true
       ..isShared = j['shared'] == true;
     c.messages.addAll([for (final m in j['messages'] as List) Msg.from_(m as Map<String, dynamic>)]);
     return c;
@@ -548,6 +553,11 @@ class ChatStore extends ChangeNotifier {
     await _share({'chat': c.key, 'hidden': on});
   });
 
+  Future<void> setPinned(Chat c, bool on) => _do(() async {
+    c.isPinned = on;
+    await _share({'chat': c.key, 'pinned': on});
+  });
+
   void showHidden(bool on) {
     if (isShowingHidden == on) return;
     isShowingHidden = on;
@@ -569,7 +579,7 @@ class ChatStore extends ChangeNotifier {
     return _chats.values
         .where((c) => c.isHidden == hidden && (c.isGroup ? groups.containsKey(c.group) : contacts.containsKey(c.contact)))
         .toList()
-      ..sort((a, b) => when(b).compareTo(when(a)));
+      ..sort((a, b) => a.isPinned != b.isPinned ? (a.isPinned ? -1 : 1) : when(b).compareTo(when(a)));
   }
 
   Chat chatWith({int? contact, String? group}) {
@@ -676,6 +686,7 @@ class ChatStore extends ChangeNotifier {
     if (key == null) return;
     final c = key.startsWith('g') ? chatWith(group: key.substring(1)) : chatWith(contact: int.parse(key.substring(1)));
     if (j.containsKey('hidden')) c.isHidden = j['hidden'] == true;
+    if (j.containsKey('pinned')) c.isPinned = j['pinned'] == true;
     if (j.containsKey('vanish')) c.vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int);
     if (j['seen'] case final String id) _seenElsewhere(c, c.find(id));
   }

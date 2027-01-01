@@ -497,6 +497,23 @@ class _ChatRow extends StatelessWidget {
     final face = GlobalObjectKey((store, chat.key));
     return Press(
       onTap: () => openChat(context, store, chat, placeOf(face.currentContext!)),
+      onLongPress: () {
+        HapticFeedback.mediumImpact();
+        showModalBottomSheet<void>(
+          context: context,
+          builder: (sheet) => SafeArea(
+            minimum: const EdgeInsets.symmetric(vertical: 12),
+            child: ListTile(
+              leading: Icon(chat.isPinned ? Icons.push_pin : Icons.push_pin_outlined),
+              title: Text(chat.isPinned ? 'Unpin $title' : 'Pin $title to the top'),
+              onTap: () {
+                Navigator.pop(sheet);
+                store.setPinned(chat, !chat.isPinned);
+              },
+            ),
+          ),
+        );
+      },
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         child: Row(
@@ -528,6 +545,7 @@ class _ChatRow extends StatelessWidget {
                         ),
                       ),
                       if (!chat.isGroup && store.isNearby(chat.contact!)) const Icon(Icons.bluetooth, size: 18, semanticLabel: 'In range'),
+                      if (chat.isPinned) Icon(Icons.push_pin, size: 17, color: l.faint, semanticLabel: 'Pinned'),
                     ],
                   ),
                   Row(
