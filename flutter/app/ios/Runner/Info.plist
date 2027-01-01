@@ -76,8 +76,8 @@
 		<string>bluetooth-peripheral</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Takes photos that you send in a chat.</string>
+	<string>Takes photos for a chat or your profile.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Lets you pick photos to send in a chat.</string>
+	<string>Lets you pick photos for a chat or your profile.</string>
 </dict>
 </plist>
