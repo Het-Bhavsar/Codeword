@@ -1,8 +1,12 @@
 # Builds the iPhone test app on a cloud Mac. It uses no Apple account and no
 # secrets: the result is unsigned, and is signed later by whoever installs it.
-# A private repository pays for Mac minutes, so this runs only when asked.
+# A private repository pays for Mac minutes, so this runs only when asked:
+# by hand, or by pushing to the branch `iphone-build`.
 name: iPhone test app
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [iphone-build]
 permissions:
   contents: read
 jobs:
