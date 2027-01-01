@@ -666,6 +666,28 @@ fn a_lost_phone_comes_back_with_its_contacts_and_groups_and_the_old_one_is_cut_o
 }
 
 #[test]
+fn recovery_works_over_the_internet_alone() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.start_relay();
+    let words = air.new_recovery(0);
+    for p in &mut air.phones {
+        p.online = true;
+    }
+    air.wait(300);
+    let backup = air.phones[0].backup.clone();
+    assert!(air.recover(0, &words, &backup));
+    let relay = air.relay.clone().unwrap();
+    air.cmd(0, json!({"cmd": "set_relay", "url": relay}));
+    air.wait(120);
+    assert!(air.has_event(1, "restored"));
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "new phone"}));
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "welcome back"}));
+    air.wait(120);
+    assert!(air.texts(1).contains(&"new phone".into()) && air.texts(0).contains(&"welcome back".into()));
+}
+
+#[test]
 fn recovery_works_twice_and_when_both_people_lose_their_phones() {
     let mut air = Air::new(&["Asha", "Ben"]);
     air.befriend(0, 1);

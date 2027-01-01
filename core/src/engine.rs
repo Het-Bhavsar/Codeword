@@ -1376,8 +1376,11 @@ impl Engine {
 
     /// Where messages for this phone arrive on these days, day by day.
     pub fn mailboxes(&self, days: std::ops::RangeInclusive<u64>) -> Vec<[u8; 16]> {
-        let keys = || self.contacts.values().flat_map(|c| &c.epochs);
-        days.flat_map(|d| keys().map(move |e| mailbox(&e.keys.recv, d))).collect()
+        let now = self.contacts.values().flat_map(|c| &c.epochs).map(|e| e.keys.recv);
+        // Where contacts write first after they restored their backup.
+        let spare = self.contacts.values().flat_map(|c| &c.given).map(|s| PairKeys::from_spare(s, false).recv);
+        let keys: Vec<Key> = now.chain(spare).collect();
+        days.flat_map(|d| keys.iter().map(move |k| mailbox(k, d))).collect()
     }
 
     fn internet_work(&mut self, now: u64, reach: Reach) -> Vec<Net> {

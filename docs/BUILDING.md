@@ -17,6 +17,9 @@ For people who want to read, build or check the code. The engine has run only on
 
     ./run-on-mac.sh                                         # runs the app from a Mac
     cargo test                                              # all tests
+    # One person's whole way through the app, with the real engine and servers:
+    cargo build --release -p mesh-node -p mesh-relay -p codeword-directory
+    (cd flutter/app && flutter test test/journey_test.dart)
     cargo run --release -p mesh-sim --example compare       # compares relay methods
     cargo run -p mesh-relay -- 127.0.0.1:8787               # starts a relay
 

@@ -269,7 +269,7 @@ class FakePhone extends Phone {
       case 'name_decline':
         asked.removeWhere((a) => a['id'] == c['id']);
       case 'invite':
-        return {'card': 'MYCODE' * 42};
+        return {'card': 'mesh1:${'MYCODE' * 38}'};
       case 'devices':
         return devices;
       case 'link_device':

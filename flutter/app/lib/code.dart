@@ -13,9 +13,9 @@ import 'people.dart';
 import 'phone.dart';
 import 'store.dart';
 
-/// A code carries a post-quantum key, which is too much for one picture that a
-/// phone can read. So it is shown as a few simple ones, over and over.
-const _piece = 180;
+/// Codes are about 230 characters, and fit one picture. A longer one is shown
+/// as a few simple pictures, over and over.
+const _piece = 300;
 
 List<String> cutCode(String code) {
   final n = (code.length / _piece).ceil();
@@ -29,11 +29,11 @@ class CodeCatcher {
   int of = 0;
   final _got = <int, String>{};
   int get have => _got.length;
-  String get note => have == 0 ? 'It flickers. That is how a big key fits.' : 'Hold still. $have of $of';
+  String get note => have == 0 ? 'Hold your phone steady, a hand away.' : 'Hold still. $have of $of';
 
   /// The whole code once it is complete.
   String? add(String seen) {
-    final m = RegExp(r'^MC1/([a-z0-9]{1,8})/(\d{1,2})/(\d{1,2})/([\w-]+)$').firstMatch(seen);
+    final m = RegExp(r'^MC1/([a-z0-9]{1,8})/(\d{1,2})/(\d{1,2})/([\w:-]+)$').firstMatch(seen);
     if (m == null) return null;
     final i = int.parse(m[2]!), n = int.parse(m[3]!);
     if (i >= n) return null;
@@ -50,7 +50,7 @@ class CodeCatcher {
 }
 
 /// Finds the code in a pasted message, whatever was written around it.
-String findCode(String text) => RegExp(r'[\w-]{400,}').firstMatch(text)?[0] ?? text.trim();
+String findCode(String text) => RegExp(r'mesh1:[\w-]{100,}').firstMatch(text)?[0] ?? text.trim();
 
 class MovingCode extends StatefulWidget {
   const MovingCode(this.code, {super.key, this.size = 262});

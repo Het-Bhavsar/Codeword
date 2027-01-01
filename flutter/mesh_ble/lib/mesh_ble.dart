@@ -518,8 +518,8 @@ class MeshBle {
       backlog();
     };
     out.onCancel = () async {
-      await unlocks?.cancel();
-      await live?.cancel();
+      // Both at once: a late cancel would silence whoever listens next.
+      await Future.wait([?live?.cancel(), ?unlocks?.cancel()]);
     };
     return out.stream;
   }

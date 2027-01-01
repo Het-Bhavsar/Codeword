@@ -46,7 +46,7 @@ void tapLink(WidgetTester tester, String link) {
 void main() {
   final r = Random(1);
   const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-  final code = [for (var i = 0; i < 2347; i++) letters[r.nextInt(64)]].join();
+  final code = 'mesh1:${[for (var i = 0; i < 2347; i++) letters[r.nextInt(64)]].join()}';
 
   test('a whole code comes back from noisy pictures in any order', () {
     final parts = cutCode(code)..shuffle(r);
@@ -69,6 +69,10 @@ void main() {
     expect(c.have, 1);
     expect(readCode((grey: Int8List(640 * 640), side: 640)), null);
     expect(findCode('Add me. Copy this:\n\n$code\nthanks'), code);
+    // As long as the engine makes them.
+    final real = code.substring(0, 232);
+    expect(findCode('Add me: $real thanks'), real);
+    expect(CodeCatcher().add(cutCode(real).single), real);
   });
 
   test('a camera picture is cut to its middle', () {

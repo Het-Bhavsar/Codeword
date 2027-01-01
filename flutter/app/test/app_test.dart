@@ -251,6 +251,8 @@ void main() {
     final row = find.text('Tell me when the app is closed');
     await tester.scrollUntilVisible(row, 200, scrollable: find.byType(Scrollable).first);
     expect(find.textContaining('not from whom'), findsOneWidget);
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     await tester.tap(row);
     await tester.pumpAndSettle();
     expect(p.wakes, false);
@@ -512,6 +514,8 @@ void main() {
     final (p, s) = await launch(tester);
     Future<void> paste(String code) async {
       await tester.tap(find.byTooltip('Add someone'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('They’re far away'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('They’re far away'));
       await tester.pumpAndSettle();
