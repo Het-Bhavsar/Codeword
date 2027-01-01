@@ -1,24 +1,78 @@
-# Messenger engine
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/logo-on-dark.png">
+    <img src="docs/media/logo-on-light.png" alt="Codeword" width="430">
+  </picture>
+</p>
 
-The core of a private messenger for iOS and Android, our own Bluetooth library for Flutter, and a bare test app. The
-engine has run only on simulated phones, the Bluetooth code has never run on a phone, and nobody outside has reviewed its security. Do not rely on it for real secrets.
+<p align="center"><b>Private chats with the people you love. With or without internet.</b></p>
 
-| Folder | What it is |
-|---|---|
-| `core` | Encryption, contacts, groups, Bluetooth mesh routing, files, PIN vault, threat scanner, Nostr and satellite adapters |
-| `relay` | A small mailbox server for the internet path. It sees only encrypted packets |
-| `sim` | Simulated phones and the tests |
-| `node` | The engine as Kotlin and Swift call it: link handling, storage, commands, with a simulated faulty radio |
-| `flutter/mesh_ble` | The Flutter Bluetooth library and test app. Start with its README |
-| `flutter/checks` | Compiles the phone code and runs both bridges on Linux |
-| `nostr-check` | Tests the Nostr adapter against independent Nostr software |
+<p align="center">
+  <img src="docs/media/how-it-travels.gif" alt="Most chat apps send your message through their server. Codeword goes straight to a friend who is near you." width="270">
+  &nbsp;&nbsp;
+  <img src="docs/media/first-minute.gif" alt="The first minute in Codeword: a PIN, a recovery key, and a chat" width="270">
+</p>
 
-    cargo test                                              # all tests
-    cargo run --release -p mesh-sim --example compare       # compares relay methods
-    cargo run -p mesh-relay -- 127.0.0.1:8787               # starts a relay
+## Why I'm making this
 
-Cryptography: vodozemac (Double Ratchet) inside an outer envelope of X25519 and ML-KEM-1024 (libcrux), HKDF and HMAC
-with SHA-512, and ChaCha20-Poly1305. Bluetooth links use Noise NN. The envelope and the way these parts are combined are
-this project's own design and need an outside audit.
+Technology is becoming part of everything we do, and now AI is too. I don't mind that. But some conversations are meant to stay off the track. When I talk to my family or my friends, I don't want a company in the middle, and I don't want an AI reading along.
 
-Licence: Apache-2.0.
+So I want a safer way for us to reach the people we love. That's Codeword.
+
+It's fully open source, because you shouldn't have to take my word for any of this. Anyone can look inside, and anyone can build their own.
+
+## What it does
+
+<p align="center">
+  <img src="docs/media/chats.png" alt="Home screen, with the people near you floating on top" width="200">
+  <img src="docs/media/chat.png" alt="A chat" width="200">
+  <img src="docs/media/voice.png" alt="Voice notes, also as text" width="200">
+  <img src="docs/media/offline.png" alt="Home screen without internet" width="200">
+</p>
+
+- **Works without internet.** If your friend is close, your text goes from your phone to theirs over Bluetooth. Other phones with Codeword can pass it along, but they can't read it.
+- **Works with internet too.** Then you can also send photos, files and voice notes, as far away as you like.
+- **No phone number, no email.** You pick a name and start.
+- **No AI in your chats.** If you want to connect your own AI tool, you can. You choose the chats, and the other person gets told.
+- **Groups, replies, reactions and disappearing messages.**
+- **Your picture and bio** are seen only by people you added.
+
+<p align="center">
+  <img src="docs/media/info.png" alt="Checking that you are talking to the right person" width="200">
+  <img src="docs/media/hidden.png" alt="Hidden chats" width="200">
+  <img src="docs/media/devices.png" alt="Your other devices" width="200">
+  <img src="docs/media/sos.png" alt="Calling for help nearby" width="200">
+</p>
+
+- **Locked with your PIN,** and your face or finger if you want. There's a second PIN that opens an empty app, in case someone forces you.
+- **Hidden chats** that nobody sees over your shoulder.
+- **Warnings about fake links and bad files.** The check happens on your phone, and nobody is told.
+- **Use it on more than one device.** You can remove any of them at any time.
+- **A recovery key** of 24 words, so a lost phone isn't a lost account.
+- **Call for help nearby,** even with no network. This one is public on purpose, so anyone close can come.
+- **Voice notes as text,** made on your phone. It's off until you turn it on.
+
+## About quantum computers
+
+One day, very strong computers may be able to open the locks we use today. Someone could even save your messages now and open them later.
+
+So I didn't want to wait. Codeword puts a second lock around your private messages, made for exactly that day. It's called ML-KEM-1024, and 1024 is the strongest level it comes in.
+
+It isn't everywhere yet. When you add someone, the first hello still uses today's normal locks, and the second lock starts once both phones have answered each other. I want to fix that too.
+
+## Where it stands today
+
+I want to be straight with you:
+
+- This is an early test version. It passes its tests on pretend phones, but it hasn't been proven on real ones yet.
+- No outside expert has checked the security. Please don't trust it with something that could hurt you.
+- No app can make you invisible. Someone near you can notice that your phone uses Bluetooth, and the server that passes on internet messages can see internet addresses and times. It can't see what you write.
+- The pictures here come from the app, with made-up people.
+
+## Try it or help
+
+If you know how to build apps, start with [how it's built](docs/BUILDING.md). If you find a security problem, please tell me privately with **Report a vulnerability** under the Security tab, so it can be fixed before others use it.
+
+If you just like the idea, tell a friend.
+
+Codeword is free to use, change and share under the [Apache 2.0 licence](LICENSE).
