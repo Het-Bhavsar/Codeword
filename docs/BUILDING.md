@@ -20,6 +20,15 @@ For people who want to read, build or check the code. The engine has run only on
     cargo run --release -p mesh-sim --example compare       # compares relay methods
     cargo run -p mesh-relay -- 127.0.0.1:8787               # starts a relay
 
+## Telling a closed iPhone about a message
+
+iOS lets no app keep a connection open once it is closed, so the relay can ask Apple to show a notice. Everyone gets the same
+one: "New message". Apple learns that a phone got something, and when. The relay learns which mailboxes belong to one phone, and
+which packets hold something a person wrote. Anyone can switch this off in Settings. On Android the app keeps running and needs none of it.
+
+To run your own relay with this, set `APNS_KEY` (what is in the .p8 file), `APNS_KEY_ID`, `APNS_TEAM` and `APNS_APP` (the app's
+bundle ID). The workflow `testflight.yml` signs the app and sends it to TestFlight; its first lines name the secrets it needs.
+
 Cryptography: vodozemac (Double Ratchet) inside an outer envelope of X25519 and ML-KEM-1024 (libcrux), HKDF and HMAC
 with SHA-512, and ChaCha20-Poly1305. Bluetooth links use Noise NN. The envelope and the way these parts are combined are
 this project's own design and need an outside audit.

@@ -128,7 +128,7 @@ impl World {
         let mut events = vec![];
         let mut out = vec![];
         match job {
-            Net::Post { id, mailbox, raw } => {
+            Net::Post { id, mailbox, raw, .. } => {
                 if ureq::put(format!("{url}/m/{}", hex(&mailbox))).send(&raw[..]).is_ok() {
                     e.on_posted(id);
                 }

@@ -1,1 +1,3 @@
 #include "Generated.xcconfig"
+// Notices from Apple. Only paid developer accounts can sign this, so debug builds go without.
+CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements

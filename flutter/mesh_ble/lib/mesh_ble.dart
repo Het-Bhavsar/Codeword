@@ -80,7 +80,11 @@ class MeshStatus {
     this.name = '',
     this.isLinked = false,
     this.isTorOn = false,
+    this.isWoken = false,
   });
+
+  /// Whether the relay can tell this phone of messages while the app is closed.
+  final bool isWoken;
 
   /// Whether the relay is only asked through Tor.
   final bool isTorOn;
@@ -768,6 +772,12 @@ class MeshBle {
   /// Whether this is the PIN in use. Throws `WrongPin` or `Wait`, as [unlock] does.
   Future<void> checkPin(String pin) => _command({'cmd': 'check_pin', 'pin': pin});
 
+  /// Whether Apple may wake this phone when a message comes over the internet.
+  /// Null on Android, where the app keeps running by itself.
+  Future<bool?> wakes() => _invoke<bool>('wakes');
+
+  Future<void> setWakes(bool on) => _invoke<void>('setWakes', on);
+
   /// Null if the phone has no strong face or fingerprint check set up.
   Future<MeshBiometrics?> biometrics() async {
     final r = await _invoke<List<Object?>>('biometrics');
@@ -832,6 +842,7 @@ class MeshBle {
       name: r['name'] as String? ?? '',
       isLinked: r['linked'] == true,
       isTorOn: r['tor'] == true,
+      isWoken: r['woken'] == true,
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

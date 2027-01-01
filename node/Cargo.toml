@@ -25,3 +25,9 @@ mesh-relay = { path = "../relay" }
 codeword-directory = { path = "../directory" }
 tiny_http = "0.12"
 ureq = "3"
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+tokio = { version = "1", features = ["net", "rt"] }

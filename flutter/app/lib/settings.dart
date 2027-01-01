@@ -275,6 +275,18 @@ class SettingsPage extends StatelessWidget {
             subtitle: Text(st?.relay ?? 'Not set. Photos and files need one.'),
             onTap: () => _relay(context),
           ),
+          if (store.wakes case final on?)
+            SwitchListTile(
+              secondary: const Icon(Icons.notifications_outlined),
+              title: const Text('Tell me when the app is closed'),
+              subtitle: Text(
+                on && !(st?.isWoken ?? false)
+                    ? 'Your relay can’t do this yet, or there is no internet'
+                    : 'Apple shows “New message”. It learns when, but not from whom or what.',
+              ),
+              value: on,
+              onChanged: store.setWakes,
+            ),
           // iPhones have no Tor app that offers a way in for others.
           if (!hasTor)
             const ListTile(

@@ -94,6 +94,10 @@ public class MeshBlePlugin: NSObject, FlutterPlugin, FlutterStreamHandler, UIDoc
       pick(UIDocumentPickerViewController(forExporting: [core.backup], asCopy: true), exports: true, result)
     case "pickBackup":
       pick(UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true), exports: false, result)
+    case "wakes": result(core.wakes)
+    case "setWakes":
+      core.wakes = call.arguments as? Bool ?? true
+      result(nil)
     case "log": core.readLog { result($0) }
     default: result(FlutterMethodNotImplemented)
     }

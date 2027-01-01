@@ -1,0 +1,56 @@
+# Signs the iPhone app and sends it to TestFlight, for testing on real phones.
+# Runs only by hand. It does not submit anything to the App Store.
+# Needs these repository secrets: ASC_KEY (what is in the .p8 file), ASC_KEY_ID,
+# ASC_ISSUER and APPLE_TEAM.
+name: TestFlight
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  send:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      FLUTTER_ZIP: flutter_macos_arm64_3.50.4-stable.zip
+      FLUTTER_SHA256: 1a2b7f8d79929ac65234d9e779f88be6f7ef94b1244abd694637c371ed72f8ed
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flutter
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$FLUTTER_ZIP"
+          echo "$FLUTTER_SHA256  $FLUTTER_ZIP" | shasum -a 256 -c -
+          unzip -q "$FLUTTER_ZIP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          flutter/mesh_ble/build-rust.sh ios
+          cd flutter/app
+          flutter config --no-analytics
+          flutter build ios --release --no-codesign --build-number "$GITHUB_RUN_NUMBER"
+      # Only this step sees the key.
+      - name: Sign and send
+        working-directory: flutter/app/ios
+        env:
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.ASC_ISSUER }}
+          APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
+        run: |
+          key="$RUNNER_TEMP/key.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$ASC_KEY" > "$key")
+          login=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER")
+          xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -destination generic/platform=iOS \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" DEVELOPMENT_TEAM="$APPLE_TEAM" CODE_SIGN_STYLE=Automatic "${login[@]}" archive -quiet
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM</string>
+            <key>testFlightInternalTestingOnly</key><true/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
+            -exportPath "$RUNNER_TEMP/out" "${login[@]}"

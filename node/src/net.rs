@@ -36,13 +36,97 @@ impl Wait {
         Self { phone, request: None, asked_at: 0, since: 0, mailboxes: vec![], ids: vec![], fails: 0, not_before: 0 }
     }
 
+    /// Asks anew at the next chance.
+    pub(crate) fn give_up(&mut self) {
+        (self.request, self.fails, self.not_before) = (None, 0, 0);
+    }
+
     /// Forgets the one that is out. Its answer is still read if it comes.
     pub(crate) fn stop(&mut self) {
         self.request = None;
     }
 }
 
+/// Days ahead for which the relay may wake this phone, if nobody opens the app.
+const PUSH_DAYS: u64 = 14;
+
+/// What the relay needs to wake this phone through Apple. The phone gives the
+/// token anew at each start, so nothing of this is stored.
+#[derive(Default)]
+pub(crate) struct Push {
+    /// None until the phone says.
+    token: Option<Vec<u8>>,
+    /// Whether the person wants to be woken.
+    on: bool,
+    /// What the relay was last told. None if it may not have heard.
+    told: Option<Vec<[u8; 16]>>,
+    asked: Option<(u64, Vec<[u8; 16]>)>,
+    not_before: u64,
+    works: bool,
+}
+
+impl Push {
+    /// Whether the relay wakes this phone for what comes over the internet.
+    pub(crate) fn works(&self) -> bool {
+        self.works
+    }
+
+    /// For a relay that does not know this phone yet.
+    pub(crate) fn forget(&mut self) {
+        *self = Self { token: self.token.take(), on: self.on, ..Self::default() };
+    }
+
+    pub(crate) fn set(&mut self, token: Option<Vec<u8>>, on: bool) {
+        if (&self.token, self.on) != (&token, on) {
+            *self = Self { token, on, ..Self::default() };
+        }
+    }
+}
+
 impl Node {
+    /// Tells the relay which mailboxes to watch for this phone, whenever
+    /// that changes.
+    pub(crate) fn ask_for_waking(&mut self, now: u64) -> Option<Action> {
+        if self.push.token.is_none() || now < self.push.not_before {
+            return None;
+        }
+        let today = now / 86400;
+        let days = today.saturating_sub(1)..=today + PUSH_DAYS;
+        let mut all = if self.push.on { self.engine.mailboxes(days) } else { vec![] };
+        // With very many contacts, fewer days ahead.
+        all.truncate(MAX_NAMES);
+        if self.push.told.as_ref() == Some(&all) {
+            return None;
+        }
+        self.tell_waking(all, now)
+    }
+
+    /// Before everything is deleted here.
+    pub(crate) fn stop_waking(&mut self, now: u64) -> Option<Action> {
+        self.tell_waking(vec![], now)
+    }
+
+    fn tell_waking(&mut self, mailboxes: Vec<[u8; 16]>, now: u64) -> Option<Action> {
+        let (relay, token) = (self.state.relay.as_ref()?, self.push.token.as_ref()?);
+        let id = self.next_request;
+        self.next_request += 1;
+        let body = [&[token.len() as u8][..], token, &mailboxes.concat()].concat();
+        let a = Action::Http { id, method: "POST", url: format!("{relay}/p"), body, tor: self.state.tor };
+        self.requests.insert(id, Job::Push);
+        // If no answer comes, the next try is after this.
+        (self.push.told, self.push.asked, self.push.not_before) = (None, Some((id, mailboxes)), now + DEAD_SECS);
+        Some(a)
+    }
+
+    fn on_waking(&mut self, id: u64, ok: bool, now: u64) {
+        let p = &mut self.push;
+        let Some((_, told)) = p.asked.take_if(|a| a.0 == id) else { return };
+        // No network, or a relay that cannot do it. Asks again later.
+        p.not_before = if ok { 0 } else { now + 15 * 60 };
+        p.works = ok && !told.is_empty();
+        p.told = ok.then_some(told);
+    }
+
     /// Takes the questions about mailboxes and receipts out of `jobs`, and
     /// asks them in one request that the relay holds, unless one is already out.
     pub(crate) fn wait_for_news(&mut self, jobs: &mut Vec<Net>, now: u64) -> Option<Action> {
@@ -189,7 +273,7 @@ impl Node {
     pub(crate) fn request(&mut self, job: Net) -> Option<Action> {
         let relay = self.state.relay.as_ref()?;
         let (method, path, body) = match &job {
-            Net::Post { mailbox, raw, .. } => ("PUT", format!("m/{}", hex(mailbox)), raw.clone()),
+            Net::Post { mailbox, raw, alert, .. } => ("PUT", format!("m/{}{}", hex(mailbox), if *alert { "?alert" } else { "" }), raw.clone()),
             Net::Fetch { mailboxes } => ("POST", "m".into(), mailboxes.concat()),
             Net::Check { id } => ("GET", format!("r/{}", hex(id)), vec![]),
             Net::Release { token } => ("POST", "r".into(), token.to_vec()),
@@ -211,6 +295,10 @@ impl Node {
             Some(Job::Name(j)) => return self.on_directory(j, body, now),
             Some(Job::Wait) => return self.on_news(id, body, now),
             Some(Job::Done) => return vec![],
+            Some(Job::Push) => {
+                self.on_waking(id, body.is_some(), now);
+                return vec![];
+            }
             Some(Job::File { id, is_upload }) => return self.on_file(id, is_upload, body, now),
             None => return vec![],
         };

@@ -12,6 +12,12 @@
 //! POST /u/{id}        where to put a file of this size(4), for this many phones(1)
 //! GET  /l/{id}        where to fetch it
 //! POST /d             these files arrived
+//! POST /p             wake this phone when something comes: length(1) token,
+//!                     then its mailboxes. None at all to stop. 404 if this
+//!                     relay cannot wake phones
+//!
+//! PUT /m/{mailbox}?alert is for a packet that a person should hear about.
+//! Without it, closed phones are left alone.
 //!
 //! Files go to a bucket, with addresses that work for an hour. Without a
 //! bucket they come here: PUT /f/{id}?for=2 and GET /f/{id}.
@@ -21,6 +27,7 @@
 //! length(2) data, and tokens as 0(2) token(16).
 
 pub mod bucket;
+pub mod push;
 mod store;
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -136,11 +143,13 @@ pub struct Options {
     pub budget: Budget,
     pub hold: Duration,
     pub bucket: Option<Bucket>,
+    /// For waking closed phones.
+    pub apple: Option<Arc<push::Apple>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None }
+        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, apple: None }
     }
 }
 
@@ -217,7 +226,7 @@ impl<C: Fn() -> u64> Relay<C> {
         let (method, url) = (req.method().clone(), req.uri().clone());
         let upload = req.headers().get("content-length").and_then(|n| n.to_str().ok()?.parse::<usize>().ok());
         let is_file = url.path().starts_with("/f/");
-        let limit = if is_file { MAX_SEALED } else { SIZES[SIZES.len() - 1].max(18 + 16 * MAX_WAIT_NAMES) };
+        let limit = if is_file { MAX_SEALED } else { SIZES[SIZES.len() - 1].max(101 + 16 * MAX_WAIT_NAMES) };
         // Chunked uploads hide their size from the limits.
         if method == Method::PUT && upload.is_none_or(|n| n > limit) {
             return None;
@@ -236,7 +245,32 @@ impl<C: Fn() -> u64> Relay<C> {
         let stored = |ok| Some((if ok { 200 } else { 403 }, vec![]));
         match (&method, kind) {
             (_, "") => Some((200, b"Codeword relay. It cannot read what it carries.".to_vec())),
-            (&Method::PUT, "m") => stored(s.put(unhex(name)?, body.to_vec(), now)),
+            (&Method::PUT, "m") => {
+                let mailbox = unhex(name)?;
+                let is_new = !s.knows(&body);
+                let ok = s.put(mailbox, body.to_vec(), now);
+                if ok && is_new && url.query() == Some("alert") && let Some(a) = &self.options.apple {
+                    for token in s.to_wake(&mailbox, now) {
+                        self.options.budget.count(push::COST);
+                        let (a, store) = (a.clone(), self.store.clone());
+                        tokio::spawn(async move {
+                            match a.send(&token, now).await {
+                                push::Sent::Yes => {}
+                                push::Sent::Gone => drop(store.lock().unwrap().push(&token, &[], now)),
+                                push::Sent::Failed(code) => eprintln!("Apple did not take a notice: {code}"),
+                            }
+                        });
+                    }
+                }
+                stored(ok)
+            }
+            (&Method::POST, "p") => {
+                let (token, names) = store::read_push(&body)?;
+                if self.options.apple.is_none() {
+                    return Some((404, vec![]));
+                }
+                stored(names.len() <= MAX_WAIT_NAMES && s.push(token, names, now))
+            }
             (&Method::GET, "m") => Some((200, framed(s.list(&unhex(name)?)))),
             (&Method::POST, "m") if body.len() % 16 == 0 && body.len() <= 16 * MAX_ASK => {
                 Some((200, framed(names(&body).iter().flat_map(|m| s.list(m)).collect())))

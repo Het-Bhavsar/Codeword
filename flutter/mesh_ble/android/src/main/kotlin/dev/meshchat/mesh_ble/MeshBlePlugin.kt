@@ -96,6 +96,8 @@ class MeshBlePlugin :
                 core.deleteFile((call.arguments as Number).toLong())
                 result.success(null)
             }
+            // The app keeps running here, so nobody has to wake it.
+            "wakes" -> result.success(null)
             "biometrics" -> result.success(
                 if (Biometric.available(context)) listOf("", core.biometricFile.exists()) else null
             )

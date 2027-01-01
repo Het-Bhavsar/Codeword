@@ -48,7 +48,8 @@ impl Node {
     pub fn command_with(&mut self, c: &Value, file: &[u8], now: u64) -> Vec<Action> {
         let cmd = c["cmd"].as_str().unwrap_or_default();
         if cmd == "wipe" {
-            return vec![Action::Wipe, Action::Reply(json!({"ok": {}}))];
+            let stop = self.stop_waking(now);
+            return stop.into_iter().chain([Action::Wipe, Action::Reply(json!({"ok": {}}))]).collect();
         }
         let reply = |r: Result<Value, String>| {
             Action::Reply(match r {
@@ -59,6 +60,22 @@ impl Node {
         if let Some(r) = self.lock_command(cmd, c, now) {
             let mut actions = self.save(now);
             actions.push(reply(r));
+            return actions;
+        }
+        if cmd == "push" {
+            // From the phone itself, also while locked.
+            let t = c["token"].as_str().unwrap_or_default();
+            let token: Option<Vec<u8>> = (0..t.len()).step_by(2).map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok()).collect();
+            self.push.set(token.filter(|t| (16..=100).contains(&t.len())), c["on"] == true);
+            let mut actions = if self.online { self.exchange(now) } else { vec![] };
+            actions.push(reply(Ok(json!({}))));
+            return actions;
+        }
+        if cmd == "woken" {
+            // The phone was asleep, so the request that waits may be long dead.
+            self.wait.give_up();
+            let mut actions = if self.online { self.exchange(now) } else { vec![] };
+            actions.push(reply(Ok(json!({}))));
             return actions;
         }
         if let Some((v, out)) = self.help_command(cmd, c, now) {
@@ -240,6 +257,8 @@ impl Node {
                 "wait_secs": self.state.try_again_at.saturating_sub(now),
                 "relay": self.state.relay,
                 "tor": self.state.tor,
+                // Whether the relay wakes this phone through Apple.
+                "woken": self.push.works(),
                 "online": self.online,
                 "name": self.engine.name(),
                 "nearby": self.engine.nearby(),
@@ -415,6 +434,7 @@ impl Node {
                     return Err("BadAddress".into());
                 }
                 self.state.relay = (!url.is_empty()).then(|| url.into());
+                self.push.forget();
                 json!({})
             }
             "set_tor" => {

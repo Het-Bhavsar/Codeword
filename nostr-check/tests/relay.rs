@@ -56,14 +56,14 @@ async fn a_chat_and_its_receipt_cross_a_real_nostr_relay() {
 
         let mut sent = vec![];
         for n in a.tick(t, Reach::Internet).1 {
-            if let Net::Post { id, mailbox, raw } = n {
+            if let Net::Post { id, mailbox, raw, .. } = n {
                 assert!(!post(&mailbox, &raw, t).contains("Asha"));
                 talk(&url, &[post(&mailbox, &raw, t)]);
                 sent.push(id);
             }
         }
         let boxes: Vec<_> =
-            b.tick(t, Reach::Internet).1.into_iter().filter_map(|n| if let Net::Fetch { mailbox } = n { Some(mailbox) } else { None }).collect();
+            b.tick(t, Reach::Internet).1.into_iter().filter_map(|n| if let Net::Fetch { mailboxes } = n { Some(mailboxes) } else { None }).flatten().collect();
         let mut texts = vec![];
         for i in talk(&url, &[subscribe("x", &boxes, &[])]) {
             let Incoming::Packet(raw) = i else { continue };

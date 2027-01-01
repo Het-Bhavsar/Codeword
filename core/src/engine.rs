@@ -187,7 +187,8 @@ pub enum Reach {
 /// Internet work for the app to do, ideally each on its own Tor circuit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Net {
-    Post { id: PacketId, mailbox: [u8; 16], raw: Vec<u8> },
+    /// `alert` if a person should hear about it even with the app closed.
+    Post { id: PacketId, mailbox: [u8; 16], raw: Vec<u8>, alert: bool },
     Fetch { mailboxes: Vec<[u8; 16]> },
     /// Asks whether a posted packet was released; answer with `on_token`.
     Check { id: PacketId },
@@ -332,8 +333,24 @@ struct Pending {
     raw: Vec<u8>,
     post_at: u64,
     posted: bool,
-    /// Automatic messages do not show as delivered.
-    silent: bool,
+    weight: Weight,
+}
+
+/// The first two were once `false` and `true`, and are still stored the same.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Weight {
+    /// Wakes the other phone.
+    Loud,
+    /// Automatic. These do not show as delivered.
+    Silent,
+    /// Shows as delivered, but is no reason to wake a phone.
+    Soft,
+}
+
+impl Pending {
+    fn silent(&self) -> bool {
+        self.weight == Weight::Silent
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -773,11 +790,12 @@ impl Engine {
         let (token, raw) = build(c.send_keys(), kind, &sealed, now).ok_or(Error::TooLong)?;
         let near = now < c.last_near + NEAR_SECS;
         let post_at = if near { now + INTERNET_DELAY_SECS } else { now };
-        let silent = !matches!(
-            l.body,
-            Body::Text { .. } | Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. } | Body::File { .. } | Body::Profile { .. }
-        );
-        let pending = Pending { contact, msg: l.id, raw: raw.clone(), post_at, posted: false, silent };
+        let weight = match l.body {
+            Body::Text { .. } | Body::File { .. } => Weight::Loud,
+            Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. } | Body::Profile { .. } => Weight::Soft,
+            _ => Weight::Silent,
+        };
+        let pending = Pending { contact, msg: l.id, raw: raw.clone(), post_at, posted: false, weight };
         self.outbox.insert(id_of(&token), pending);
         if let Some(f) = file {
             self.after_upload.insert(id_of(&token), f);
@@ -1147,7 +1165,7 @@ impl Engine {
         // The new phone cannot read what was sealed for the old one.
         let mut events = vec![Event::Restored { contact }];
         self.outbox.retain(|_, o| {
-            if o.contact == contact && !o.silent {
+            if o.contact == contact && !o.silent() {
                 events.push(Event::Expired { contact, id: o.msg });
             }
             o.contact != contact
@@ -1269,7 +1287,7 @@ impl Engine {
         }
         self.revision += 1;
         let contact = self.who(p.contact);
-        if p.silent || contact == ME {
+        if p.silent() || contact == ME {
             return None;
         }
         for d in self.endpoints(ME) {
@@ -1340,7 +1358,7 @@ impl Engine {
                 c.spare_sent = None;
             }
             // Another device of theirs may well have it, so only the main one counts.
-            if !p.silent && self.contacts.get(&p.contact).is_some_and(|c| c.of.is_none()) {
+            if !p.silent() && self.contacts.get(&p.contact).is_some_and(|c| c.of.is_none()) {
                 events.push(Event::Expired { contact: p.contact, id: p.msg });
             }
         }
@@ -1356,6 +1374,12 @@ impl Engine {
         (self.pack(out), net, events)
     }
 
+    /// Where messages for this phone arrive on these days, day by day.
+    pub fn mailboxes(&self, days: std::ops::RangeInclusive<u64>) -> Vec<[u8; 16]> {
+        let keys = || self.contacts.values().flat_map(|c| &c.epochs);
+        days.flat_map(|d| keys().map(move |e| mailbox(&e.keys.recv, d))).collect()
+    }
+
     fn internet_work(&mut self, now: u64, reach: Reach) -> Vec<Net> {
         let mut net = vec![];
         let today = now / DAY_SECS;
@@ -1368,7 +1392,7 @@ impl Engine {
         }
         for (id, p) in &mut self.outbox {
             // Key changes, files and group lists wait for a better link.
-            if thin && (p.silent || p.raw.len() > SATELLITE_MAX_PACKET) {
+            if thin && (p.silent() || p.raw.len() > SATELLITE_MAX_PACKET) {
                 continue;
             }
             if p.posted {
@@ -1377,7 +1401,7 @@ impl Engine {
             if p.post_at <= now && !self.after_upload.get(id).is_some_and(|f| self.uploads.contains_key(f)) {
                 p.post_at = now + REPOST_SECS;
                 let keys = self.contacts[&p.contact].send_keys();
-                net.push(Net::Post { id: *id, mailbox: mailbox(&keys.send, today), raw: p.raw.clone() });
+                net.push(Net::Post { id: *id, mailbox: mailbox(&keys.send, today), raw: p.raw.clone(), alert: p.weight == Weight::Loud });
             }
         }
         for (id, u) in self.uploads.iter_mut().filter(|(_, u)| u.at <= now && !thin) {
@@ -1387,8 +1411,7 @@ impl Engine {
         let days = today.saturating_sub(LIFETIME_HOURS as u64 / 24)..=today + 1;
         // One request for all. They come from one address, so the relay could
         // tell that they belong together anyway.
-        let keys = self.contacts.values().flat_map(|c| &c.epochs);
-        let all: Vec<_> = keys.flat_map(|e| days.clone().map(|d| mailbox(&e.keys.recv, d))).collect();
+        let all = self.mailboxes(days);
         net.extend(all.chunks(MAX_ASK).map(|m| Net::Fetch { mailboxes: m.to_vec() }));
         net
     }
@@ -1401,7 +1424,7 @@ impl Engine {
         let today = now / DAY_SECS;
         self.outbox
             .iter()
-            .filter(|(_, p)| !p.silent && !p.posted)
+            .filter(|(_, p)| !p.silent() && !p.posted)
             .filter_map(|(id, p)| {
                 let to = mailbox(&self.contacts[&p.contact].send_keys().send, today);
                 Some((*id, satellite::frame_packet(&to, &p.raw)?))

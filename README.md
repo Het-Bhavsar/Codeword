@@ -31,11 +31,11 @@ It's fully open source, because you shouldn't have to take my word for any of th
 </p>
 
 - **Works without internet.** If your friend is close, your text goes from your phone to theirs over Bluetooth. Other phones with Codeword can pass it along, but they can't read it.
-- **Works with internet too.** Then you can also send photos, files and voice notes, as far away as you like.
+- **Works with internet too.** Then you can also send photos, files and voice notes, as far away as you like. They pass through my server, locked, so it can't open them. If your friend's phone is off, they wait there for up to three days and are then deleted.
 - **No phone number, no email.** You pick a name and start.
-- **Usernames, if you want one.** Someone who knows it can ask to chat, and nothing happens until you say yes. There's no list to search. This is built and waiting for its server to go online.
+- **Usernames, if you want one.** Someone who knows it can ask to chat, and nothing happens until you say yes. There's no list to search.
 - **No AI in your chats.** If you want to connect your own AI tool, you can. You choose the chats, and the other person gets told.
-- **Groups, replies, reactions and disappearing messages.**
+- **Groups, replies, reactions, pinned chats and disappearing messages.**
 - **Your picture and bio** are seen only by people you added.
 
 <p align="center">
@@ -77,5 +77,7 @@ I want to be straight with you:
 If you know how to build apps, start with [how it's built](docs/BUILDING.md). If you find a security problem, please tell me privately with **Report a vulnerability** under the Security tab, so it can be fixed before others use it.
 
 If you just like the idea, tell a friend.
+
+I'm [Het Bhavsar](https://github.com/Het-Bhavsar). I started Codeword and I look after it.
 
 Codeword is free to use, change and share under the [Apache 2.0 licence](LICENSE).

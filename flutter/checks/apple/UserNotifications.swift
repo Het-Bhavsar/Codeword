@@ -20,5 +20,6 @@ open class UNNotificationRequest: NSObject {
 open class UNUserNotificationCenter: NSObject {
   public class func current() -> UNUserNotificationCenter { fatalError() }
   public func requestAuthorization(options: UNAuthorizationOptions, completionHandler: @escaping (Bool, Error?) -> Void) {}
+  public func removeAllDeliveredNotifications() {}
   public func add(_: UNNotificationRequest, withCompletionHandler: ((Error?) -> Void)? = nil) {}
 }

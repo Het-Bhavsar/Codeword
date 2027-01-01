@@ -12,7 +12,7 @@ const appName = 'Codeword';
 const homeRelay = String.fromEnvironment('RELAY', defaultValue: 'https://relay-production-fcc176c9.up.railway.app');
 
 /// The username server. Without one there are no usernames in the app.
-const homeNames = String.fromEnvironment('NAMES');
+const homeNames = String.fromEnvironment('NAMES', defaultValue: 'https://names-production-93913073.up.railway.app');
 
 /// Countries without usernames, as in `NAMES_OFF_IN=IN,XX`. It goes by the
 /// region set on the phone, which anyone can change.

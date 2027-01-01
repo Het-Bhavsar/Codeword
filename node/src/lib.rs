@@ -93,6 +93,8 @@ enum Job {
     Wait,
     /// A file on its way, to or from where the relay said.
     File { id: [u8; 16], is_upload: bool },
+    /// Asked the relay to wake this phone.
+    Push,
     /// Told the relay that a file arrived. No answer is needed.
     Done,
     Name(names::NameJob),
@@ -143,6 +145,7 @@ pub struct Node {
     online: bool,
     /// See `wait_for_news`.
     pub(crate) wait: net::Wait,
+    pub(crate) push: net::Push,
     /// False for programs that do one request at a time. They ask every 15 seconds.
     pub can_wait: bool,
     saved_revision: u64,
@@ -264,6 +267,7 @@ impl Node {
             net_at: 0,
             online: false,
             wait: net::Wait::new(),
+            push: net::Push::default(),
             can_wait: true,
             // Never matches, so the first change is saved.
             saved_revision: u64::MAX,
@@ -417,6 +421,9 @@ impl Node {
         } else if self.can_wait {
             actions.extend(self.wait_for_news(&mut jobs, now));
         }
+        if ask {
+            actions.extend(self.ask_for_waking(now));
+        }
         actions.extend(jobs.into_iter().filter_map(|j| self.request(j)));
         actions
     }
@@ -462,7 +469,8 @@ impl Node {
             }
             if e == Event::Unlinked {
                 // At once, even while locked. The app starts over when it hears.
-                return vec![Action::Wipe, Action::Event(json!({"id": 0, "type": "unlinked"}))];
+                let stop = self.stop_waking(now);
+                return stop.into_iter().chain([Action::Wipe, Action::Event(json!({"id": 0, "type": "unlinked"}))]).collect();
             }
             let keep = !matches!(e, Event::Nearby { .. } | Event::PeopleChanged);
             let id = if keep { self.state.next_event } else { 0 };
@@ -470,6 +478,9 @@ impl Node {
             v["id"] = json!(id);
             if let Some(via) = via.filter(|_| v["type"] == "message" || v["type"] == "delivered") {
                 v["via"] = json!(via);
+                if via == "internet" && self.push.works() {
+                    v["pushed"] = json!(true);
+                }
             }
             if keep {
                 self.state.next_event += 1;
@@ -485,7 +496,11 @@ impl Node {
                 after.push(Action::Event(v));
             } else if self.unlocked.is_none() && v["type"] == "message" && v["mine"].is_null() {
                 // Enough for an alert, and nothing about who or what.
-                after.push(Action::Event(json!({"id": 0, "type": "locked_message"})));
+                let mut alert = json!({"id": 0, "type": "locked_message"});
+                if v["pushed"] == true {
+                    alert["pushed"] = json!(true);
+                }
+                after.push(Action::Event(alert));
             }
         }
         // Before the state that mentions them. If the phone dies in between,

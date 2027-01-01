@@ -16,6 +16,12 @@ use tokio::sync::Notify;
 const MAX_PER_MAILBOX: usize = 200;
 const MAX_BYTES: usize = 256 << 20;
 const MAX_ANSWER: usize = 2 << 20;
+/// How long a phone that never opens the app again is still woken.
+const PUSH_LIFETIME: u64 = 14 * 86400;
+/// Mailboxes of all phones that want to be woken.
+const MAX_PUSH_NAMES: usize = 500_000;
+/// The notice says the same each time, so one is enough for a burst.
+const PUSH_GAP: u64 = 3;
 const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
 /// The log is written afresh once it is this much bigger than what it describes.
 const SLACK: u64 = 32 << 20;
@@ -82,6 +88,18 @@ pub struct Store {
     /// The newest wait of each phone. It replaces the one before.
     newest: HashMap<[u8; 8], u64>,
     next_wait: u64,
+    /// Phones to wake when something comes, and for which mailboxes.
+    pushes: HashMap<u64, Push>,
+    push_of: HashMap<Vec<u8>, u64>,
+    push_names: BTreeSet<(Name, u64)>,
+    next_push: u64,
+}
+
+struct Push {
+    token: Vec<u8>,
+    names: Vec<Name>,
+    at: u64,
+    last: u64,
 }
 
 impl Default for Store {
@@ -109,6 +127,10 @@ impl Store {
             waiters: HashMap::new(),
             newest: HashMap::new(),
             next_wait: 0,
+            pushes: HashMap::new(),
+            push_of: HashMap::new(),
+            push_names: BTreeSet::new(),
+            next_push: 0,
         }
     }
 
@@ -139,6 +161,11 @@ impl Store {
                         f.left = data[20];
                     } else if matches!(place, Place::Bucket) || dir.join("files").join(hex(&id)).exists() {
                         s.add_file(id, StoredFile { place, size, at, left: data[20] });
+                    }
+                }
+                b'T' => {
+                    if let Some((token, names)) = read_push(data) {
+                        s.set_push(token, names, at);
                     }
                 }
                 b'D' => {
@@ -191,6 +218,9 @@ impl Store {
                 out.write_all(&pack(b'F', f.at, &[&e]))?;
             }
         }
+        for p in self.pushes.values() {
+            out.write_all(&pack(b'T', p.at, &[&[p.token.len() as u8], &p.token, p.names.as_flattened()]))?;
+        }
         let f = out.into_inner()?;
         f.sync_all()?;
         let written = f.metadata()?.len();
@@ -213,6 +243,11 @@ impl Store {
         self.insert(mailbox, raw, now);
         self.wake(&mailbox);
         true
+    }
+
+    /// Whether this packet has been here before.
+    pub fn knows(&self, raw: &[u8]) -> bool {
+        raw.get(6..22).and_then(|i| i.try_into().ok()).is_some_and(|id: PacketId| self.at.contains_key(&id) || self.tokens.contains_key(&id))
     }
 
     fn insert(&mut self, mailbox: Name, raw: Vec<u8>, at: u64) {
@@ -407,7 +442,57 @@ impl Store {
         self.waiters.len()
     }
 
+    // ---- Waking closed phones ----
+
+    /// From now on, wakes the phone with this token for these mailboxes only.
+    /// For none at all, it forgets the token.
+    pub fn push(&mut self, token: &[u8], names: &[Name], now: u64) -> bool {
+        let old = self.push_of.get(token).map_or(0, |n| self.pushes[n].names.len());
+        if self.push_names.len() - old + names.len() > MAX_PUSH_NAMES {
+            return false;
+        }
+        self.set_push(token, names, now);
+        self.note(b'T', now, &[&[token.len() as u8], token, names.as_flattened()]);
+        true
+    }
+
+    fn set_push(&mut self, token: &[u8], names: &[Name], at: u64) {
+        let mut last = 0;
+        if let Some(n) = self.push_of.remove(token) {
+            let old = self.pushes.remove(&n).expect("indexed");
+            last = old.last;
+            for m in old.names {
+                self.push_names.remove(&(m, n));
+            }
+        }
+        if !names.is_empty() {
+            let n = self.next_push;
+            self.next_push += 1;
+            self.push_names.extend(names.iter().map(|m| (*m, n)));
+            self.push_of.insert(token.into(), n);
+            self.pushes.insert(n, Push { token: token.into(), names: names.into(), at, last });
+        }
+    }
+
+    /// Whom to wake for something new in this mailbox.
+    pub fn to_wake(&mut self, mailbox: &Name, now: u64) -> Vec<Vec<u8>> {
+        let phones: Vec<u64> = self.push_names.range((*mailbox, 0)..=(*mailbox, u64::MAX)).map(|p| p.1).collect();
+        let mut out = vec![];
+        for n in phones {
+            let p = self.pushes.get_mut(&n).expect("indexed");
+            if now >= p.last + PUSH_GAP {
+                p.last = now;
+                out.push(p.token.clone());
+            }
+        }
+        out
+    }
+
     pub fn clean(&mut self, now: u64) {
+        let old: Vec<Vec<u8>> = self.pushes.values().filter(|p| p.at + PUSH_LIFETIME <= now).map(|p| p.token.clone()).collect();
+        for t in old {
+            self.set_push(&t, &[], now);
+        }
         let old: Vec<PacketId> = self.mail.values().flatten().filter(|(_, m)| m.at + LIFETIME <= now).map(|(id, _)| *id).collect();
         for id in old {
             self.take(&id);
@@ -418,6 +503,7 @@ impl Store {
             self.forget_file(&id);
         }
         let live: u64 = self.mail.values().flat_map(BTreeMap::values).map(|m| m.raw.len() as u64 + 29).sum();
+        let live = live + self.pushes.values().map(|p| (p.names.len() * 16 + p.token.len() + 14) as u64).sum::<u64>();
         if self.disk.as_ref().is_some_and(|d| d.written > live + SLACK)
             && let Err(e) = self.compact()
         {
@@ -431,6 +517,14 @@ impl Store {
         all.extend(self.files.keys().flat_map(|id| [&id[..], &self.file(id).unwrap_or_default()].concat()));
         all
     }
+}
+
+/// Length(1) token, then mailboxes.
+pub fn read_push(b: &[u8]) -> Option<(&[u8], &[Name])> {
+    let (n, rest) = b.split_first()?;
+    let (token, rest) = rest.split_at_checked(*n as usize)?;
+    let (names, more) = rest.as_chunks();
+    (more.is_empty() && (16..=100).contains(&token.len())).then_some((token, names))
 }
 
 fn pack(op: u8, at: u64, parts: &[&[u8]]) -> Vec<u8> {
@@ -482,6 +576,8 @@ mod tests {
             assert!(s.put([9; 16], packet(i), NOW));
         }
         s.release([2; 16], NOW);
+        assert!(s.push(&[5; 32], &[[8; 16]], NOW) && s.push(&[5; 32], &[[9; 16], [7; 16]], NOW));
+        assert!(s.push(&[6; 32], &[[8; 16]], NOW) && s.push(&[6; 32], &[], NOW));
         for (id, left) in [(1, 2), (2, 1), (3, 0)] {
             assert!(s.put_file([id; 16], vec![id; PIECE + 16], left, NOW));
         }
@@ -498,6 +594,8 @@ mod tests {
             let mut s = Store::open(&dir, MAX_BYTES, NOW + 5 + round).unwrap();
             assert_eq!(s.list(&[9; 16]).iter().map(|p| p[40]).collect::<std::collections::BTreeSet<_>>(), [1, 3].into());
             assert_eq!(s.token(&id_of(&[2; 16])), Some([2; 16]));
+            assert_eq!(s.to_wake(&[9; 16], NOW), [vec![5; 32]]);
+            assert!(s.to_wake(&[8; 16], NOW).is_empty(), "the newer list replaced it, and the other phone said stop");
             assert_eq!(s.file(&[1; 16]).unwrap(), vec![1; PIECE + 16]);
             assert!(s.file(&[2; 16]).is_none() && s.file(&[3; 16]).is_some() && s.file(&[7; 16]).is_none());
             assert_eq!(s.bytes, bytes);

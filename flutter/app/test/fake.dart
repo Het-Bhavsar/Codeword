@@ -109,6 +109,7 @@ class FakePhone extends Phone {
   bool linked = false;
   List<Map<String, Object?>> devices = [];
   List<Object?>? biometrics;
+  bool? wakes;
   String? facePin, recovery, backup;
   int wait = 0;
   List<Map<String, Object?>> helps = [];
@@ -141,6 +142,10 @@ class FakePhone extends Phone {
         return true;
       case 'start':
         isSetUp = true;
+      case 'wakes':
+        return wakes;
+      case 'setWakes':
+        wakes = call.arguments as bool;
       case 'biometrics':
         return biometrics == null ? null : [biometrics![0], facePin != null];
       case 'saveBiometric':
@@ -215,6 +220,7 @@ class FakePhone extends Phone {
           'nearby': nearby,
           'linked': linked,
           'tor': tor,
+          'woken': wakes ?? false,
         };
       case 'helps' || 'help_come':
         return {'calls': helps};

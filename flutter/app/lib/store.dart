@@ -241,6 +241,15 @@ class ChatStore extends ChangeNotifier {
   /// The phone's face or fingerprint check. Null if it has none.
   MeshBiometrics? biometrics;
 
+  /// Null where the app keeps running by itself.
+  bool? wakes;
+
+  Future<void> setWakes(bool on) async {
+    await mesh.setWakes(on);
+    wakes = on;
+    notifyListeners();
+  }
+
   /// Whether the account file of an old phone came back with this phone's backup.
   bool foundBackup = false;
 
@@ -751,6 +760,7 @@ class ChatStore extends ChangeNotifier {
   Future<void> _enter([Stage next = Stage.ready]) async {
     status = await mesh.status();
     biometrics = await mesh.biometrics();
+    wakes = await mesh.wakes();
     _timer ??= Timer.periodic(const Duration(seconds: 3), (_) => _tick());
     if (status!.isLocked) return _go(Stage.locked);
     _forget();

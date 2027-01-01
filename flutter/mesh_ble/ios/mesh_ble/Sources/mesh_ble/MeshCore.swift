@@ -23,6 +23,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
   private var radio: MeshRadio?
   private var timer: DispatchSourceTimer?
   private var lastTick = Date.distantPast
+  private var pushToken: Data?
   private var listener: ((String) -> Void)?
 
   private let network = NWPathMonitor()
@@ -68,6 +69,53 @@ public final class MeshCore: NSObject, MeshRadioListener {
 
   var isSetUp: Bool { FileManager.default.fileExists(atPath: stored("state").path) }
 
+  // MARK: Waking a closed app
+
+  /// From `application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`.
+  public func canBeWoken(by token: Data) {
+    queue.async {
+      self.pushToken = token
+      self.tellPush()
+    }
+  }
+
+  /// Whether the relay may wake this phone through Apple.
+  var wakes: Bool {
+    get { UserDefaults.standard.object(forKey: "wakes") as? Bool ?? true }
+    set {
+      UserDefaults.standard.set(newValue, forKey: "wakes")
+      queue.async { self.tellPush() }
+    }
+  }
+
+  private func tellPush() {
+    guard let n = node, let t = pushToken else { return }
+    let hex = t.map { String(format: "%02x", $0) }.joined()
+    run(n.command(#"{"cmd":"push","token":"\#(hex)","on":\#(wakes)}"#))
+  }
+
+  /// A notice from Apple came. iOS gives about 30 seconds to fetch the message.
+  public func woken(done: @escaping () -> Void) {
+    queue.async { self.note("woken") }
+    resume()
+    catchUp()
+    queue.asyncAfter(deadline: .now() + 20) { DispatchQueue.main.async(execute: done) }
+  }
+
+  /// The person opened the app, so the notices have done their work.
+  public func opened() {
+    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    catchUp()
+  }
+
+  /// Requests die while the app is asleep.
+  private func catchUp() {
+    queue.async {
+      if let n = self.node { self.run(n.command(#"{"cmd":"woken"}"#)) }
+      self.tick()
+    }
+  }
+
   /// Flutter, while its screens are running. Called on the main thread.
   func listen(_ f: ((String) -> Void)?) { queue.async { self.listener = f } }
 
@@ -102,6 +150,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
     Biometric.clear()
     guard let key = storageKey() else { return "KeyUnavailable" }
     node = Node(key: key, words: words, backup: data) { UInt64(Date().timeIntervalSince1970) }
+    tellPush()
     return node == nil ? "WrongWords" : nil
   }
 
@@ -164,6 +213,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
     guard let key = storageKey() else { return "KeyUnavailable" }
     // Never replace a file that cannot be read: it holds the only keys.
     node = Node(key: key, files: saved, name: name) { UInt64(Date().timeIntervalSince1970) }
+    tellPush()
     return node == nil ? "Damaged" : nil
   }
 
@@ -262,7 +312,9 @@ public final class MeshCore: NSObject, MeshRadioListener {
     // What this person wrote on another device is no news.
     let isNews = type == "message" && parsed?["mine"] as? Bool != true
       || type == "name" && parsed?["what"] as? String == "asked"
-    if isHelp || isNews || type == "locked_message" {
+    // Apple has shown that one already.
+    let isShown = parsed?["pushed"] as? Bool == true
+    if isHelp || (isNews || type == "locked_message") && !isShown {
       // iOS shows this only when the app is not open. No text: a locked screen
       // would show it to anyone.
       let content = UNMutableNotificationContent()

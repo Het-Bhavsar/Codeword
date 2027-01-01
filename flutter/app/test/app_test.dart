@@ -244,6 +244,19 @@ void main() {
     await end(tester, s);
   });
 
+  testWidgets('a person can choose not to be told through Apple', (tester) async {
+    final (p, s) = await launch(tester, (p) => p..wakes = true);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    final row = find.text('Tell me when the app is closed');
+    await tester.scrollUntilVisible(row, 200, scrollable: find.byType(Scrollable).first);
+    expect(find.textContaining('not from whom'), findsOneWidget);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(p.wakes, false);
+    await end(tester, s);
+  });
+
   testWidgets('leaving locks after a minute, and not while picking a photo', (tester) async {
     final (_, s) = await launch(
       tester,
