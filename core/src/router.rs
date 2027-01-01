@@ -27,6 +27,8 @@ pub enum Frame {
     Release(Vec<Token>),
     /// The sender's current beacon. Handled by the engine, not the router.
     Hello([u8; 8]),
+    /// A call for help, see `help`. Handled by the engine too.
+    Help(Vec<u8>),
 }
 
 impl Frame {
@@ -37,6 +39,7 @@ impl Frame {
             Frame::Data(p) => [&[3u8][..], p].concat(),
             Frame::Release(v) => [&[4u8][..], &v.concat()].concat(),
             Frame::Hello(b) => [&[5u8][..], b].concat(),
+            Frame::Help(raw) => [&[6u8][..], raw].concat(),
         }
     }
 
@@ -52,6 +55,7 @@ impl Frame {
             3 => Frame::Data(rest.to_vec()),
             4 => Frame::Release(items(rest)?),
             5 => Frame::Hello(rest.try_into().ok()?),
+            6 => Frame::Help(rest.to_vec()),
             _ => return None,
         })
     }
@@ -230,7 +234,7 @@ impl Router {
             return (out, None, vec![]);
         }
         match frame {
-            Frame::Hello(_) => {}
+            Frame::Hello(_) | Frame::Help(_) => {}
             Frame::Offer(ids) => {
                 let (mut want, mut done) = (vec![], vec![]);
                 for s in ids {

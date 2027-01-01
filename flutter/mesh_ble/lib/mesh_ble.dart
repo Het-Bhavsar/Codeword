@@ -166,6 +166,7 @@ sealed class MeshEvent {
       'restored' => MeshRestored(id, contact),
       'lost_contact' => MeshLostContact(id, e['name'] as String),
       'nearby' => MeshNearby(id, contact, e['name'] as String),
+      'help' => MeshHelpChanged(id),
       'radio' => MeshRadioChanged(id, e['what'] as String),
       _ => null,
     };
@@ -262,6 +263,35 @@ class MeshFileReady extends MeshEvent {
 class MeshGroupChanged extends MeshEvent {
   const MeshGroupChanged(super.id, this.group);
   final String group;
+}
+
+/// Someone in range called for help, is fine again or is coming. See [MeshBle.helps].
+class MeshHelpChanged extends MeshEvent {
+  const MeshHelpChanged(super.id);
+}
+
+/// A call for help. Anyone can send one, under any name.
+class MeshHelp {
+  const MeshHelp(
+    this.id, {
+    required this.at,
+    required this.reason,
+    required this.name,
+    required this.place,
+    required this.isMine,
+    required this.coming,
+  });
+  final String id;
+  final DateTime at;
+
+  /// The app gives these a meaning.
+  final int reason;
+  final String name;
+  final String place;
+  final bool isMine;
+
+  /// The names of those on their way.
+  final List<String> coming;
 }
 
 /// Something arrived while locked. It comes in full after [MeshBle.unlock].
@@ -531,6 +561,31 @@ class MeshBle {
   }
 
   Future<void> deleteFile(int stored) => _invoke<void>('deleteFile', stored);
+
+  // Calls for help. They are not private, and they work while locked.
+
+  Future<List<MeshHelp>> helps() => _helps({'cmd': 'helps'});
+
+  /// Ends an earlier call of this phone. Lasts 30 minutes.
+  Future<List<MeshHelp>> callForHelp(int reason, {String name = '', String place = ''}) =>
+      _helps({'cmd': 'help_call', 'reason': reason, 'name': name, 'place': place});
+  Future<List<MeshHelp>> endHelp() => _helps({'cmd': 'help_over'});
+
+  /// Tells the caller that someone is on their way.
+  Future<List<MeshHelp>> comeToHelp(String call, {String name = ''}) => _helps({'cmd': 'help_come', 'call': call, 'name': name});
+
+  Future<List<MeshHelp>> _helps(Map<String, Object?> c) async => [
+    for (final h in (await _command(c))['calls'] as List)
+      MeshHelp(
+        h['id'] as String,
+        at: DateTime.fromMillisecondsSinceEpoch((h['at'] as int) * 1000),
+        reason: h['reason'] as int,
+        name: h['name'] as String,
+        place: h['place'] as String,
+        isMine: h['mine'] as bool,
+        coming: (h['coming'] as List).cast<String>(),
+      ),
+  ];
 
   // The PIN. Messages still arrive while locked, but stay sealed.
 

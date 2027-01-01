@@ -18,6 +18,7 @@ mod seal;
 
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use mesh_core::help::Kind;
 use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::Key, vault::Vault};
 use pipe::{Joiner, Splitter};
 use rand::{RngCore, rngs::OsRng};
@@ -380,6 +381,16 @@ impl Node {
                 drop_links.push(link);
                 continue;
             }
+            if let Event::Help(n) = &e {
+                // Shown even while locked, and with the decoy: it is public, and it is urgent.
+                let what = match n.kind {
+                    Kind::Call => "call",
+                    Kind::Over => "over",
+                    Kind::Coming(_) => "coming",
+                };
+                after.push(Action::Event(json!({"id": 0, "type": "help", "what": what})));
+                continue;
+            }
             let keep = !matches!(e, Event::Nearby { .. });
             let id = if keep { self.state.next_event } else { 0 };
             let Some((mut v, file)) = self.describe(e) else { continue };
@@ -485,7 +496,7 @@ impl Node {
                     "warnings": warned(&warnings)});
                 return Some((v, Some(data)));
             }
-            Event::DuplicateLink { .. } => return None,
+            Event::DuplicateLink { .. } | Event::Help(_) => return None,
         };
         Some((v, None))
     }

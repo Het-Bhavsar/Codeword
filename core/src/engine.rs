@@ -6,6 +6,7 @@
 
 use crate::attachment::{Attachment, BlobId};
 use crate::crypto::*;
+use crate::help::{Board, CallId, Notice};
 use crate::link::Link;
 use crate::packet::{LIFETIME_HOURS, Packet, build, hour};
 use crate::satellite;
@@ -115,6 +116,8 @@ pub enum Event {
     Restored { contact: ContactId },
     /// Arrived from this contact but could not be decrypted.
     Unreadable { contact: ContactId },
+    /// Someone in range calls for help, is fine again, or is coming to help.
+    Help(Notice),
     /// A contact's phone is connected over Bluetooth.
     Nearby { contact: ContactId },
     /// The same phone is already connected on another link. Close this one.
@@ -278,6 +281,7 @@ pub struct Engine {
     revision: u64,
     unsent: Out,
     satellite_poll: u64,
+    help: Board,
 }
 
 fn random_key() -> Key {
@@ -310,6 +314,7 @@ impl Engine {
             revision: 0,
             unsent: vec![],
             satellite_poll: 0,
+            help: Board::default(),
         }
     }
 
@@ -650,6 +655,9 @@ impl Engine {
             let mut all: Bytes = reply.map(|m| (link, m)).into_iter().collect();
             let mut out = self.greet(now);
             out.extend(self.router.link_up(link));
+            if self.is_ready(link) {
+                out.extend(self.help.all().into_iter().map(|raw| (link, Frame::Help(raw))));
+            }
             all.extend(self.pack(out));
             return (all, vec![]);
         }
@@ -657,11 +665,41 @@ impl Engine {
         if let Frame::Hello(b) = frame {
             return (vec![], self.on_hello(link, b, now));
         }
+        if let Frame::Help(raw) = &frame {
+            let Some((pass, notice)) = self.help.on_frame(link, raw, now) else { return (vec![], vec![]) };
+            let out = pass.map(|raw| self.to_all(raw, Some(link))).unwrap_or_default();
+            return (out, vec![Event::Help(notice)]);
+        }
         let mut events = vec![];
         let (out, packet, tokens) = self.router.on_frame(link, frame, now);
         events.extend(packet.into_iter().flat_map(|raw| self.open_packet(&raw, now)));
         events.extend(tokens.iter().filter_map(|t| self.delivered(t)));
         (self.pack(out), events)
+    }
+
+    fn to_all(&mut self, help: Vec<u8>, but: Option<LinkId>) -> Bytes {
+        let ready: Vec<LinkId> = self.links.iter().filter(|(l, k)| Some(**l) != but && k.is_ready()).map(|(l, _)| *l).collect();
+        self.pack(ready.into_iter().map(|l| (l, Frame::Help(help.clone()))).collect())
+    }
+
+    /// Asks every phone in range for help, and through them the ones beyond.
+    /// Anyone can read it.
+    pub fn call_for_help(&mut self, reason: u8, name: &str, place: &str, now: u64) -> Bytes {
+        let all = self.help.call(reason, name, place, now);
+        all.into_iter().flat_map(|raw| self.to_all(raw, None)).collect()
+    }
+
+    pub fn end_call(&mut self, now: u64) -> Bytes {
+        self.help.over(now).map(|raw| self.to_all(raw, None)).unwrap_or_default()
+    }
+
+    pub fn come_to(&mut self, call: CallId, name: &str, now: u64) -> Bytes {
+        self.help.coming(call, name, now).map(|raw| self.to_all(raw, None)).unwrap_or_default()
+    }
+
+    /// See `Board::open_calls`.
+    pub fn calls_for_help(&self) -> Vec<(&Notice, bool, Vec<&str>)> {
+        self.help.open_calls()
     }
 
     /// Beacons travel inside encrypted links because iOS does not let an app
@@ -1098,6 +1136,7 @@ impl Engine {
         let mut out = std::mem::take(&mut self.unsent);
         out.extend(self.greet(now));
         out.extend(self.router.tick(now));
+        self.help.tick(now);
         let h = hour(now);
 
         let due: Vec<Token> = self

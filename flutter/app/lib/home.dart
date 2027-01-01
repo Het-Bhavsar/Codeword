@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'chat.dart';
@@ -46,6 +49,31 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     // Rows spring in once, and not each time the list changes.
     WidgetsBinding.instance.addPostFrameCallback((_) => _isNew = false);
+  }
+
+  Timer? _pull;
+
+  @override
+  void dispose() {
+    _pull?.cancel();
+    super.dispose();
+  }
+
+  /// Pulling the list down and holding it there opens the hidden chats. It
+  /// does so whether there are any or not, so that it gives nothing away.
+  bool _onPull(ScrollNotification n) {
+    final isHeld = n is ScrollUpdateNotification && n.dragDetails != null && n.metrics.pixels < n.metrics.minScrollExtent - 60;
+    if (n is OverscrollNotification) return false;
+    if (!isHeld) {
+      _pull?.cancel();
+      _pull = null;
+    } else {
+      _pull ??= Timer(const Duration(milliseconds: 900), () {
+        HapticFeedback.mediumImpact();
+        openHidden(context, s);
+      });
+    }
+    return false;
   }
 
   void _go(BuildContext from, Widget page) {
@@ -136,27 +164,31 @@ class _HomePageState extends State<HomePage> {
                   child: Text('Everyone else', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
                 ),
               Expanded(
-                child: all.isEmpty
-                    ? const _Empty()
-                    : rows.isEmpty && find != null
-                    ? Center(
-                        child: Text('Nothing found', style: TextStyle(color: l.faint, fontSize: 17)),
-                      )
-                    : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
-                        itemCount: rows.length,
-                        findChildIndexCallback: (key) {
-                          final i = rows.indexWhere((c) => ValueKey(c.key) == key);
-                          return i < 0 ? null : i;
-                        },
-                        itemBuilder: (context, i) => PopIn(
-                          key: ValueKey(rows[i].key),
-                          isOn: _isNew,
-                          delay: 40 * i.clamp(0, 9),
-                          scale: .9,
-                          child: _ChatRow(s, rows[i]),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: find == null ? _onPull : null,
+                  child: all.isEmpty
+                      ? const _Empty()
+                      : rows.isEmpty && find != null
+                      ? Center(
+                          child: Text('Nothing found', style: TextStyle(color: l.faint, fontSize: 17)),
+                        )
+                      : ListView.builder(
+                          physics: _pulls,
+                          padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
+                          itemCount: rows.length,
+                          findChildIndexCallback: (key) {
+                            final i = rows.indexWhere((c) => ValueKey(c.key) == key);
+                            return i < 0 ? null : i;
+                          },
+                          itemBuilder: (context, i) => PopIn(
+                            key: ValueKey(rows[i].key),
+                            isOn: _isNew,
+                            delay: 40 * i.clamp(0, 9),
+                            scale: .9,
+                            child: _ChatRow(s, rows[i]),
+                          ),
                         ),
-                      ),
+                ),
               ),
               if (_find == null) _dock(context, l),
             ],
@@ -210,7 +242,7 @@ class _HomePageState extends State<HomePage> {
               Icons.group_add_outlined,
               tooltip: 'New group',
               size: 58,
-              onTap: s.contacts.isEmpty ? null : () => _go(here, NewGroupPage(s)),
+              onTap: s.people.isEmpty ? null : () => _go(here, NewGroupPage(s)),
             ),
           ),
           Builder(
@@ -219,6 +251,106 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     ),
+  );
+}
+
+/// Lets even a short list be pulled.
+const _pulls = BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+
+/// Asks for a face or the PIN, and then shows the hidden chats.
+Future<void> openHidden(BuildContext context, ChatStore s) async {
+  if (!(s.status?.hasPin ?? false)) return toast(context, 'Nothing here. Set a PIN in settings to be able to hide chats.');
+  final nav = Navigator.of(context);
+  if (!await s.checkFace('Open hidden chats')) {
+    if (!context.mounted || await askPin(context, s, title: 'Your PIN') == null) return;
+  }
+  // It may have been locked meanwhile.
+  if (!nav.mounted || s.stage != Stage.ready) return;
+  s.showHidden(true);
+  await nav.push(
+    GrowRoute<void>(
+      color: themeFor(Brightness.dark).scaffoldBackgroundColor,
+      builder: (_) => Theme(data: themeFor(Brightness.dark), child: HiddenPage(s)),
+    ),
+  );
+  s.showHidden(false);
+}
+
+class HiddenPage extends StatefulWidget {
+  const HiddenPage(this.store, {super.key});
+  final ChatStore store;
+
+  @override
+  State<HiddenPage> createState() => _HiddenPageState();
+}
+
+class _HiddenPageState extends State<HiddenPage> {
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_check);
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_check);
+    super.dispose();
+  }
+
+  /// Leaving the app closes this, and a hidden chat opened from it.
+  void _check() {
+    if (widget.store.isShowingHidden || !mounted) return;
+    widget.store.removeListener(_check);
+    Navigator.of(context).popUntil((r) => r.isFirst);
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.store,
+    builder: (context, _) {
+      final l = Look.of(context);
+      final all = widget.store.hiddenChats;
+      return Scaffold(
+        appBar: AppBar(title: const Text('Hidden chats')),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(10, 4, 10, 20),
+            children: [
+              if (all.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 90, 20, 0),
+                  child: Column(
+                    spacing: 18,
+                    children: [
+                      Morph(
+                        const Petal(6, .1),
+                        color: hues[4],
+                        size: 120,
+                        child: const Icon(Icons.visibility_off_outlined, color: ink, size: 54),
+                      ),
+                      Text(
+                        'No hidden chats. To hide one, open it, tap the name at the top and turn on “Hide this chat”.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: l.faint, fontSize: 17.5, height: 1.4),
+                      ),
+                    ],
+                  ),
+                )
+              else ...[
+                for (final c in all) _ChatRow(widget.store, c),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 24, 12, 0),
+                  child: Text(
+                    'You get no sign of new messages here. Someone who knows your PIN, or takes the phone apart, can still find these chats.',
+                    style: TextStyle(color: l.faint, fontSize: 15.5, height: 1.4),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -280,6 +412,7 @@ class _Empty extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Center(
     child: SingleChildScrollView(
+      physics: _pulls,
       padding: const EdgeInsets.all(32),
       child: Column(
         children: [

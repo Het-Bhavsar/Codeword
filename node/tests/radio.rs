@@ -709,3 +709,60 @@ fn a_tapped_link_is_checked_again() {
     assert_eq!(air.cmd(0, json!({"cmd": "link", "text": "example.org"}))["ok"]["warnings"], json!([]));
     assert_eq!(air.cmd(0, json!({"cmd": "link", "text": "file:///etc/hosts"}))["error"], "NotALink");
 }
+
+fn calls(air: &mut Air, i: usize) -> Vec<Value> {
+    air.cmd(i, json!({"cmd": "helps"}))["ok"]["calls"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_call_for_help_reaches_strangers_through_strangers_even_when_locked() {
+    let mut air = Air::new(&["Asha", "Ben", "Cy", "Late"]);
+    air.cmd(2, json!({"cmd": "set_pin", "pin": "123456"}));
+    air.cmd(2, json!({"cmd": "lock"}));
+    air.dial(0, 1, 180);
+    air.dial(1, 2, 180);
+    air.cmd(0, json!({"cmd": "help_call", "reason": 2, "name": "Asha", "place": "Red house\nby the river"}));
+    for i in [1, 2] {
+        let got = calls(&mut air, i);
+        assert_eq!((got.len(), &got[0]["name"], &got[0]["reason"]), (1, &json!("Asha"), &json!(2)));
+        assert_eq!(got[0]["place"], "Red house by the river");
+        assert_eq!(air.phones[i].events.iter().filter(|e| e["type"] == "help").count(), 1, "once each");
+    }
+    // Someone who comes into range later hears it too.
+    air.dial(3, 2, 180);
+    let id = calls(&mut air, 3)[0]["id"].clone();
+    air.cmd(3, json!({"cmd": "help_come", "call": id, "name": "Late"}));
+    air.cmd(3, json!({"cmd": "help_come", "call": id, "name": "Late"}));
+    assert_eq!(calls(&mut air, 0)[0]["coming"], json!(["Late"]));
+    assert_eq!(calls(&mut air, 0)[0]["mine"], true);
+
+    air.cmd(0, json!({"cmd": "help_over"}));
+    assert!((0..4).all(|i| calls(&mut air, i).is_empty()));
+}
+
+#[test]
+fn a_call_ends_by_itself_and_one_phone_cannot_flood_the_others() {
+    let mut air = Air::new(&["Asha", "Ben", "Cy"]);
+    air.dial(0, 1, 180);
+    air.dial(1, 2, 180);
+    for _ in 0..30 {
+        air.cmd(0, json!({"cmd": "help_call", "reason": 0, "name": "x", "place": ""}));
+    }
+    assert!(air.phones[2].events.iter().filter(|e| e["what"] == "call").count() <= 10);
+    air.wait(31 * 60);
+    assert!((0..3).all(|i| calls(&mut air, i).is_empty()));
+    air.cmd(0, json!({"cmd": "help_call", "reason": 0, "name": "x", "place": ""}));
+    assert_eq!(calls(&mut air, 2).len(), 1, "a real call gets through again");
+}
+
+#[test]
+fn the_decoy_can_call_for_help_without_the_real_name() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "123456"}));
+    air.cmd(0, json!({"cmd": "set_decoy", "pin": "654321"}));
+    air.cmd(0, json!({"cmd": "lock"}));
+    air.cmd(0, json!({"cmd": "unlock", "pin": "654321"}));
+    air.dial(0, 1, 180);
+    air.cmd(0, json!({"cmd": "help_call", "reason": 1, "name": "", "place": ""}));
+    assert_eq!(calls(&mut air, 1)[0]["name"], "");
+}

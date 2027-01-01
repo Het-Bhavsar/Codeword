@@ -297,7 +297,7 @@ class _NewGroupPageState extends State<NewGroupPage> {
           Expanded(
             child: ListView(
               children: [
-                for (final c in widget.store.contacts.values)
+                for (final c in widget.store.people)
                   CheckboxListTile(
                     value: _picked.contains(c.id),
                     secondary: Avatar(
@@ -514,6 +514,26 @@ class _InfoPageState extends State<InfoPage> {
                   onTap: () => store.setVanish(chat, time),
                 ),
             ]),
+            Section(
+              null,
+              [
+                SwitchListTile(
+                  secondary: const Icon(Icons.visibility_off_outlined),
+                  title: const Text('Hide this chat'),
+                  value: chat.isHidden,
+                  onChanged: (on) {
+                    if (on && !(store.status?.hasPin ?? false)) {
+                      return toast(context, 'Set a PIN in settings first. It opens your hidden chats.');
+                    }
+                    store.setHidden(chat, on);
+                    if (on) toast(context, 'Hidden. Pull your chat list down and hold to find it.');
+                  },
+                ),
+              ],
+              note: chat.isHidden
+                  ? 'To find it, pull your chat list down and hold, then enter your PIN. You get no sign of new messages in it.'
+                  : null,
+            ),
             Section(null, [
               ListTile(
                 title: Text(chat.isGroup ? 'Leave group' : 'Remove $title', style: TextStyle(color: l.warn)),

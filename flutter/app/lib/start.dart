@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
 import 'route.dart';
@@ -210,14 +211,25 @@ class _LockPageState extends State<LockPage> {
     final face = s.biometrics;
     return Scaffold(
       body: SafeArea(
-        child: PinPad(
-          title: 'Enter your PIN',
-          note: left == null ? _error : 'Too many tries. Next one in ${_short(left)}.',
-          isError: _error != null || left != null,
-          isBusy: _busy,
-          isOff: left != null,
-          onDone: (pin) => _run(() => s.unlock(pin)),
-          extra: face != null && face.isOn ? (faceIcon(face), 'Use ${face.name}', _face) : null,
+        child: Column(
+          children: [
+            Expanded(
+              child: PinPad(
+                title: 'Enter your PIN',
+                note: left == null ? _error : 'Too many tries. Next one in ${_short(left)}.',
+                isError: _error != null || left != null,
+                isBusy: _busy,
+                isOff: left != null,
+                onDone: (pin) => _run(() => s.unlock(pin)),
+                extra: face != null && face.isOn ? (faceIcon(face), 'Use ${face.name}', _face) : null,
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => openHelp(context, s),
+              icon: Icon(Icons.campaign_outlined, color: Look.of(context).faint),
+              label: Text('Call for help', style: TextStyle(color: Look.of(context).faint, fontSize: 16)),
+            ),
+          ],
         ),
       ),
     );

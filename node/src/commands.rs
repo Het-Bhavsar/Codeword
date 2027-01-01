@@ -61,6 +61,11 @@ impl Node {
             actions.push(reply(r));
             return actions;
         }
+        if let Some((v, out)) = self.help_command(cmd, c, now) {
+            let mut actions = self.finish(out, vec![], now);
+            actions.push(reply(Ok(v)));
+            return actions;
+        }
         if self.unlocked.is_none() && cmd != "status" {
             return vec![reply(Err("Locked".into()))];
         }
@@ -89,6 +94,29 @@ impl Node {
         actions.extend(self.finish(out, vec![], now));
         actions.push(reply(result));
         actions
+    }
+
+    /// Calls for help work while locked, and for real even with the decoy open.
+    /// The name comes from the app, so the decoy does not show the real one.
+    fn help_command(&mut self, cmd: &str, c: &Value, now: u64) -> Option<(Value, Bytes)> {
+        let text = |k: &str| c[k].as_str().unwrap_or_default();
+        let out = match cmd {
+            "help_call" => self.engine.call_for_help(c["reason"].as_u64().unwrap_or_default() as u8, text("name"), text("place"), now),
+            "help_over" => self.engine.end_call(now),
+            "help_come" => unhex(text("call")).map(|id| self.engine.come_to(id, text("name"), now)).unwrap_or_default(),
+            "helps" => vec![],
+            _ => return None,
+        };
+        let calls: Vec<Value> = self
+            .engine
+            .calls_for_help()
+            .into_iter()
+            .map(|(n, mine, coming)| {
+                json!({"id": hex(&n.id), "at": n.at, "reason": n.reason, "name": n.name, "place": n.place,
+                    "mine": mine, "coming": coming})
+            })
+            .collect();
+        Some((json!({"calls": calls}), out))
     }
 
     /// Commands about the PIN and the vault, which work on either slot.

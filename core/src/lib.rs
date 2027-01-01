@@ -7,7 +7,7 @@
 pub mod attachment;
 pub mod crypto;
 pub mod engine;
-
+pub mod help;
 pub mod link;
 pub mod nostr;
 pub mod packet;

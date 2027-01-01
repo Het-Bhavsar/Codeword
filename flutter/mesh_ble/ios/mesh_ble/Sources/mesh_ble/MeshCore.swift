@@ -255,14 +255,15 @@ public final class MeshCore: NSObject, MeshRadioListener {
     if let f = listener {
       DispatchQueue.main.async { f(json) }
     }
-    if type == "message" || type == "locked_message" {
+    let isHelp = type == "help" && parsed?["what"] as? String == "call"
+    if isHelp || type == "message" || type == "locked_message" {
       // iOS shows this only when the app is not open. No text: a locked screen
       // would show it to anyone.
       let content = UNMutableNotificationContent()
-      content.title = "New message"
+      content.title = isHelp ? "Someone nearby calls for help" : "New message"
       content.sound = .default
       UNUserNotificationCenter.current().add(
-        UNNotificationRequest(identifier: "message", content: content, trigger: nil))
+        UNNotificationRequest(identifier: isHelp ? "help" : "message", content: content, trigger: nil))
     }
   }
 

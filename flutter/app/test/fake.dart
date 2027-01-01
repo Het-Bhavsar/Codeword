@@ -89,6 +89,7 @@ class FakePhone extends Phone {
   List<Object?>? biometrics;
   String? facePin, recovery, backup;
   int wait = 0;
+  List<Map<String, Object?>> helps = [];
   bool refusesFace = false, exported = false;
   final commands = <Map<String, dynamic>>[];
   final kept = <Map<String, Object?>>[];
@@ -152,9 +153,14 @@ class FakePhone extends Phone {
     return null;
   }
 
+  Map<String, Object?> help({String name = '', String place = '', int reason = 0, bool mine = false}) => {
+    'id': 'h${_next++}', 'at': DateTime.now().millisecondsSinceEpoch ~/ 1000, 'reason': reason, 'name': name, 'place': place, //
+    'mine': mine, 'coming': <String>[],
+  };
+
   Object _run(Map<String, dynamic> c) {
     final cmd = c['cmd'] as String;
-    if (locked && !const ['status', 'unlock', 'wipe'].contains(cmd)) return 'Locked';
+    if (locked && !const ['status', 'unlock', 'wipe', 'helps', 'help_call', 'help_over', 'help_come'].contains(cmd)) return 'Locked';
     switch (cmd) {
       case 'pending':
         return kept;
@@ -171,6 +177,14 @@ class FakePhone extends Phone {
           'name': name, 'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
           'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby,
         };
+      case 'helps' || 'help_come':
+        return {'calls': helps};
+      case 'help_call':
+        helps.add(help(name: c['name'] as String, place: c['place'] as String, reason: c['reason'] as int, mine: true));
+        return {'calls': helps};
+      case 'help_over':
+        helps.removeWhere((h) => h['mine'] == true);
+        return {'calls': helps};
       case 'load_chats':
         return {'chats': chats};
       case 'save_chats':

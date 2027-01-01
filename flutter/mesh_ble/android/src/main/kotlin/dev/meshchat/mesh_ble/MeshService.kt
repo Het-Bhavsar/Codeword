@@ -36,14 +36,16 @@ internal class MeshService : Service() {
         }
         val core = MeshCore.get(this)
         // No text: a locked screen would show it to anyone.
-        core.onUnseenMessage = { notices.notify(2, notice(MESSAGES, "New message")) }
+        core.onUnseen = { isHelp ->
+            notices.notify(if (isHelp) 3 else 2, notice(MESSAGES, if (isHelp) "Someone nearby calls for help" else "New message"))
+        }
         // Android restarts the service without the app's screens.
         if (core.isSetUp) core.start("") { problem -> if (problem != null) stopSelf() }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        MeshCore.get(this).onUnseenMessage = null
+        MeshCore.get(this).onUnseen = null
         super.onDestroy()
     }
 

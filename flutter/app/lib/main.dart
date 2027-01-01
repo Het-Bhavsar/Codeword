@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'help.dart';
 import 'home.dart';
 import 'look.dart';
 import 'setup.dart';
@@ -69,6 +70,7 @@ class _MeshAppState extends State<MeshApp> with WidgetsBindingObserver {
       builder: (context, child) => Stack(
         children: [
           child!,
+          if (store.newHelp case final call?) Positioned.fill(child: HelpComing(store, call, key: ValueKey(call.id))),
           if (_covered && store.stage == Stage.ready && (store.status?.hasPin ?? false))
             Positioned.fill(
               child: ColoredBox(

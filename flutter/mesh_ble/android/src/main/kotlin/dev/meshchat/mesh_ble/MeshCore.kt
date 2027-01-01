@@ -58,7 +58,7 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     @Volatile var onEvent: ((String) -> Unit)? = null
 
     /** Shown by [MeshService] when a message arrives and the app is not in front. */
-    @Volatile var onUnseenMessage: (() -> Unit)? = null
+    @Volatile var onUnseen: ((isHelp: Boolean) -> Unit)? = null
 
     val isSetUp: Boolean get() = stored("state").baseFile.exists()
 
@@ -309,12 +309,14 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     }
 
     private fun announce(json: String) {
-        val type = JSONObject(json).getString("type")
+        val parsed = JSONObject(json)
+        val type = parsed.getString("type")
         note("event_$type")
         val listener = onEvent
         if (listener != null) main.post { listener(json) }
         // Flutter keeps listening when the app is behind another one.
-        if ((type == "message" || type == "locked_message") && !inFront()) onUnseenMessage?.invoke()
+        val isHelp = type == "help" && parsed.optString("what") == "call"
+        if ((isHelp || type == "message" || type == "locked_message") && !inFront()) onUnseen?.invoke(isHelp)
     }
 
     private fun inFront(): Boolean {

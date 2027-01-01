@@ -113,6 +113,9 @@ class Chat {
   int unread = 0;
   Duration? vanish;
 
+  /// Shown only in the hidden list, and nowhere else.
+  bool isHidden = false;
+
   bool get isGroup => group != null;
   String get key => isGroup ? 'g$group' : 'c$contact';
   Msg? get last => messages.isEmpty ? null : messages.last;
@@ -123,13 +126,15 @@ class Chat {
     'group': ?group,
     'unread': unread,
     'vanish': ?vanish?.inSeconds,
+    if (isHidden) 'hidden': true,
     'messages': [for (final m in messages) m.toJson()],
   };
 
   static Chat from(Map<String, dynamic> j) {
     final c = Chat(contact: j['contact'] as int?, group: j['group'] as String?)
       ..unread = j['unread'] as int
-      ..vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int);
+      ..vanish = j['vanish'] == null ? null : Duration(seconds: j['vanish'] as int)
+      ..isHidden = j['hidden'] == true;
     c.messages.addAll([for (final m in j['messages'] as List) Msg.from_(m as Map<String, dynamic>)]);
     return c;
   }
@@ -257,6 +262,36 @@ class ChatStore extends ChangeNotifier {
   /// Pieces of a new profile by contact: its revision, and the pieces by number.
   final Map<int, (int, Map<int, Uint8List>)> _pieces = {};
 
+  /// Calls for help going on nearby.
+  List<MeshHelp> _helps = [];
+
+  /// Calls already answered or closed. Kept while locked too.
+  final _helpSeen = <String>{};
+
+  /// Whether calls from others cover the screen. They are passed on either way.
+  bool isHelpOn = true;
+
+  MeshHelp? get myHelp => _helps.where((h) => h.isMine).firstOrNull;
+  MeshHelp? get newHelp => isHelpOn ? _helps.where((h) => !h.isMine && !_helpSeen.contains(h.id)).firstOrNull : null;
+
+  Future<void> callForHelp(int reason, String place) async {
+    _helps = await mesh.callForHelp(reason, name: status?.name ?? '', place: place);
+    notifyListeners();
+  }
+
+  Future<void> endHelp() async {
+    _helps = await mesh.endHelp();
+    notifyListeners();
+  }
+
+  Future<void> answerHelp(MeshHelp h, bool isComing) async {
+    _helpSeen.add(h.id);
+    notifyListeners();
+    if (isComing) _helps = await mesh.comeToHelp(h.id, name: status?.name ?? '');
+  }
+
+  Future<void> setHelpOn(bool on) => _do(() async => isHelpOn = on);
+
   Profile? profileOf(int? contact) => _profiles[contact];
   ui.Image? faceOf(int? contact) => _faces[contact];
   ui.Image? get myFace => _faces[0];
@@ -289,9 +324,38 @@ class ChatStore extends ChangeNotifier {
     on && number != null ? _checked[contact] = number : _checked.remove(contact);
   });
 
-  List<Chat> get chats {
+  /// The hidden list is open. Closes when the app is left.
+  bool isShowingHidden = false;
+
+  List<Chat> get chats => _list(false);
+  List<Chat> get hiddenChats => isShowingHidden ? _list(true) : [];
+
+  /// Contacts to offer in lists. Leaves out the hidden ones.
+  List<MeshContact> get people => contacts.values.where((c) => !(_chats['c${c.id}']?.isHidden ?? false)).toList();
+
+  Future<void> setHidden(Chat c, bool on) => _do(() async => c.isHidden = on);
+
+  void showHidden(bool on) {
+    if (isShowingHidden == on) return;
+    isShowingHidden = on;
+    notifyListeners();
+  }
+
+  /// Checks a face or finger, if that is on.
+  Future<bool> checkFace(String title) async {
+    if (!(biometrics?.isOn ?? false)) return false;
+    try {
+      return await checkPin(await mesh.biometricPin(title: title, cancel: 'Use PIN')) == null;
+    } on MeshException {
+      return false;
+    }
+  }
+
+  List<Chat> _list(bool hidden) {
     DateTime when(Chat c) => c.last?.at ?? DateTime(1970);
-    return _chats.values.where((c) => c.isGroup ? groups.containsKey(c.group) : contacts.containsKey(c.contact)).toList()
+    return _chats.values
+        .where((c) => c.isHidden == hidden && (c.isGroup ? groups.containsKey(c.group) : contacts.containsKey(c.contact)))
+        .toList()
       ..sort((a, b) => when(b).compareTo(when(a)));
   }
 
@@ -366,6 +430,7 @@ class ChatStore extends ChangeNotifier {
       look = j['look'] as String;
       lockAfter = j['lock_after'] as int? ?? 60;
       _hasRelay = j['has_relay'] == true;
+      isHelpOn = j['help'] != false;
       lost = [...?(j['lost'] as List?)?.cast<String>()];
       _moved.addAll([...?(j['moved'] as List?)?.cast<int>()]);
       for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
@@ -415,6 +480,7 @@ class ChatStore extends ChangeNotifier {
     _events?.cancel();
     _events = null;
     _open = null;
+    isShowingHidden = false;
     _chats.clear();
     _checked.clear();
     _moved.clear();
@@ -502,6 +568,7 @@ class ChatStore extends ChangeNotifier {
   Duration get _patience => Duration(seconds: lockAfter < 0 || !isPicking ? lockAfter : lockAfter.clamp(300, 1 << 20));
 
   void left() {
+    if (!isPicking) showHidden(false);
     if (stage != Stage.ready || lockAfter < 0 || !(status?.hasPin ?? false)) return;
     _leftAt ??= DateTime.now();
     _leaving?.cancel();
@@ -556,6 +623,9 @@ class ChatStore extends ChangeNotifier {
     foundBackup = isRecovered = false;
     lockAfter = 60;
     _hasRelay = false;
+    isHelpOn = true;
+    _helps = [];
+    _helpSeen.clear();
     _go(Stage.welcome);
   }
 
@@ -574,6 +644,7 @@ class ChatStore extends ChangeNotifier {
       'look': look,
       'lock_after': lockAfter,
       if (_hasRelay) 'has_relay': true,
+      if (!isHelpOn) 'help': false,
       if (lost.isNotEmpty) 'lost': lost,
       if (_moved.isNotEmpty) 'moved': _moved.toList(),
       'checked': {for (final c in _checked.entries) '${c.key}': c.value},
@@ -670,6 +741,8 @@ class ChatStore extends ChangeNotifier {
   Future<void> _tick() async {
     try {
       status = await mesh.status();
+      // Asked for and not waited for, because nothing tells of it while locked.
+      _helps = await mesh.helps();
       if (stage == Stage.ready && !status!.isLocked) await sweep(DateTime.now());
       notifyListeners();
     } on MeshException {
@@ -773,6 +846,8 @@ class ChatStore extends ChangeNotifier {
         if (!lost.contains(e.name)) lost.add(e.name);
       case MeshUnreadable():
         problem = 'A message from ${nameOf(e.contact)} could not be read.';
+      case MeshHelpChanged():
+        _helps = await mesh.helps();
       case MeshNearby() || MeshRadioChanged() || MeshLockedMessage():
         status = await mesh.status();
     }

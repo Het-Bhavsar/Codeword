@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:mesh_ble/mesh_ble.dart';
 
+import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
 import 'people.dart';
@@ -201,6 +202,20 @@ class SettingsPage extends StatelessWidget {
               onTap: () => saveCopy(context, store),
             ),
         ], note: 'The key brings back your account, contacts and groups. Chats stay only on this phone.'),
+        Section('Emergency', [
+          ListTile(
+            leading: Icon(Icons.campaign_outlined, color: l.warn),
+            title: const Text('Call for help nearby'),
+            subtitle: const Text('Over Bluetooth, without internet'),
+            onTap: () => openHelp(context, store),
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.notifications_active_outlined),
+            title: const Text('Show calls from others'),
+            value: store.isHelpOn,
+            onChanged: store.setHelpOn,
+          ),
+        ], note: 'You can also call from the lock screen. Your phone always passes calls on.'),
         Section('Connection', [
           ListTile(
             leading: const Icon(Icons.bluetooth),
@@ -283,12 +298,13 @@ class _RelayDialogState extends State<_RelayDialog> {
 
 /// Asks for the PIN again before something that could lock its owner out.
 /// Null if they went back.
-Future<String?> askPin(BuildContext context, ChatStore store) =>
-    Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => _AskPin(store)));
+Future<String?> askPin(BuildContext context, ChatStore store, {String title = 'First, your PIN now'}) =>
+    Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => _AskPin(store, title)));
 
 class _AskPin extends StatefulWidget {
-  const _AskPin(this.store);
+  const _AskPin(this.store, this.title);
   final ChatStore store;
+  final String title;
 
   @override
   State<_AskPin> createState() => _AskPinState();
@@ -312,6 +328,6 @@ class _AskPinState extends State<_AskPin> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(),
-    body: PinPad(title: 'First, your PIN now', note: _error, isError: _error != null, isBusy: _busy, onDone: _done),
+    body: PinPad(title: widget.title, note: _error, isError: _error != null, isBusy: _busy, onDone: _done),
   );
 }
