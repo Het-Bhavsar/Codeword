@@ -17,7 +17,12 @@ Petal shapeOf(ChatStore s, Chat c) => c.isGroup
     : unchecked;
 
 Future<void> openChat(BuildContext context, ChatStore store, Chat c, [Rect? Function()? from]) => Navigator.of(context).push(
-  GrowRoute<void>(from: from, shape: shapeOf(store, c), color: hueFor(seedOf(c)), builder: (_) => Tinted(hueFor(seedOf(c)), child: ChatPage(store, c))),
+  GrowRoute<void>(
+    from: from,
+    shape: shapeOf(store, c),
+    color: hueFor(seedOf(c)),
+    builder: (_) => Tinted(hueFor(seedOf(c)), child: ChatPage(store, c)),
+  ),
 );
 
 class HomePage extends StatefulWidget {
@@ -52,13 +57,10 @@ class _HomePageState extends State<HomePage> {
     final all = s.chats;
     // Large text needs the room for the list, which marks people in range too.
     final roomy = MediaQuery.sizeOf(context).height / MediaQuery.textScalerOf(context).scale(1) >= 620;
-    final near = find != null || !roomy
-        ? const <Chat>[]
-        : all.where((c) => !c.isGroup && s.isNearby(c.contact!)).take(mostNear).toList();
+    final near = find != null || !roomy ? const <Chat>[] : all.where((c) => !c.isGroup && s.isNearby(c.contact!)).take(mostNear).toList();
     // By number, so that nobody changes place while messages arrive.
     final people = [...near]..sort((a, b) => a.contact!.compareTo(b.contact!));
-    bool hit(Chat c) =>
-        s.titleOf(c).toLowerCase().contains(find!) || c.messages.any((m) => m.text.toLowerCase().contains(find));
+    bool hit(Chat c) => s.titleOf(c).toLowerCase().contains(find!) || c.messages.any((m) => m.text.toLowerCase().contains(find));
     final rows = all.where((c) => find == null || find.isEmpty ? !near.contains(c) : hit(c)).toList();
     return PopScope(
       canPop: _find == null,
@@ -93,6 +95,15 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                 ),
+              if (_find == null && s.lost.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                  child: Notice(
+                    'Add these people again: ${s.lost.join(', ')}. Your phones had not been in touch, so they could not come back.',
+                    action: 'OK',
+                    onAction: s.forgetLost,
+                  ),
+                ),
               AnimatedSize(
                 duration: ms(context, 420),
                 curve: Curves.easeInOutCubicEmphasized,
@@ -104,8 +115,7 @@ class _HomePageState extends State<HomePage> {
                       ? null
                       : NearField(
                           people: [
-                            for (final c in people)
-                              Someone(c.contact!, s.titleOf(c), isChecked: s.isChecked(c.contact), unread: c.unread),
+                            for (final c in people) Someone(c.contact!, s.titleOf(c), isChecked: s.isChecked(c.contact), unread: c.unread),
                           ],
                           onOpen: (who, from) => openChat(context, s, s.chatWith(contact: who.id), from),
                         ),
@@ -120,7 +130,9 @@ class _HomePageState extends State<HomePage> {
                 child: all.isEmpty
                     ? const _Empty()
                     : rows.isEmpty && find != null
-                    ? Center(child: Text('Nothing found', style: TextStyle(color: l.faint, fontSize: 17)))
+                    ? Center(
+                        child: Text('Nothing found', style: TextStyle(color: l.faint, fontSize: 17)),
+                      )
                     : ListView.builder(
                         padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
                         itemCount: rows.length,
@@ -153,18 +165,17 @@ class _HomePageState extends State<HomePage> {
       child: Row(
         spacing: 10,
         children: [
-          RoundButton(
-            Icons.search,
-            tooltip: 'Search',
-            size: 58,
-            onTap: s.chats.isEmpty ? null : () => setState(() => _find = ''),
-          ),
+          RoundButton(Icons.search, tooltip: 'Search', size: 58, onTap: s.chats.isEmpty ? null : () => setState(() => _find = '')),
           Expanded(
             child: Builder(
               builder: (here) => Press(
                 tooltip: 'Add someone',
                 onTap: () => Navigator.of(context).push(
-                  GrowRoute<void>(from: placeOf(here), color: sun, builder: (_) => Theme(data: sunTheme(), child: AddPage(s))),
+                  GrowRoute<void>(
+                    from: placeOf(here),
+                    color: sun,
+                    builder: (_) => Theme(data: sunTheme(), child: AddPage(s)),
+                  ),
                 ),
                 child: Container(
                   height: 58,
@@ -194,8 +205,7 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           Builder(
-            builder: (here) =>
-                RoundButton(Icons.tune, tooltip: 'Settings', size: 58, onTap: () => _go(here, SettingsPage(s))),
+            builder: (here) => RoundButton(Icons.tune, tooltip: 'Settings', size: 58, onTap: () => _go(here, SettingsPage(s))),
           ),
         ],
       ),
@@ -226,7 +236,11 @@ class _Top extends StatelessWidget {
             child: AnimatedSwitcher(
               duration: ms(context, 300),
               layoutBuilder: (now, old) => Stack(alignment: Alignment.centerLeft, children: [...old, ?now]),
-              child: Text(title, key: ValueKey(title), style: const TextStyle(fontSize: 34, height: 1.1, fontWeight: FontWeight.w800)),
+              child: Text(
+                title,
+                key: ValueKey(title),
+                style: const TextStyle(fontSize: 34, height: 1.1, fontWeight: FontWeight.w800),
+              ),
             ),
           ),
           if (st != null)
@@ -323,8 +337,7 @@ class _ChatRow extends StatelessWidget {
                           style: const TextStyle(fontSize: 19, height: 1.2, fontWeight: FontWeight.w600),
                         ),
                       ),
-                      if (!chat.isGroup && store.isNearby(chat.contact!))
-                        const Icon(Icons.bluetooth, size: 18, semanticLabel: 'In range'),
+                      if (!chat.isGroup && store.isNearby(chat.contact!)) const Icon(Icons.bluetooth, size: 18, semanticLabel: 'In range'),
                     ],
                   ),
                   Row(
@@ -339,9 +352,7 @@ class _ChatRow extends StatelessWidget {
                       ],
                       Expanded(
                         child: Text(
-                          m == null
-                              ? 'Say hello'
-                              : '${chat.isGroup && !m.isMine ? '${store.nameOf(m.from)}: ' : ''}${shortText(m)}',
+                          m == null ? 'Say hello' : '${chat.isGroup && !m.isMine ? '${store.nameOf(m.from)}: ' : ''}${shortText(m)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(

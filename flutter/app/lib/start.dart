@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'look.dart';
 import 'motion.dart';
+import 'setup.dart';
 import 'store.dart';
 
 class LoadingPage extends StatelessWidget {
@@ -19,7 +22,7 @@ class LoadingPage extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(_explain(store.problem!), textAlign: TextAlign.center),
+                  Text(explain(store.problem!), textAlign: TextAlign.center),
                   const SizedBox(height: 20),
                   FilledButton(onPressed: () => store.start(''), child: const Text('Try again')),
                 ],
@@ -29,7 +32,7 @@ class LoadingPage extends StatelessWidget {
   );
 }
 
-String _explain(String code) => switch (code) {
+String explain(String code) => switch (code) {
   'NoPermission' => 'Bluetooth is not allowed. Turn it on for $appName in your phone’s settings.',
   'Damaged' => 'The saved data could not be read.',
   _ => 'Could not start ($code).',
@@ -81,7 +84,7 @@ class _WelcomePageState extends State<WelcomePage> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'No phone number, no account, no AI. Only you and the people you write to can read your chats.',
+                  'No phone number, no email, no AI. Only you and the people you write to can read your chats.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Look.of(context).faint, fontSize: 17.5, height: 1.4),
                 ),
@@ -99,9 +102,25 @@ class _WelcomePageState extends State<WelcomePage> {
                 Text(
                   problem == null
                       ? 'Your phone will ask to use Bluetooth. That is how messages travel without internet.'
-                      : _explain(problem),
+                      : explain(problem),
                   textAlign: TextAlign.center,
                   style: TextStyle(color: problem == null ? Look.of(context).faint : Look.of(context).warn, fontSize: 15, height: 1.35),
+                ),
+                const SizedBox(height: 14),
+                Builder(
+                  builder: (here) => TextButton(
+                    onPressed: () => Navigator.of(context).push(
+                      GrowRoute<void>(
+                        from: placeOf(here),
+                        color: sun,
+                        builder: (_) => Theme(data: sunTheme(), child: RecoverPage(widget.store)),
+                      ),
+                    ),
+                    child: Text(
+                      widget.store.foundBackup ? 'Your old account was found. Bring it back' : 'I have a recovery key',
+                      style: TextStyle(color: Look.of(context).text, fontSize: 17, fontWeight: FontWeight.w700),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -123,27 +142,99 @@ class LockPage extends StatefulWidget {
 class _LockPageState extends State<LockPage> {
   String? _error;
   bool _busy = false;
+  Timer? _clock;
+  DateTime? _until;
+  late final AppLifecycleListener _life;
 
-  Future<void> _try(String pin) async {
-    setState(() => _busy = true);
-    final e = await widget.store.unlock(pin);
-    if (mounted) {
-      setState(() {
-        _busy = false;
-        _error = e;
-      });
-    }
+  ChatStore get s => widget.store;
+
+  @override
+  void initState() {
+    super.initState();
+    _wait();
+    final now = WidgetsBinding.instance.lifecycleState;
+    // It may have locked in a pocket, where there is no one to ask.
+    var asked = now == null || now == AppLifecycleState.resumed;
+    _life = AppLifecycleListener(
+      onResume: () {
+        if (!asked) _face();
+        asked = true;
+      },
+    );
+    if (asked) WidgetsBinding.instance.addPostFrameCallback((_) => _face());
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: PinPad(title: 'Enter your PIN', note: _error, isError: _error != null, isBusy: _busy, onDone: _try),
-    ),
-  );
+  void dispose() {
+    _clock?.cancel();
+    _life.dispose();
+    super.dispose();
+  }
+
+  void _wait() {
+    final wait = s.status?.wait ?? Duration.zero;
+    _clock?.cancel();
+    _until = null;
+    if (wait == Duration.zero) return;
+    _until = DateTime.now().add(wait);
+    _clock = Timer.periodic(const Duration(seconds: 1), (t) {
+      setState(() {
+        if (DateTime.now().isBefore(_until!)) return;
+        t.cancel();
+        _until = null;
+        _error = null;
+      });
+    });
+  }
+
+  Future<void> _face() async {
+    if (!(s.biometrics?.isOn ?? false) || _busy || !mounted) return;
+    await _run(s.unlockWithFace);
+  }
+
+  Future<void> _run(Future<String?> Function() job) async {
+    setState(() => _busy = true);
+    final e = await job();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = e == '' ? null : e;
+      _wait();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final left = _until?.difference(DateTime.now());
+    final face = s.biometrics;
+    return Scaffold(
+      body: SafeArea(
+        child: PinPad(
+          title: 'Enter your PIN',
+          note: left == null ? _error : 'Too many tries. Next one in ${_short(left)}.',
+          isError: _error != null || left != null,
+          isBusy: _busy,
+          isOff: left != null,
+          onDone: (pin) => _run(() => s.unlock(pin)),
+          extra: face != null && face.isOn ? (faceIcon(face), 'Use ${face.name}', _face) : null,
+        ),
+      ),
+    );
+  }
 }
 
-/// Takes 4 to 12 digits.
+String _short(Duration d) {
+  final s = d.inSeconds + 1;
+  return s < 60
+      ? '$s seconds'
+      : s < 3600
+      ? '${(s / 60).ceil()} minutes'
+      : '${(s / 3600).ceil()} hours';
+}
+
+const pinDigits = 6;
+
+/// Takes 6 digits, and is done at the last one.
 class PinPad extends StatefulWidget {
   const PinPad({
     super.key,
@@ -152,13 +243,19 @@ class PinPad extends StatefulWidget {
     this.note,
     this.isError = false,
     this.isBusy = false,
+    this.isOff = false,
+    this.extra,
   });
 
   final String title;
   final String? note;
   final bool isError;
   final bool isBusy;
+  final bool isOff;
   final void Function(String pin) onDone;
+
+  /// One more key: its icon, what it is for, and what it does.
+  final (IconData, String, VoidCallback)? extra;
 
   @override
   State<PinPad> createState() => _PinPadState();
@@ -168,18 +265,22 @@ class _PinPadState extends State<PinPad> {
   String _pin = '';
   int _shakes = 0;
 
+  bool get _ready => !widget.isBusy && !widget.isOff;
+
   @override
   void didUpdateWidget(PinPad old) {
     super.didUpdateWidget(old);
     if (widget.isError && (old.isBusy || !old.isError) && !widget.isBusy) _shakes++;
   }
 
-  void _digit(int d) {
+  Future<void> _digit(int d) async {
+    if (_pin.length >= pinDigits) return;
     HapticFeedback.selectionClick();
-    if (_pin.length < 12) setState(() => _pin += '$d');
-  }
-
-  void _done() {
+    setState(() => _pin += '$d');
+    if (_pin.length < pinDigits) return;
+    // Lets the last shape land.
+    await Future<void>.delayed(ms(context, 220));
+    if (!mounted) return;
     final pin = _pin;
     setState(() => _pin = '');
     widget.onDone(pin);
@@ -188,15 +289,12 @@ class _PinPadState extends State<PinPad> {
   @override
   Widget build(BuildContext context) {
     final l = Look.of(context);
-    final hue = hues[_pin.length % hues.length];
-    Widget key(Widget child, VoidCallback? onTap, {String? label, bool strong = false}) => Press(
+    Widget key(Widget child, VoidCallback? onTap, {String? label, Petal shape = unchecked, Color? color}) => Press(
       label: label,
-      onTap: widget.isBusy ? null : onTap,
-      child: Morph(
-        strong && onTap != null ? const Petal(6, .1) : unchecked,
-        color: strong && onTap != null ? hue : l.raised,
-        size: 78,
-        child: child,
+      onTap: _ready ? onTap : null,
+      child: Opacity(
+        opacity: widget.isOff ? .4 : 1,
+        child: Morph(shape, color: color ?? l.raised, size: 78, child: child),
       ),
     );
     Widget digit(int d) => key(Text('$d', style: const TextStyle(fontSize: 31, height: 1.1, fontWeight: FontWeight.w600)), () => _digit(d));
@@ -204,41 +302,47 @@ class _PinPadState extends State<PinPad> {
       padding: const EdgeInsets.only(top: 16),
       child: Row(mainAxisAlignment: MainAxisAlignment.center, spacing: 24, children: keys),
     );
+    final extra = widget.extra;
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           children: [
-            Text(widget.title, style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+            Text(
+              widget.title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w800),
+            ),
             const SizedBox(height: 22),
-            SizedBox(
-              height: 30,
-              child: widget.isBusy
-                  ? const SizedBox.square(dimension: 26, child: CircularProgressIndicator(strokeWidth: 3))
-                  : Shake(
-                      count: _shakes,
-                      child: FittedBox(
+            Semantics(
+              label: '${_pin.length} of $pinDigits digits',
+              child: SizedBox(
+                height: 30,
+                child: widget.isBusy
+                    ? const SizedBox.square(dimension: 26, child: CircularProgressIndicator(strokeWidth: 3))
+                    : Shake(
+                        count: _shakes,
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
-                          spacing: 8,
+                          spacing: 9,
                           children: [
-                            for (var i = 0; i < (_pin.length < 4 ? 4 : _pin.length); i++)
+                            for (var i = 0; i < pinDigits; i++)
                               Morph(
                                 i < _pin.length ? checkedShape(i) : unchecked,
                                 color: i < _pin.length ? hues[i % hues.length] : l.line,
-                                size: 28,
+                                size: 29,
                                 spins: .5,
                               ),
                           ],
                         ),
                       ),
-                    ),
+              ),
             ),
             const SizedBox(height: 14),
             Text(
               widget.note ?? '',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 16, color: widget.isError ? l.warn : l.faint),
+              style: TextStyle(fontSize: 16, height: 1.3, color: widget.isError ? l.warn : l.faint),
             ),
             for (final r in [
               [1, 2, 3],
@@ -247,17 +351,21 @@ class _PinPadState extends State<PinPad> {
             ])
               row([for (final d in r) digit(d)]),
             row([
+              if (extra == null)
+                const SizedBox(width: 78)
+              else
+                key(
+                  Icon(extra.$1, size: 34, color: ink),
+                  extra.$3,
+                  label: extra.$2,
+                  shape: const Petal(6, .1),
+                  color: hues[2],
+                ),
+              digit(0),
               key(
                 const Icon(Icons.backspace_outlined),
                 _pin.isEmpty ? null : () => setState(() => _pin = _pin.substring(0, _pin.length - 1)),
                 label: 'Delete a digit',
-              ),
-              digit(0),
-              key(
-                Icon(Icons.arrow_forward, size: 30, color: _pin.length < 4 ? l.faint : ink),
-                _pin.length < 4 ? null : _done,
-                label: 'Done',
-                strong: true,
               ),
             ]),
           ],
@@ -265,4 +373,51 @@ class _PinPadState extends State<PinPad> {
       ),
     );
   }
+}
+
+/// Asks for a new PIN twice.
+class NewPin extends StatefulWidget {
+  const NewPin({super.key, required this.onDone, this.isDecoy = false, this.note = ''});
+  final bool isDecoy;
+  final String note;
+  final void Function(String pin) onDone;
+
+  @override
+  State<NewPin> createState() => _NewPinState();
+}
+
+class _NewPinState extends State<NewPin> {
+  String? _first;
+  String? _error;
+
+  void _done(String pin) {
+    if (_first == pin) return widget.onDone(pin);
+    setState(() {
+      _error = _first != null
+          ? 'They did not match. Start again.'
+          : isEasy(pin)
+          ? 'That one is easy to guess. Pick another.'
+          : null;
+      _first = _error == null ? pin : null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PinPad(
+    title: _first != null
+        ? 'Type it again'
+        : widget.isDecoy
+        ? 'New decoy PIN'
+        : 'Pick a 6-digit PIN',
+    note: _error ?? (_first == null ? widget.note : ''),
+    isError: _error != null,
+    onDone: _done,
+  );
+}
+
+/// What people try first: one digit six times, or six in a row.
+bool isEasy(String pin) {
+  final d = pin.codeUnits;
+  return const [0, 1, -1].any((step) => [for (var i = 1; i < d.length; i++) d[i] - d[i - 1]].every((x) => x == step)) ||
+      RegExp(r'^(\d{2})\1\1$|^(\d{3})\2$').hasMatch(pin);
 }

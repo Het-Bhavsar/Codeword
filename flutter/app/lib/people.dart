@@ -26,8 +26,7 @@ class QrCodeView extends StatelessWidget {
 }
 
 class _QrPainter extends CustomPainter {
-  _QrPainter(this.text)
-    : image = QrImage(QrCode(payload: QrPayload.fromString(text), errorCorrectLevel: QrErrorCorrectLevel.low));
+  _QrPainter(this.text) : image = QrImage(QrCode(payload: QrPayload.fromString(text), errorCorrectLevel: QrErrorCorrectLevel.low));
   final String text;
   final QrImage image;
 
@@ -61,6 +60,7 @@ class _AddPageState extends State<AddPage> {
   final _paste = TextEditingController();
   String? _code;
   String? _answerFor;
+  bool _hasTwin = false;
   String? _error;
 
   @override
@@ -97,6 +97,7 @@ class _AddPageState extends State<AddPage> {
         _code = r.answer;
         _answerFor = name;
         _error = null;
+        _hasTwin = widget.store.twinOf(r.contact) != null;
       });
     } on MeshException {
       if (mounted) setState(() => _error = 'That code did not work. It may be cut off or already used.');
@@ -119,6 +120,14 @@ class _AddPageState extends State<AddPage> {
                   : '$_answerFor is added. Now send this answer back, so they can add you.',
               style: const TextStyle(fontSize: 21, height: 1.25, fontWeight: FontWeight.w700),
             ),
+            if (_hasTwin)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Notice(
+                  'You already have $_answerFor, with a different key. If this is meant to be the same person, '
+                  'ask them in person or on a call before you trust it.',
+                ),
+              ),
             const SizedBox(height: 16),
             Center(
               child: code == null
@@ -242,12 +251,7 @@ class _NewGroupPageState extends State<NewGroupPage> {
                                 scale: 0,
                                 turn: -2,
                                 curve: bouncy,
-                                child: Avatar(
-                                  widget.store.nameOf(id),
-                                  seed: id,
-                                  size: 64,
-                                  isChecked: widget.store.isChecked(id),
-                                ),
+                                child: Avatar(widget.store.nameOf(id), seed: id, size: 64, isChecked: widget.store.isChecked(id)),
                               ),
                           ],
                         ),
@@ -272,10 +276,8 @@ class _NewGroupPageState extends State<NewGroupPage> {
             padding: const EdgeInsets.all(16),
             child: ListenableBuilder(
               listenable: _name,
-              builder: (_, _) => FilledButton(
-                onPressed: _picked.isEmpty || _name.text.trim().isEmpty ? null : _make,
-                child: const Text('Make group'),
-              ),
+              builder: (_, _) =>
+                  FilledButton(onPressed: _picked.isEmpty || _name.text.trim().isEmpty ? null : _make, child: const Text('Make group')),
             ),
           ),
         ],
@@ -293,10 +295,25 @@ const _times = <(Duration?, String)>[
 ];
 
 /// About one person or group.
-class InfoPage extends StatelessWidget {
+class InfoPage extends StatefulWidget {
   const InfoPage(this.store, this.chat, {super.key});
   final ChatStore store;
   final Chat chat;
+
+  @override
+  State<InfoPage> createState() => _InfoPageState();
+}
+
+class _InfoPageState extends State<InfoPage> {
+  ChatStore get store => widget.store;
+  Chat get chat => widget.chat;
+
+  @override
+  void initState() {
+    super.initState();
+    // The quantum lock starts without an event.
+    store.refresh();
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: store, builder: (context, _) => _page(context));
@@ -324,12 +341,20 @@ class InfoPage extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 12),
-            Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w800)),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w800),
+            ),
             if (!chat.isGroup)
               Padding(
                 padding: const EdgeInsets.fromLTRB(32, 4, 32, 0),
                 child: Text(
-                  checked ? 'Checked. You compared safety numbers.' : 'Not checked yet. Compare the number below to give them petals.',
+                  store.hasMoved(chat.contact)
+                      ? 'Moved to another phone. Ask them if that was really them.'
+                      : checked
+                      ? 'Checked. You compared safety numbers.'
+                      : 'Not checked yet. Compare the number below to give them petals.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: l.faint, fontSize: 16, height: 1.35),
                 ),
@@ -346,7 +371,12 @@ class InfoPage extends StatelessWidget {
                             .join()
                             .trim(),
                         textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 20, height: 1.6, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]),
+                        style: const TextStyle(
+                          fontSize: 20,
+                          height: 1.6,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
                       const SizedBox(height: 8),
                       Text(
@@ -373,11 +403,29 @@ class InfoPage extends StatelessWidget {
                   ),
                 ),
               ]),
+            if (store.contacts[chat.contact] case final c?)
+              Section('Encryption', [
+                ListTile(
+                  leading: Icon(c.isQuantumSafe ? Icons.verified_user_outlined : Icons.hourglass_empty),
+                  title: Text(c.isQuantumSafe ? 'Ready for quantum computers' : 'Quantum protection starts soon'),
+                  subtitle: Text(
+                    c.isQuantumSafe
+                        ? 'What you send is also locked with ML-KEM-1024.'
+                        : 'It turns on once your two phones have been in touch. Until then, messages have the usual encryption.',
+                  ),
+                ),
+              ]),
             if (group != null)
               Section('${group.members.length + 1} people', [
-                const ListTile(leading: SizedBox(width: 42, child: Icon(Icons.person)), title: Text('You')),
+                const ListTile(
+                  leading: SizedBox(width: 42, child: Icon(Icons.person)),
+                  title: Text('You'),
+                ),
                 for (final id in group.members)
-                  ListTile(leading: Avatar(store.nameOf(id), seed: id, size: 42, isChecked: store.isChecked(id)), title: Text(store.nameOf(id))),
+                  ListTile(
+                    leading: Avatar(store.nameOf(id), seed: id, size: 42, isChecked: store.isChecked(id)),
+                    title: Text(store.nameOf(id)),
+                  ),
                 if (group.strangers > 0)
                   ListTile(
                     leading: Icon(Icons.info_outline, color: l.warn),
@@ -415,6 +463,45 @@ class InfoPage extends StatelessWidget {
   }
 }
 
+/// Something to be careful about.
+class Notice extends StatelessWidget {
+  const Notice(this.text, {super.key, this.action, this.onAction});
+  final String text;
+  final String? action;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+    decoration: BoxDecoration(color: const Color(0xFFFFE3A8), borderRadius: BorderRadius.circular(22)),
+    child: Row(
+      spacing: 12,
+      children: [
+        const Icon(Icons.warning_amber_rounded, color: Color(0xFF5A3A00)),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(text, style: const TextStyle(fontSize: 16, height: 1.3, color: Color(0xFF3D2800))),
+              if (action != null)
+                Press(
+                  onTap: onAction,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8, bottom: 4, right: 20),
+                    child: Text(
+                      action!,
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Color(0xFF3D2800)),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 /// A titled group of rows on a raised card.
 class Section extends StatelessWidget {
   const Section(this.title, this.children, {super.key, this.note});
@@ -433,7 +520,10 @@ class Section extends StatelessWidget {
           if (title != null)
             Padding(
               padding: const EdgeInsets.only(left: 14, bottom: 7),
-              child: Text(title!, style: TextStyle(color: l.faint, fontSize: 16, fontWeight: FontWeight.w600)),
+              child: Text(
+                title!,
+                style: TextStyle(color: l.faint, fontSize: 16, fontWeight: FontWeight.w600),
+              ),
             ),
           Material(
             color: l.raised,

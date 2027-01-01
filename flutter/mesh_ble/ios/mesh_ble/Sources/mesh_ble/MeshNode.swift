@@ -5,6 +5,8 @@ enum Action {
   /// `name` is the file to replace, such as `state`.
   case save(name: String, Data)
   case http(id: UInt64, method: String, url: String, body: Data)
+  /// The sealed account, for a place that the phone backs up.
+  case saveBackup(Data)
   case wipe
   case write(link: UInt64, chunk: Data)
   case close(link: UInt64)
@@ -24,6 +26,14 @@ final class Node {
     let packed = files.isEmpty ? [] : Self.sized(files[0]) + Self.sized(files[1]) + [UInt8](files[2])
     let (k, f, n) = ([UInt8](key), packed, Array(name.utf8))
     guard let h = mesh_open(k, k.count, f, f.count, n, n.count, now()) else { return nil }
+    handle = h
+    self.now = now
+  }
+
+  /// Nil if the words do not open this backup.
+  init?(key: Data, words: String, backup: Data, now: @escaping () -> UInt64) {
+    let (k, w, f) = ([UInt8](key), Array(words.utf8), [UInt8](backup))
+    guard let h = mesh_recover(k, k.count, w, w.count, f, f.count, now()) else { return nil }
     handle = h
     self.now = now
   }
@@ -86,6 +96,7 @@ final class Node {
           id: id, method: String(decoding: b[1..<urlAt - 2], as: UTF8.self),
           url: String(decoding: b[urlAt..<bodyAt], as: UTF8.self), body: Data(b[bodyAt...])))
       case 10: out.append(.wipe)
+      case 12: out.append(.saveBackup(body))
       case 2: out.append(.write(link: id, chunk: body))
       case 3: out.append(.close(link: id))
       case 4: out.append(.event(String(decoding: body, as: UTF8.self)))

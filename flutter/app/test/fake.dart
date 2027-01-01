@@ -3,6 +3,11 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+const _list = [
+  'ocean', 'tiger', 'velvet', 'ladder', 'cousin', 'museum', 'pepper', 'glory', 'sunset', 'anchor', 'winter', 'random', //
+  'fabric', 'output', 'jungle', 'noble', 'quick', 'silver', 'harbor', 'echo', 'merit', 'canyon', 'yellow', 'bridge',
+];
+
 /// Stands in for the phone side: answers commands and sends events.
 class FakePhone {
   FakePhone(WidgetTester tester) {
@@ -10,11 +15,14 @@ class FakePhone {
     m.setMockMethodCallHandler(const MethodChannel('mesh_ble'), _call);
     m.setMockStreamHandler(
       const EventChannel('mesh_ble/events'),
-      MockStreamHandler.inline(onListen: (_, s) {
-        _sink = s;
-      }, onCancel: (_) {
-        _sink = null;
-      }),
+      MockStreamHandler.inline(
+        onListen: (_, s) {
+          _sink = s;
+        },
+        onCancel: (_) {
+          _sink = null;
+        },
+      ),
     );
     m.setMockMethodCallHandler(SystemChannels.platform, (c) async {
       if (c.method == 'Clipboard.setData') clipboard = (c.arguments as Map)['text'] as String;
@@ -30,6 +38,10 @@ class FakePhone {
   String pin = '', chats = '';
   List<Map<String, Object?>> contacts = [], groups = [];
   List<int> nearby = [];
+  List<Object?>? biometrics;
+  String? facePin, recovery, backup;
+  int wait = 0;
+  bool refusesFace = false, exported = false;
   final commands = <Map<String, dynamic>>[];
   final kept = <Map<String, Object?>>[];
   final files = <int, Uint8List>{};
@@ -51,6 +63,27 @@ class FakePhone {
         return true;
       case 'start':
         isSetUp = true;
+      case 'biometrics':
+        return biometrics == null ? null : [biometrics![0], facePin != null];
+      case 'saveBiometric':
+        if (refusesFace) throw PlatformException(code: 'Cancelled');
+        facePin = (call.arguments as List)[2] as String;
+      case 'biometricPin':
+        if (refusesFace) throw PlatformException(code: 'Cancelled');
+        return facePin;
+      case 'clearBiometric':
+        facePin = null;
+      case 'hasBackup':
+        return backup != null;
+      case 'exportBackup':
+        return exported = true;
+      case 'pickBackup':
+        return Uint8List.fromList([1]);
+      case 'recover':
+        if ((call.arguments as List)[0] != 'the right words') throw PlatformException(code: 'WrongWords');
+        contacts = [
+          {'id': 1, 'name': 'Ben Roy', 'safety': '11111 22222'},
+        ];
       case 'openFile':
         return files[call.arguments as int];
       case 'deleteFile':
@@ -59,7 +92,9 @@ class FakePhone {
         final [String json, Uint8List data] = call.arguments as List;
         commands.add(jsonDecode(json) as Map<String, dynamic>);
         files[_next] = data;
-        return jsonEncode({'ok': {'msg': 'm$_next', 'stored': _next++}});
+        return jsonEncode({
+          'ok': {'msg': 'm$_next', 'stored': _next++},
+        });
       case 'command':
         final c = jsonDecode(call.arguments as String) as Map<String, dynamic>;
         commands.add(c);
@@ -78,13 +113,15 @@ class FakePhone {
       case 'ack':
         kept.removeWhere((e) => (e['id']! as int) <= (c['up_to'] as int));
       case 'contacts':
-        return contacts;
+        return [
+          for (final c in contacts) {'quantum': false, 'recoverable': false, ...c},
+        ];
       case 'groups':
         return groups;
       case 'status':
         return {
           'links': nearby.length, 'carrying': 0, 'locked': locked, 'has_pin': hasPin, //
-          'relay': relay, 'online': online, 'nearby': nearby,
+          'has_recovery': recovery != null, 'wait_secs': wait, 'relay': relay, 'online': online, 'nearby': nearby,
         };
       case 'load_chats':
         return {'chats': chats};
@@ -93,6 +130,14 @@ class FakePhone {
       case 'set_pin':
         pin = c['pin'] as String;
         hasPin = true;
+      case 'check_pin':
+        if (c['pin'] != pin) return 'WrongPin';
+      case 'new_recovery':
+        return {
+          'words': [for (var i = 0; i < 24; i++) _list[i]].join(' '),
+        };
+      case 'keep_recovery':
+        recovery = c['words'] as String;
       case 'lock':
         locked = true;
       case 'unlock':
@@ -123,7 +168,17 @@ class FakePhone {
     return <String, Object>{};
   }
 
-  Map<String, Object?> message(int from, String id, String text, {String? group, String? replyTo, DateTime? at, int? vanish, Object? file, List<Object> warnings = const []}) => {
+  Map<String, Object?> message(
+    int from,
+    String id,
+    String text, {
+    String? group,
+    String? replyTo,
+    DateTime? at,
+    int? vanish,
+    Object? file,
+    List<Object> warnings = const [],
+  }) => {
     'type': 'message', 'contact': from, 'name': 'x', 'msg': id, 'text': text, 'group': group, 'reply_to': replyTo, //
     'sent_at': (at ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000, 'vanish_secs': vanish, 'file': file, 'warnings': warnings,
   };

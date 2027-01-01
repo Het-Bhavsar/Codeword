@@ -20,6 +20,7 @@ fun main(args: Array<String>) {
                 is Action.Event -> got += "$i ${a.json}"
                 is Action.Reply -> reply = a.json
                 is Action.Save -> if (i == 1) disk[a.name] = a.data
+                is Action.SaveBackup -> disk["backup"] = a.data
                 is Action.Http -> asked += "${a.method} ${a.url} ${a.body.size}"
                 else -> {}
             }
@@ -38,12 +39,18 @@ fun main(args: Array<String>) {
     val junk = listOf(byteArrayOf(1), byteArrayOf(2), ByteArray(0))
     check(MeshNode.open(ByteArray(32) { 1 }, junk, "") { 0 } == null)
 
-    run(1, phones[1].command("""{"cmd":"set_pin","pin":"2468"}"""))
+    run(1, phones[1].command("""{"cmd":"set_pin","pin":"246810"}"""))
     val files = listOf(disk["state"]!!, disk["vault"]!!, ByteArray(0))
     val again = MeshNode.open(ByteArray(32) { 2 }, files, "") { 1_800_000_000 }!!
     check("\"locked\":true" in run(1, again.command("""{"cmd":"status"}""")))
-    run(1, again.command("""{"cmd":"unlock","pin":"2468"}"""))
+    run(1, again.command("""{"cmd":"unlock","pin":"246810"}"""))
     check("\"locked\":false" in run(1, again.command("""{"cmd":"status"}""")))
+
+    val words = Regex("\"words\":\"([^\"]+)\"").find(run(0, phones[0].command("""{"cmd":"new_recovery"}""")))!!.groupValues[1]
+    run(0, phones[0].command("""{"cmd":"keep_recovery","words":"$words"}"""))
+    check(MeshNode.recover(ByteArray(32) { 3 }, "$words x", disk["backup"]!!) { 0 } == null)
+    val back = MeshNode.recover(ByteArray(32) { 3 }, words, disk["backup"]!!) { 1_800_000_000 }!!
+    check("\"has_recovery\":false" in run(0, back.command("""{"cmd":"status"}""")))
 
     run(0, phones[0].command("""{"cmd":"set_relay","url":"https://relay.example"}"""))
     val send = """{"cmd":"send_file","contact":1,"name":"a.bin","mime":"x/y","caption":""}"""
@@ -53,5 +60,5 @@ fun main(args: Array<String>) {
     check(phones[0].answered(999, null).isEmpty() && phones[0].openFile(byteArrayOf(1, 2)) == null)
     check(phones[0].command("""{"cmd":"wipe"}""").first() is Action.Wipe)
     phones[0].close()
-    println("Kotlin bridge: message, PIN, file and wipe work")
+    println("Kotlin bridge: message, PIN, recovery, file and wipe work")
 }

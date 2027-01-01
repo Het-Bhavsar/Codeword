@@ -4,6 +4,7 @@ import 'package:mesh_ble/mesh_ble.dart';
 import 'look.dart';
 import 'motion.dart';
 import 'people.dart';
+import 'setup.dart';
 import 'start.dart';
 import 'store.dart';
 
@@ -12,16 +13,66 @@ class SettingsPage extends StatelessWidget {
   final ChatStore store;
 
   Future<void> _pin(BuildContext context, {bool decoy = false}) async {
-    final pin = await Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => NewPinPage(decoy: decoy)));
+    if (!await _allowed(context) || !context.mounted) return;
+    final pin = await Navigator.of(context).push<String>(
+      GrowRoute(
+        color: Look.of(context).raised,
+        builder: (context) => Scaffold(
+          appBar: AppBar(),
+          body: NewPin(
+            isDecoy: decoy,
+            note: decoy ? 'Give this one if someone forces you. It opens an empty app.' : '',
+            onDone: (pin) => Navigator.pop(context, pin),
+          ),
+        ),
+      ),
+    );
     if (pin == null) return;
+    final hadFace = store.biometrics?.isOn ?? false;
     try {
       await store.setPin(pin, decoy: decoy);
-      if (context.mounted) toast(context, decoy ? 'Decoy PIN set' : 'PIN set');
+      if (context.mounted) {
+        final lostFace = hadFace && !(store.biometrics?.isOn ?? false);
+        toast(
+          context,
+          '${decoy ? 'Decoy PIN set' : 'PIN set'}.'
+          '${lostFace ? ' ${store.biometrics?.name ?? 'Face or fingerprint'} is off now${decoy ? ', because it would open your real chats' : ''}.' : ''}',
+        );
+      }
     } on MeshException catch (e) {
       if (context.mounted) {
         toast(context, e.code == 'Wait' ? 'You just changed it. Try again in a minute.' : 'That PIN did not work.');
       }
     }
+  }
+
+  Future<bool> _allowed(BuildContext context) async => !(store.status?.hasPin ?? false) || await askPin(context, store) != null;
+
+  Future<void> _face(BuildContext context, bool on) async {
+    if (!on) return store.turnOffFace();
+    final name = store.biometrics!.name;
+    final ok = await confirm(
+      context,
+      'Open with $name?',
+      'Someone can hold the phone to your face or finger against your will. That opens your real chats, also if you have a decoy PIN.',
+      'Turn on',
+    );
+    if (!ok || !context.mounted) return;
+    final pin = await askPin(context, store);
+    if (pin != null) await store.turnOnFace(pin);
+  }
+
+  Future<void> _newKey(BuildContext context) async {
+    if (!await _allowed(context) || !context.mounted) return;
+    await Navigator.of(context).push(
+      GrowRoute<void>(
+        color: Look.of(context).raised,
+        builder: (context) => Scaffold(
+          appBar: AppBar(),
+          body: SafeArea(child: RecoveryKey(store, onDone: () => Navigator.pop(context))),
+        ),
+      ),
+    );
   }
 
   Future<void> _relay(BuildContext context) async {
@@ -50,12 +101,40 @@ class SettingsPage extends StatelessWidget {
         Section(
           'Lock',
           [
-            ListTile(
-              leading: const Icon(Icons.pin_outlined),
-              title: Text(hasPin ? 'Change PIN' : 'Set a PIN'),
-              onTap: () => _pin(context),
-            ),
+            ListTile(leading: const Icon(Icons.pin_outlined), title: Text(hasPin ? 'Change PIN' : 'Set a PIN'), onTap: () => _pin(context)),
             if (hasPin) ...[
+              if (store.biometrics case final b?)
+                SwitchListTile(
+                  secondary: Icon(faceIcon(b)),
+                  title: Text('Open with ${b.name.startsWith('Face or') ? 'face or fingerprint' : b.name}'),
+                  value: b.isOn,
+                  onChanged: (on) => _face(context, on),
+                ),
+              ListTile(
+                leading: const Icon(Icons.timer_outlined),
+                title: const Text('Lock when I leave'),
+                subtitle: Text(_afters.firstWhere((a) => a.$1 == store.lockAfter, orElse: () => _afters[1]).$2),
+                onTap: () => showModalBottomSheet<void>(
+                  context: context,
+                  builder: (sheet) => SafeArea(
+                    minimum: const EdgeInsets.symmetric(vertical: 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final (seconds, name) in _afters)
+                          ListTile(
+                            title: Text(name),
+                            trailing: store.lockAfter == seconds ? const Icon(Icons.check) : null,
+                            onTap: () {
+                              Navigator.pop(sheet);
+                              store.setLockAfter(seconds);
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
               ListTile(
                 leading: const Icon(Icons.theater_comedy_outlined),
                 title: const Text('Decoy PIN'),
@@ -65,8 +144,29 @@ class SettingsPage extends StatelessWidget {
               ListTile(leading: const Icon(Icons.lock_outline), title: const Text('Lock now'), onTap: store.lock),
             ],
           ],
-          note: 'Messages still arrive while the app is locked. There is no way to recover a forgotten PIN.',
+          note:
+              'Messages still arrive while the app is locked. If you forget your PIN, the only way back is to delete everything '
+              'and use your recovery key. Your chats are gone then.',
         ),
+        Section('If you lose this phone', [
+          ListTile(
+            leading: Icon(Icons.key, color: st?.hasRecovery ?? true ? null : l.warn),
+            title: Text(st?.hasRecovery ?? true ? 'Make a new recovery key' : 'Make a recovery key'),
+            subtitle: Text(
+              st?.hasRecovery ?? true
+                  ? 'The old words stop working with new backups'
+                  : 'You have none. Without it, a lost phone is a lost account.',
+            ),
+            onTap: () => _newKey(context),
+          ),
+          if (st?.hasRecovery ?? false)
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: const Text('Save the backup file'),
+              subtitle: const Text('Again after you add people'),
+              onTap: () => saveCopy(context, store),
+            ),
+        ], note: 'The key brings back your account, contacts and groups. Chats stay only on this phone.'),
         Section('Connection', [
           ListTile(
             leading: const Icon(Icons.bluetooth),
@@ -100,7 +200,7 @@ class SettingsPage extends StatelessWidget {
               final ok = await confirm(
                 context,
                 'Delete everything?',
-                'Your chats, contacts and identity are erased from this phone. There is no way back.',
+                'Your chats, contacts and account are erased from this phone. Chats never come back. The account does only if you have your recovery key and a copy of the backup file somewhere else.',
                 'Delete',
               );
               if (ok) await store.wipe();
@@ -111,6 +211,8 @@ class SettingsPage extends StatelessWidget {
     );
   }
 }
+
+const _afters = [(0, 'At once'), (60, 'After 1 minute'), (300, 'After 5 minutes'), (-1, 'Never')];
 
 class _RelayDialog extends StatefulWidget {
   const _RelayDialog(this.now);
@@ -145,43 +247,37 @@ class _RelayDialogState extends State<_RelayDialog> {
   );
 }
 
-/// Asks for a new PIN twice.
-class NewPinPage extends StatefulWidget {
-  const NewPinPage({super.key, required this.decoy});
-  final bool decoy;
+/// Asks for the PIN again before something that could lock its owner out.
+/// Null if they went back.
+Future<String?> askPin(BuildContext context, ChatStore store) =>
+    Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => _AskPin(store)));
+
+class _AskPin extends StatefulWidget {
+  const _AskPin(this.store);
+  final ChatStore store;
 
   @override
-  State<NewPinPage> createState() => _NewPinPageState();
+  State<_AskPin> createState() => _AskPinState();
 }
 
-class _NewPinPageState extends State<NewPinPage> {
-  String? _first;
+class _AskPinState extends State<_AskPin> {
   String? _error;
+  bool _busy = false;
 
-  void _done(String pin) {
-    if (_first == null) {
-      setState(() {
-        _first = pin;
-        _error = null;
-      });
-    } else if (_first == pin) {
-      Navigator.pop(context, pin);
-    } else {
-      setState(() {
-        _first = null;
-        _error = 'They did not match. Start again.';
-      });
-    }
+  Future<void> _done(String pin) async {
+    setState(() => _busy = true);
+    final e = await widget.store.checkPin(pin);
+    if (!mounted) return;
+    if (e == null) return Navigator.pop(context, pin);
+    setState(() {
+      _busy = false;
+      _error = e;
+    });
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(),
-    body: PinPad(
-      title: _first == null ? (widget.decoy ? 'New decoy PIN' : 'New PIN') : 'Type it again',
-      note: _error ?? '4 to 12 digits',
-      isError: _error != null,
-      onDone: _done,
-    ),
+    body: PinPad(title: 'First, your PIN now', note: _error, isError: _error != null, isBusy: _busy, onDone: _done),
   );
 }

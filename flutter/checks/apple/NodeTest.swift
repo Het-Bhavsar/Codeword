@@ -22,6 +22,7 @@ import Foundation
         case .event(let j): got.append("\(i) \(j)")
         case .reply(let j): reply = try! JSONSerialization.jsonObject(with: Data(j.utf8)) as! [String: Any]
         case .save(let name, let d): if i == 1 { disk[name] = d }
+        case .saveBackup(let d): disk["backup"] = d
         case .http(_, let method, let url, let body): asked.append("\(method) \(url) \(body.count)")
         default: break
         }
@@ -37,11 +38,16 @@ import Foundation
     precondition(got.contains { $0.hasPrefix("1 ") && $0.contains("નમસ્તે from Swift") }, "\(got)")
     precondition(Node(key: Data(repeating: 1, count: 32), files: [Data([1]), Data([2]), Data()], name: "") { 0 } == nil)
 
-    _ = run(1, phones[1].command(#"{"cmd":"set_pin","pin":"2468"}"#))
+    _ = run(1, phones[1].command(#"{"cmd":"set_pin","pin":"246810"}"#))
     let again = Node(key: Data(repeating: 2, count: 32), files: [disk["state"]!, disk["vault"]!, Data()], name: "") { 1_800_000_000 }!
     precondition(run(1, again.command(#"{"cmd":"status"}"#))["locked"] as? Bool == true)
-    precondition(run(1, again.command(#"{"cmd":"unlock","pin":"2468"}"#)).isEmpty)
+    precondition(run(1, again.command(#"{"cmd":"unlock","pin":"246810"}"#)).isEmpty)
     precondition(run(1, again.command(#"{"cmd":"status"}"#))["locked"] as? Bool == false)
+
+    let words = run(0, phones[0].command(#"{"cmd":"new_recovery"}"#))["words"] as! String
+    _ = run(0, phones[0].command(#"{"cmd":"keep_recovery","words":"\#(words)"}"#))
+    precondition(Node(key: Data(repeating: 3, count: 32), words: words + " x", backup: disk["backup"]!) { 0 } == nil)
+    precondition(Node(key: Data(repeating: 3, count: 32), words: words, backup: disk["backup"]!) { 0 } != nil)
 
     _ = run(0, phones[0].command(#"{"cmd":"set_relay","url":"https://relay.example"}"#))
     let file = Data(repeating: 7, count: 50_000)
@@ -53,6 +59,6 @@ import Foundation
     precondition(phones[0].answered(999, nil).isEmpty && phones[0].openFile(Data([1, 2])) == nil)
     let wiped = phones[0].command(#"{"cmd":"wipe"}"#)
     if case .wipe = wiped[0] {} else { preconditionFailure() }
-    print("Swift bridge: message, PIN, file and wipe work")
+    print("Swift bridge: message, PIN, recovery, file and wipe work")
   }
 }

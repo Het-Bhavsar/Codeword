@@ -88,9 +88,7 @@ class Msg {
       )
       ..goesAt = goes == null ? null : DateTime.fromMillisecondsSinceEpoch(goes)
       ..warnings = [...?(j['warn'] as List?)?.cast<String>()]
-      ..reactions = {
-        for (final r in ((j['react'] as Map<String, dynamic>?) ?? {}).entries) int.parse(r.key): r.value as String,
-      }
+      ..reactions = {for (final r in ((j['react'] as Map<String, dynamic>?) ?? {}).entries) int.parse(r.key): r.value as String}
       ..edited = j['edited'] == true
       ..deleted = j['deleted'] == true
       ..delivered = {...?(j['got'] as List?)?.cast<int>()}
@@ -132,7 +130,8 @@ class Chat {
   }
 }
 
-enum Stage { loading, welcome, locked, ready }
+/// [setup] comes once, after the name: a PIN, a face or finger, and a recovery key.
+enum Stage { loading, welcome, setup, locked, ready }
 
 /// Everything the screens show. The engine keeps no history, so this does, and
 /// saves it through the engine so that it sits behind the PIN.
@@ -145,6 +144,29 @@ class ChatStore extends ChangeNotifier {
   Map<int, MeshContact> contacts = {};
   Map<String, MeshGroup> groups = {};
   final Map<String, Chat> _chats = {};
+
+  /// The phone's face or fingerprint check. Null if it has none.
+  MeshBiometrics? biometrics;
+
+  /// Whether the account file of an old phone came back with this phone's backup.
+  bool foundBackup = false;
+
+  /// Just came back with a recovery key. That key is used up now.
+  bool isRecovered = false;
+
+  /// People who have to be added again after a recovery.
+  List<String> lost = [];
+
+  /// Contacts who say they moved to another phone, until the person confirms it.
+  final Set<int> _moved = {};
+
+  /// Seconds out of sight before the app locks. Below 0 is never.
+  int lockAfter = 60;
+  DateTime? _leftAt;
+  Timer? _leaving;
+
+  /// A photo or file picker is open, which looks like leaving.
+  bool isPicking = false;
 
   /// `system`, `light` or `dark`. Kept with the chats.
   String look = 'system';
@@ -162,7 +184,19 @@ class ChatStore extends ChangeNotifier {
   bool get isOnline => status?.isOnline == true && status?.relay != null;
   bool isNearby(int contact) => status?.nearby.contains(contact) ?? false;
 
-  bool isChecked(int? contact) => contact != null && _checked[contact] != null && _checked[contact] == contacts[contact]?.safetyNumber;
+  bool hasMoved(int? contact) => _moved.contains(contact);
+
+  Future<void> trustMove(int contact) => _do(() async => _moved.remove(contact));
+
+  /// Someone added earlier under the same name, whose key is another one.
+  MeshContact? twinOf(int? contact) {
+    final name = contacts[contact]?.name.trim().toLowerCase();
+    if (name == null || isChecked(contact)) return null;
+    return contacts.values.where((c) => c.id < contact! && c.name.trim().toLowerCase() == name).firstOrNull;
+  }
+
+  bool isChecked(int? contact) =>
+      contact != null && !_moved.contains(contact) && _checked[contact] != null && _checked[contact] == contacts[contact]?.safetyNumber;
 
   Future<void> setChecked(int contact, bool on) => _do(() async {
     final number = contacts[contact]?.safetyNumber;
@@ -193,7 +227,10 @@ class ChatStore extends ChangeNotifier {
   // Starting and locking.
 
   Future<void> begin() async {
-    if (!await mesh.isSetUp()) return _go(Stage.welcome);
+    if (!await mesh.isSetUp()) {
+      foundBackup = await mesh.hasBackup();
+      return _go(Stage.welcome);
+    }
     await start('');
   }
 
@@ -201,16 +238,38 @@ class ChatStore extends ChangeNotifier {
     problem = null;
     try {
       await mesh.askPermissions();
+      final isNew = !await mesh.isSetUp();
       await mesh.start(name);
-      await _enter();
+      await _enter(isNew ? Stage.setup : Stage.ready);
     } on MeshException catch (e) {
       problem = e.code;
       notifyListeners();
     }
   }
 
-  Future<void> _enter() async {
+  /// Takes over the account that [words] open. Passes errors on.
+  Future<void> recover(String words, Uint8List? file) async {
+    // First, because after the next step this phone is the account.
+    if (!await mesh.askPermissions()) throw const MeshException('NoPermission');
+    try {
+      await mesh.recover(words, file);
+    } on MeshException catch (e) {
+      // An earlier try got this far and then could not start.
+      if (e.code != 'AlreadySetUp') rethrow;
+    }
+    await mesh.start('');
+    isRecovered = true;
+    await _enter(Stage.setup);
+  }
+
+  void finishSetup() {
+    isRecovered = false;
+    _go(Stage.ready);
+  }
+
+  Future<void> _enter([Stage next = Stage.ready]) async {
     status = await mesh.status();
+    biometrics = await mesh.biometrics();
     _timer ??= Timer.periodic(const Duration(seconds: 3), (_) => _tick());
     if (status!.isLocked) return _go(Stage.locked);
     _forget();
@@ -218,6 +277,9 @@ class ChatStore extends ChangeNotifier {
     if (saved.isNotEmpty) {
       final j = jsonDecode(saved) as Map<String, dynamic>;
       look = j['look'] as String;
+      lockAfter = j['lock_after'] as int? ?? 60;
+      lost = [...?(j['lost'] as List?)?.cast<String>()];
+      _moved.addAll([...?(j['moved'] as List?)?.cast<int>()]);
       for (final c in ((j['checked'] as Map<String, dynamic>?) ?? {}).entries) {
         _checked[int.parse(c.key)] = c.value as String;
       }
@@ -227,18 +289,20 @@ class ChatStore extends ChangeNotifier {
       }
     }
     await _people();
-    _go(Stage.ready);
+    _go(next);
     // Subscribing afresh each time replays whatever was not acknowledged.
     late final StreamSubscription<MeshEvent> mine;
-    mine = _events = mesh.events().listen((e) => _queue(() async {
-      if (_events != mine) return;
-      await _apply(e);
-      if (e.id > 0) {
-        await save();
-        await mesh.acknowledge(e);
-      }
-      notifyListeners();
-    }));
+    mine = _events = mesh.events().listen(
+      (e) => _queue(() async {
+        if (_events != mine) return;
+        await _apply(e);
+        if (e.id > 0) {
+          await save();
+          await mesh.acknowledge(e);
+        }
+        notifyListeners();
+      }),
+    );
   }
 
   void _forget() {
@@ -247,6 +311,8 @@ class ChatStore extends ChangeNotifier {
     _open = null;
     _chats.clear();
     _checked.clear();
+    _moved.clear();
+    lost = [];
     _files.clear();
     contacts = {};
     groups = {};
@@ -256,6 +322,8 @@ class ChatStore extends ChangeNotifier {
     await _work;
     await mesh.lock();
     _forget();
+    _leftAt = null;
+    _leaving?.cancel();
     _go(Stage.locked);
   }
 
@@ -264,11 +332,108 @@ class ChatStore extends ChangeNotifier {
     try {
       await mesh.unlock(pin);
     } on MeshException catch (e) {
-      return e.code == 'Wait' ? 'Too many tries. Wait a little.' : 'Wrong PIN';
+      status = await mesh.status();
+      return e.code == 'Wait' ? 'Too many tries' : 'Wrong PIN';
     }
     await _enter();
     return null;
   }
+
+  /// Whether the PIN is right. Otherwise what to tell the person.
+  Future<String?> checkPin(String pin) async {
+    try {
+      await mesh.checkPin(pin);
+      return null;
+    } on MeshException catch (e) {
+      return e.code == 'Wait' ? 'Too many tries. Wait a little.' : 'Wrong PIN';
+    }
+  }
+
+  // Face and fingerprint.
+
+  /// Returns what went wrong, or an empty text if the person only stepped back.
+  Future<String?> unlockWithFace() async {
+    final String pin;
+    try {
+      pin = await mesh.biometricPin(title: 'Open your chats', cancel: 'Use PIN');
+    } on MeshException catch (e) {
+      biometrics = await mesh.biometrics();
+      notifyListeners();
+      return switch (e.code) {
+        'Changed' => 'A face or finger was added to this phone, so only your PIN opens the app now.',
+        'TooMany' => 'Too many tries. Use your PIN.',
+        _ => '',
+      };
+    }
+    return unlock(pin);
+  }
+
+  /// True if it is on now. [pin] has to be the right one.
+  Future<bool> turnOnFace(String pin) async {
+    try {
+      await mesh.saveBiometric(pin, title: 'Turn on ${biometrics!.name}', cancel: 'Cancel');
+    } on MeshException {
+      // Stays off.
+    }
+    biometrics = await mesh.biometrics();
+    notifyListeners();
+    return biometrics?.isOn ?? false;
+  }
+
+  Future<void> turnOffFace() async {
+    await mesh.clearBiometric();
+    biometrics = await mesh.biometrics();
+    notifyListeners();
+  }
+
+  // Locking by itself.
+
+  Duration get _patience => Duration(seconds: lockAfter < 0 || !isPicking ? lockAfter : lockAfter.clamp(300, 1 << 20));
+
+  void left() {
+    if (stage != Stage.ready || lockAfter < 0 || !(status?.hasPin ?? false)) return;
+    _leftAt ??= DateTime.now();
+    _leaving?.cancel();
+    // Android keeps the app going. An iPhone stops it, and then [returned] does this.
+    _leaving = Timer(_patience, returned);
+  }
+
+  Future<void> returned() async {
+    _leaving?.cancel();
+    final since = _leftAt;
+    _leftAt = null;
+    if (since != null && stage == Stage.ready && DateTime.now().difference(since) >= _patience) await lock();
+  }
+
+  Future<void> setLockAfter(int seconds) => _do(() async => lockAfter = seconds);
+
+  // The recovery key.
+
+  Future<void> keepRecovery(String words) async {
+    await mesh.keepRecovery(words);
+    status = await mesh.status();
+    notifyListeners();
+  }
+
+  Future<bool> exportBackup() => _picking(mesh.exportBackup);
+  Future<Uint8List?> pickBackup() => _picking(mesh.pickBackup);
+
+  Future<T> _picking<T>(Future<T> Function() job) async {
+    isPicking = true;
+    try {
+      return await job();
+    } finally {
+      isPicking = false;
+    }
+  }
+
+  Future<void> forgetLost() => _do(() async => lost = []);
+
+  /// Reads the contacts again, for what changes without an event.
+  Future<void> refresh() => _queue(() async {
+    await _people();
+    notifyListeners();
+  });
 
   Future<void> wipe() async {
     await mesh.wipe();
@@ -276,6 +441,9 @@ class ChatStore extends ChangeNotifier {
     _timer?.cancel();
     _timer = null;
     status = null;
+    biometrics = null;
+    foundBackup = isRecovered = false;
+    lockAfter = 60;
     _go(Stage.welcome);
   }
 
@@ -289,7 +457,16 @@ class ChatStore extends ChangeNotifier {
     notifyListeners();
   });
 
-  Future<void> save() => mesh.saveChats(jsonEncode({'look': look, 'checked': {for (final c in _checked.entries) '${c.key}': c.value}, 'chats': [for (final c in _chats.values) c.toJson()]}));
+  Future<void> save() => mesh.saveChats(
+    jsonEncode({
+      'look': look,
+      'lock_after': lockAfter,
+      if (lost.isNotEmpty) 'lost': lost,
+      if (_moved.isNotEmpty) 'moved': _moved.toList(),
+      'checked': {for (final c in _checked.entries) '${c.key}': c.value},
+      'chats': [for (final c in _chats.values) c.toJson()],
+    }),
+  );
 
   Future<void> _people() async {
     contacts = {for (final c in await mesh.contacts()) c.id: c};
@@ -341,18 +518,19 @@ class ChatStore extends ChangeNotifier {
         final c = chatWith(contact: e.group == null ? e.contact : null, group: e.group);
         if (c.messages.any((m) => m.id == e.messageId && m.from == e.contact)) return;
         final f = e.file;
-        final m = Msg(
-          e.messageId,
-          from: e.contact,
-          text: e.text,
-          // A wrong clock on the other phone must not put it in the future.
-          at: e.sentAt.isAfter(DateTime.now()) ? DateTime.now() : e.sentAt,
-          replyTo: e.replyTo,
-          file: f == null ? null : Attachment(f.id, f.name, f.mime, f.size, null),
-          vanish: e.vanishAfter,
-        )
-          ..warnings = [...e.warnings]
-          ..via = e.via;
+        final m =
+            Msg(
+                e.messageId,
+                from: e.contact,
+                text: e.text,
+                // A wrong clock on the other phone must not put it in the future.
+                at: e.sentAt.isAfter(DateTime.now()) ? DateTime.now() : e.sentAt,
+                replyTo: e.replyTo,
+                file: f == null ? null : Attachment(f.id, f.name, f.mime, f.size, null),
+                vanish: e.vanishAfter,
+              )
+              ..warnings = [...e.warnings]
+              ..via = e.via;
         final at = c.messages.lastIndexWhere((o) => !o.at.isAfter(m.at));
         c.messages.insert(at + 1, m);
         c.unread++;
@@ -391,6 +569,11 @@ class ChatStore extends ChangeNotifier {
         _mine(e.messageId)?.failed = true;
       case MeshGroupChanged():
         await _people();
+      case MeshRestored():
+        _moved.add(e.contact);
+        await _people();
+      case MeshLostContact():
+        if (!lost.contains(e.name)) lost.add(e.name);
       case MeshUnreadable():
         problem = 'A message from ${nameOf(e.contact)} could not be read.';
       case MeshNearby() || MeshRadioChanged() || MeshLockedMessage():
@@ -493,6 +676,12 @@ class ChatStore extends ChangeNotifier {
   Future<void> setPin(String pin, {bool decoy = false}) => _do(() async {
     await (decoy ? mesh.setDecoyPin(pin) : mesh.setPin(pin));
     status = await mesh.status();
+    if (biometrics?.isOn ?? false) {
+      // It holds the old PIN. And with a decoy, a forced face would open the real chats.
+      await mesh.clearBiometric();
+      if (!decoy) await turnOnFace(pin);
+      biometrics = await mesh.biometrics();
+    }
   });
 
   /// An answer to this phone's own invitation finishes adding someone.
@@ -526,6 +715,7 @@ class ChatStore extends ChangeNotifier {
     c.messages.forEach(_dropFile);
     _chats.remove(c.key);
     _checked.remove(c.contact);
+    _moved.remove(c.contact);
     await _people();
   });
 
@@ -560,6 +750,7 @@ class ChatStore extends ChangeNotifier {
   @override
   void dispose() {
     _timer?.cancel();
+    _leaving?.cancel();
     _events?.cancel();
     super.dispose();
   }

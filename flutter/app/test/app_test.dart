@@ -16,7 +16,11 @@ Future<(FakePhone, ChatStore)> launch(WidgetTester tester, [void Function(FakePh
     ..physicalSize = const Size(390, 844)
     ..devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  final phone = FakePhone(tester)..contacts = [{...ben}, {...tara}];
+  final phone = FakePhone(tester)
+    ..contacts = [
+      {...ben},
+      {...tara},
+    ];
   setUp?.call(phone);
   final store = ChatStore();
   await tester.pumpWidget(MeshApp(store));
@@ -38,16 +42,265 @@ Future<void> type(WidgetTester tester, String text) async {
   await tester.pumpAndSettle();
 }
 
-Ticks ticks(WidgetTester tester) => tester.widget<Ticks>(find.byType(Ticks).first // The newest: the list runs upwards.
+Ticks ticks(WidgetTester tester) => tester.widget<Ticks>(
+  find.byType(Ticks).first, // The newest: the list runs upwards.
 );
 
+Future<void> pin(WidgetTester tester, String digits) async {
+  for (final d in digits.split('')) {
+    await tester.tap(find.text(d));
+    await tester.pump();
+  }
+  await tester.pumpAndSettle(const Duration(milliseconds: 100), EnginePhase.sendSemanticsUpdate, const Duration(minutes: 1));
+}
+
 void main() {
-  testWidgets('first start asks only for a name', (tester) async {
-    final (_, s) = await launch(tester, (p) => p..isSetUp = false..contacts = []);
+  Future<void> begin(WidgetTester tester) async {
     await tester.enterText(find.byType(TextField), 'Asha');
     await tester.tap(find.text('Start'));
     await tester.pumpAndSettle();
+  }
+
+  Future<void> keepKey(WidgetTester tester, FakePhone p) async {
+    await tester.tap(find.text('Show my 24 words'));
+    await tester.pumpAndSettle();
+    final shown = [
+      for (final t in tester.widgetList<Text>(find.byType(Text)))
+        if (RegExp(r'^[a-z]+$').hasMatch(t.data ?? '')) t.data!,
+    ];
+    expect(shown.length, 24);
+    await tester.tap(find.text('I wrote them down'));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 3; i++) {
+      final n = int.parse(RegExp(r'\d+').stringMatch(tester.widget<Text>(find.textContaining('Which word is')).data!)!);
+      if (i == 1) {
+        // A wrong word gets nowhere.
+        final wrong = tester
+            .widgetList<Text>(find.byType(Text))
+            .map((t) => t.data!)
+            .firstWhere((t) => shown.contains(t) && t != shown[n - 1]);
+        await tester.tap(find.text(wrong));
+        await tester.pumpAndSettle();
+        expect(find.text('Which word is number $n?'), findsOneWidget);
+        expect(p.recovery, null);
+      }
+      await tester.tap(find.text(shown[n - 1]));
+      await tester.pumpAndSettle();
+    }
+    expect(p.recovery, shown.join(' '));
+    await tester.tap(find.text('Save a copy'));
+    await tester.pumpAndSettle();
+    expect(p.exported, true);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('first start: name, PIN, Face ID and recovery key', (tester) async {
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..isSetUp = false
+        ..contacts = []
+        ..biometrics = ['Face ID'],
+    );
+    await begin(tester);
+    await pin(tester, '123456');
+    expect(find.textContaining('easy to guess'), findsOneWidget);
+    await pin(tester, '482913');
+    await pin(tester, '482914');
+    expect(find.textContaining('did not match'), findsOneWidget);
+    expect(p.hasPin, false);
+    await pin(tester, '482913');
+    await pin(tester, '482913');
+    expect(p.pin, '482913');
+    expect(p.facePin, null, reason: 'off until asked for');
+    await tester.tap(find.text('Turn on Face ID'));
+    await tester.pumpAndSettle();
+    expect(p.facePin, '482913');
+    await keepKey(tester, p);
     expect(find.text('No chats yet'), findsOneWidget);
+    await end(tester, s);
+  });
+
+  testWidgets('everything after the name can wait, and settings say what is missing', (tester) async {
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..isSetUp = false
+        ..contacts = [],
+    );
+    await begin(tester);
+    await tester.tap(find.text('Not now'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Later'));
+    await tester.pumpAndSettle();
+    expect(find.text('No chats yet'), findsOneWidget);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Make a recovery key'));
+    await tester.pumpAndSettle();
+    await keepKey(tester, p);
+    expect(find.text('Make a new recovery key'), findsOneWidget);
+    await end(tester, s);
+  });
+
+  testWidgets('an account comes back with the right words, and asks for a new key', (tester) async {
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..isSetUp = false
+        ..contacts = []
+        ..backup = 'file',
+    );
+    await tester.ensureVisible(find.textContaining('Your old account was found'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Your old account was found'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Found on this phone'), findsOneWidget);
+    Future<void> go(String words) async {
+      await tester.enterText(find.byType(TextField).last, words);
+      await tester.pump();
+      await tester.tap(find.text('Bring it back'));
+      await tester.pumpAndSettle();
+    }
+
+    await go('wrong words');
+    expect(find.textContaining('don’t open this file'), findsOneWidget);
+    p.event({'type': 'lost_contact', 'name': 'Imran'});
+    await go('the right words');
+    await tester.tap(find.text('Not now'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('The key you just used is spent'), findsOneWidget);
+    await keepKey(tester, p);
+    expect(find.text('Ben Roy'), findsOneWidget);
+    expect(find.textContaining('Add these people again: Imran'), findsOneWidget);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Add these people again'), findsNothing);
+    await end(tester, s);
+  });
+
+  testWidgets('a face opens the app, and a decoy PIN turns that off', (tester) async {
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..hasPin = true
+        ..locked = true
+        ..pin = '258013'
+        ..biometrics = ['Face ID']
+        ..facePin = '258013',
+    );
+    expect(find.text('Ben Roy'), findsOneWidget, reason: 'asked at once');
+    p.refusesFace = true;
+    await s.lock();
+    await tester.pumpAndSettle();
+    expect(find.text('Enter your PIN'), findsOneWidget);
+    p.refusesFace = false;
+    await tester.tap(find.byIcon(Icons.face));
+    await tester.pumpAndSettle();
+    expect(find.text('Ben Roy'), findsOneWidget);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Decoy PIN'));
+    await tester.pumpAndSettle();
+    await pin(tester, '111112');
+    expect(find.text('Wrong PIN'), findsOneWidget);
+    await pin(tester, '258013');
+    await pin(tester, '739184');
+    await pin(tester, '739184');
+    expect(p.sent('set_decoy').single['pin'], '739184');
+    expect(p.facePin, null);
+    expect(find.textContaining('it would open your real chats'), findsOneWidget);
+    await end(tester, s);
+  });
+
+  testWidgets('leaving locks after a minute, and not while picking a photo', (tester) async {
+    final (_, s) = await launch(
+      tester,
+      (p) => p
+        ..hasPin = true
+        ..pin = '258013',
+    );
+    void go(AppLifecycleState a) => tester.binding.handleAppLifecycleStateChanged(a);
+    Future<void> away(Duration d) async {
+      go(AppLifecycleState.inactive);
+      await tester.pump();
+      go(AppLifecycleState.hidden);
+      go(AppLifecycleState.paused);
+      await tester.pump(d);
+      go(AppLifecycleState.hidden);
+      go(AppLifecycleState.inactive);
+      go(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+    }
+
+    await s.setLockAfter(0);
+    s.isPicking = true;
+    await away(const Duration(seconds: 90));
+    expect(s.stage, Stage.ready);
+    s.isPicking = false;
+    await away(const Duration(seconds: 1));
+    expect(find.text('Enter your PIN'), findsOneWidget);
+    await pin(tester, '258013');
+    await s.setLockAfter(-1);
+    await away(const Duration(hours: 5));
+    expect(s.stage, Stage.ready);
+    await end(tester, s);
+  });
+
+  testWidgets('too many wrong PINs show how long to wait', (tester) async {
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..hasPin = true
+        ..locked = true
+        ..pin = '258013'
+        ..wait = 30,
+    );
+    expect(find.textContaining('Next one in'), findsOneWidget);
+    await pin(tester, '258013');
+    expect(p.sent('unlock'), isEmpty);
+    await end(tester, s);
+  });
+
+  testWidgets('a moved account and a second key under one name both warn', (tester) async {
+    final (p, s) = await launch(tester);
+    await s.setChecked(1, true);
+    p.event({'type': 'restored', 'contact': 1, 'name': 'Ben Roy'});
+    await tester.pumpAndSettle();
+    expect(s.isChecked(1), false);
+    await tester.tap(find.text('Ben Roy'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('moved to another phone'), findsOneWidget);
+    await tester.tap(find.text('It was them'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('moved to another phone'), findsNothing);
+    expect(s.isChecked(1), true);
+    await tester.pageBack();
+    p.contacts.add({'id': 7, 'name': 'tara ', 'safety': '5'});
+    await s.refresh();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('tara '));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('with a different key'), findsOneWidget);
+    expect(s.twinOf(2), null, reason: 'the one known first is fine');
+    await end(tester, s);
+  });
+
+  testWidgets('more reactions are a tap away', (tester) async {
+    final (p, s) = await launch(tester);
+    p.event(p.message(1, 'a', 'we won'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('we won'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.textContaining('we won', findRichText: true).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.add).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('🎉'));
+    await tester.pumpAndSettle();
+    expect(p.sent('react').single['emoji'], '🎉');
+    expect(find.text('🎉'), findsOneWidget);
     await end(tester, s);
   });
 
@@ -94,9 +347,18 @@ void main() {
   });
 
   testWidgets('only the writer can edit or delete a message', (tester) async {
-    final (p, s) = await launch(tester, (p) => p.groups = [
-      {'id': 'g', 'name': 'Trek', 'admin': true, 'members': [1, 2], 'strangers': 0},
-    ]);
+    final (p, s) = await launch(
+      tester,
+      (p) => p.groups = [
+        {
+          'id': 'g',
+          'name': 'Trek',
+          'admin': true,
+          'members': [1, 2],
+          'strangers': 0,
+        },
+      ],
+    );
     p.event(p.message(1, 'a', 'meet at 5', group: 'g'));
     p.event({'type': 'edit', 'contact': 2, 'msg': 'x', 'group': 'g', 'to': 'a', 'text': 'meet at 9'});
     p.event({'type': 'delete', 'contact': 2, 'msg': 'y', 'group': 'g', 'to': 'a'});
@@ -113,9 +375,18 @@ void main() {
   });
 
   testWidgets('a group message is delivered once everyone has it', (tester) async {
-    final (p, s) = await launch(tester, (p) => p.groups = [
-      {'id': 'g', 'name': 'Trek', 'admin': true, 'members': [1, 2], 'strangers': 0},
-    ]);
+    final (p, s) = await launch(
+      tester,
+      (p) => p.groups = [
+        {
+          'id': 'g',
+          'name': 'Trek',
+          'admin': true,
+          'members': [1, 2],
+          'strangers': 0,
+        },
+      ],
+    );
     await tester.tap(find.text('Trek'));
     await tester.pumpAndSettle();
     await type(tester, 'hi all');
@@ -173,7 +444,12 @@ void main() {
   });
 
   testWidgets('a lock hides everything, and what arrived comes after unlocking', (tester) async {
-    final (p, s) = await launch(tester, (p) => p..hasPin = true..pin = '2580');
+    final (p, s) = await launch(
+      tester,
+      (p) => p
+        ..hasPin = true
+        ..pin = '258013',
+    );
     p.event(p.message(1, 'a', 'before'));
     await tester.pumpAndSettle();
     await s.lock();
@@ -182,18 +458,9 @@ void main() {
     expect(s.chats, isEmpty);
     p.event(p.message(1, 'b', 'while locked'));
 
-    Future<void> pin(String digits) async {
-      for (final d in digits.split('')) {
-        await tester.tap(find.text(d));
-        await tester.pump();
-      }
-      await tester.tap(find.byIcon(Icons.arrow_forward));
-      await tester.pumpAndSettle();
-    }
-
-    await pin('1111');
+    await pin(tester, '111111');
     expect(find.text('Wrong PIN'), findsOneWidget);
-    await pin('2580');
+    await pin(tester, '258013');
     expect([for (final m in s.chats.first.messages) m.text], ['before', 'while locked']);
     await end(tester, s);
   });

@@ -102,7 +102,13 @@ ThemeData themeFor(Brightness b, [Color? hue]) {
       backgroundColor: l.page,
       surfaceTintColor: Colors.transparent,
       scrolledUnderElevation: 0,
-      titleTextStyle: TextStyle(fontFamily: family, fontFamilyFallback: shotFallback, fontSize: 24, fontWeight: FontWeight.w700, color: l.text),
+      titleTextStyle: TextStyle(
+        fontFamily: family,
+        fontFamilyFallback: shotFallback,
+        fontSize: 24,
+        fontWeight: FontWeight.w700,
+        color: l.text,
+      ),
       systemOverlayStyle: isLight ? SystemUiOverlayStyle.dark : SystemUiOverlayStyle.light,
     ),
     bottomSheetTheme: BottomSheetThemeData(
@@ -195,22 +201,34 @@ class RoundButton extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(shape: BoxShape.circle, color: color ?? Look.of(context).raised),
-      child: Icon(icon, size: size * .48, color: Look.of(context).text.withValues(alpha: onTap == null || isDim ? .45 : 1)),
+      child: Icon(
+        icon,
+        size: size * .48,
+        color: Look.of(context).text.withValues(alpha: onTap == null || isDim ? .45 : 1),
+      ),
     ),
   );
 }
 
 /// Three people, as shapes. Also the app's icon.
 class Cluster extends StatelessWidget {
-  const Cluster({super.key, this.size = 120});
+  const Cluster({super.key, this.size = 120, this.isStill = false});
   final double size;
+  final bool isStill;
 
   @override
   Widget build(BuildContext context) {
     Widget one(double x, double y, double d, Petal p, Color c, int delay) => Positioned(
       left: x * size,
       top: y * size,
-      child: PopIn(delay: delay, scale: 0, turn: -2, curve: bouncy, child: Morph(p, color: c, size: d * size)),
+      child: PopIn(
+        isOn: !isStill,
+        delay: delay,
+        scale: 0,
+        turn: -2,
+        curve: bouncy,
+        child: Morph(p, color: c, size: d * size),
+      ),
     );
     return ExcludeSemantics(
       child: SizedBox.square(
@@ -232,16 +250,18 @@ const sun = Color(0xFFFFD23F);
 
 ThemeData sunTheme() {
   final t = themeFor(Brightness.light);
-  return t.copyWith(scaffoldBackgroundColor: sun, appBarTheme: t.appBarTheme.copyWith(backgroundColor: sun));
+  return t.copyWith(
+    scaffoldBackgroundColor: sun,
+    appBarTheme: t.appBarTheme.copyWith(backgroundColor: sun),
+  );
 }
 
 const _days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const _months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-String clock(BuildContext context, DateTime t) => MaterialLocalizations.of(context).formatTimeOfDay(
-  TimeOfDay.fromDateTime(t),
-  alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-);
+String clock(BuildContext context, DateTime t) =>
+    MaterialLocalizations.of(context)
+        .formatTimeOfDay(TimeOfDay.fromDateTime(t), alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context));
 
 String dayName(DateTime t, DateTime now) {
   final gap = DateTime.utc(now.year, now.month, now.day).difference(DateTime.utc(t.year, t.month, t.day)).inDays;
@@ -255,7 +275,8 @@ void toast(BuildContext context, String text) => ScaffoldMessenger.of(context)
   ..hideCurrentSnackBar()
   ..showSnackBar(
     SnackBar(
-      content: Text(text), behavior: SnackBarBehavior.floating,
+      content: Text(text),
+      behavior: SnackBarBehavior.floating,
       // Clear of the message box.
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 92),
     ),

@@ -33,6 +33,14 @@ public final class MeshCore: NSObject, MeshRadioListener {
     return URLSession(configuration: c)
   }()
 
+  /// The account, sealed with the recovery key. Outside `folder`, because the
+  /// phone's own backup may take this file and nothing else.
+  let backup = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("account.meshbackup")
+
+  /// Also true on a new phone, if the old one's backup was put back.
+  var hasBackup: Bool { FileManager.default.fileExists(atPath: backup.path) }
+
   private func stored(_ name: String) -> URL { folder.appendingPathComponent(name) }
   private var logFile: URL { folder.appendingPathComponent("log.txt") }
 
@@ -75,6 +83,24 @@ public final class MeshCore: NSObject, MeshRadioListener {
       }
       DispatchQueue.main.async { done(problem) }
     }
+  }
+
+  /// Brings an account back from `file`, or from the backup on this phone.
+  /// Call `start` next. `done` gets nil if it worked.
+  func recover(_ words: String, _ file: Data?, done: @escaping (String?) -> Void) {
+    queue.async {
+      let problem = self.bringBack(words, file)
+      DispatchQueue.main.async { done(problem) }
+    }
+  }
+
+  private func bringBack(_ words: String, _ file: Data?) -> String? {
+    if isSetUp || node != nil { return "AlreadySetUp" }
+    guard let data = file ?? (try? Data(contentsOf: backup)) else { return "NoBackup" }
+    Biometric.clear()
+    guard let key = storageKey() else { return "KeyUnavailable" }
+    node = Node(key: key, words: words, backup: data) { UInt64(Date().timeIntervalSince1970) }
+    return node == nil ? "WrongWords" : nil
   }
 
   func stop() { queue.async { self.halt() } }
@@ -161,12 +187,15 @@ public final class MeshCore: NSObject, MeshRadioListener {
     while !waiting.isEmpty {
       switch waiting.removeFirst() {
       case .save(let name, let d):
-        if !save(name, d) {
+        if !save(stored(name), d) {
           // Sending now could reuse a key after a restart.
           note("save_failed")
           waiting = []
           reply = #"{"error":"StorageFailed"}"#
         }
+      case .saveBackup(let d):
+        // Not worth stopping for: the next change tries again.
+        if !save(backup, d) { note("backup_failed") }
       case .write(let link, let chunk): radio?.write(link, chunk)
       case .close(let link): radio?.close(link)
       case .http(let id, let method, let url, let body): request(id, method, url, body)
@@ -178,10 +207,10 @@ public final class MeshCore: NSObject, MeshRadioListener {
     return reply
   }
 
-  private func save(_ name: String, _ d: Data) -> Bool {
+  private func save(_ file: URL, _ d: Data) -> Bool {
     // Readable while locked, once the phone was unlocked after a restart.
     let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-    return (try? d.write(to: stored(name), options: options)) != nil
+    return (try? d.write(to: file, options: options)) != nil
   }
 
   /// The Keychain key goes first: without it, leftovers on the flash chip
@@ -189,6 +218,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
   private func wipe() {
     SecItemDelete(Self.keyItem as CFDictionary)
     Biometric.clear()
+    try? FileManager.default.removeItem(at: backup)
     let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
     for f in files ?? [] { try? FileManager.default.removeItem(at: f) }
     waiting.removeAll { if case .reply = $0 { return false } else { return true } }

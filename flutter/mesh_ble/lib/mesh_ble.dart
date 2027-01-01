@@ -23,10 +23,17 @@ class MeshException implements Exception {
 }
 
 class MeshContact {
-  const MeshContact(this.id, this.name, this.safetyNumber);
+  const MeshContact(this.id, this.name, this.safetyNumber, {this.isQuantumSafe = false, this.isRecoverable = false});
 
   final int id;
   final String name;
+
+  /// Whether a quantum computer could not read what is sent from now on. True
+  /// once the two phones have been in touch.
+  final bool isQuantumSafe;
+
+  /// Whether this person comes back with a recovery key without swapping codes.
+  final bool isRecoverable;
 
   /// Both people should see the same one. If not, someone swapped the cards.
   final String? safetyNumber;
@@ -68,6 +75,7 @@ class MeshStatus {
     required this.relay,
     required this.isOnline,
     required this.nearby,
+    this.hasRecovery = false,
     this.wait = Duration.zero,
   });
 
@@ -75,6 +83,9 @@ class MeshStatus {
   final int carrying;
   final bool isLocked;
   final bool hasPin;
+
+  /// Whether a recovery key was made and kept.
+  final bool hasRecovery;
   final String? relay;
 
   /// Whether the phone has internet.
@@ -140,6 +151,8 @@ sealed class MeshEvent {
       'delivered' => MeshDelivered(id, contact, message, via),
       'expired' => MeshExpired(id, contact, message),
       'unreadable' => MeshUnreadable(id, contact),
+      'restored' => MeshRestored(id, contact),
+      'lost_contact' => MeshLostContact(id, e['name'] as String),
       'nearby' => MeshNearby(id, contact, e['name'] as String),
       'radio' => MeshRadioChanged(id, e['what'] as String),
       _ => null,
@@ -249,6 +262,19 @@ class MeshUnreadable extends MeshEvent {
   final int contact;
 }
 
+/// This contact moved their account to another phone with a recovery key. If
+/// they did not, someone else did, so the app should say it clearly.
+class MeshRestored extends MeshEvent {
+  const MeshRestored(super.id, this.contact);
+  final int contact;
+}
+
+/// After a recovery: someone who has to be added again.
+class MeshLostContact extends MeshEvent {
+  const MeshLostContact(super.id, this.name);
+  final String name;
+}
+
 /// A contact's phone is connected directly.
 class MeshNearby extends MeshEvent {
   const MeshNearby(super.id, this.contact, this.name);
@@ -354,7 +380,13 @@ class MeshBle {
 
   Future<List<MeshContact>> contacts() async => [
     for (final c in await _command({'cmd': 'contacts'}) as List)
-      MeshContact(c['id'] as int, c['name'] as String, c['safety'] as String?),
+      MeshContact(
+        c['id'] as int,
+        c['name'] as String,
+        c['safety'] as String?,
+        isQuantumSafe: c['quantum'] as bool,
+        isRecoverable: c['recoverable'] as bool,
+      ),
   ];
 
   /// Returns the message's id. It is kept for 72 hours until it gets through.
@@ -471,6 +503,30 @@ class MeshBle {
 
   Future<void> clearBiometric() => _invoke<void>('clearBiometric');
 
+  // The recovery key: 24 words that bring the account, the contacts and the
+  // groups to a new phone. Not the messages.
+
+  /// Makes a new one. It counts only after [keepRecovery], and until then an
+  /// older one still works.
+  Future<String> newRecovery() async => (await _command({'cmd': 'new_recovery'}))['words'] as String;
+
+  /// Starts using the words from [newRecovery], and writes the backup file.
+  Future<void> keepRecovery(String words) => _command({'cmd': 'keep_recovery', 'words': words});
+
+  /// Whether the backup file is on this phone.
+  Future<bool> hasBackup() async => await _invoke<bool>('hasBackup') ?? false;
+
+  /// Lets the person put a copy of the file somewhere. False if they did not.
+  Future<bool> exportBackup() async => await _invoke<bool>('exportBackup') ?? false;
+
+  /// Lets the person choose a backup file. Null if they did not.
+  Future<Uint8List?> pickBackup() => _invoke<Uint8List>('pickBackup');
+
+  /// On a phone with no account: takes one over. Give no [file] to use the one
+  /// on this phone. Call [start] next, and make a new recovery key: contacts
+  /// accept each only once. Throws `WrongWords` or `NoBackup`.
+  Future<void> recover(String words, [Uint8List? file]) => _invoke<void>('recover', [words, file]);
+
   /// The app's own chat history, kept behind the PIN. At most about 4 MB.
   Future<String> loadChats() async => (await _command({'cmd': 'load_chats'}))['chats'] as String;
 
@@ -486,6 +542,8 @@ class MeshBle {
       carrying: r['carrying'] as int,
       isLocked: r['locked'] as bool,
       hasPin: r['has_pin'] as bool,
+      hasRecovery: r['has_recovery'] as bool,
+      wait: Duration(seconds: r['wait_secs'] as int),
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

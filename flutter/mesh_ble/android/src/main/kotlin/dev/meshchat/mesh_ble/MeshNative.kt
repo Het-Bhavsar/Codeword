@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 /** The Rust engine. Its functions are in `node/src/ffi.rs`. */
 internal object MeshNative {
     @JvmStatic external fun open(key: ByteArray, files: ByteArray, name: ByteArray, now: Long): Long
+    @JvmStatic external fun recover(key: ByteArray, words: ByteArray, file: ByteArray, now: Long): Long
     @JvmStatic external fun call(handle: Long, op: Int, link: Long, now: Long, data: ByteArray): ByteArray
     @JvmStatic external fun close(handle: Long)
 }
@@ -12,6 +13,8 @@ internal object MeshNative {
 internal sealed interface Action {
     /** [name] is the file to replace, such as `state`. */
     class Save(val name: String, val data: ByteArray) : Action
+    /** The sealed account, for a place that the phone backs up. */
+    class SaveBackup(val data: ByteArray) : Action
     class Http(val id: Long, val method: String, val url: String, val body: ByteArray) : Action
     object Wipe : Action
     class Write(val link: Long, val chunk: ByteArray) : Action
@@ -29,6 +32,12 @@ internal class MeshNode private constructor(private val handle: Long, private va
         fun open(key: ByteArray, files: List<ByteArray>, name: String, now: () -> Long): MeshNode? {
             val packed = if (files.isEmpty()) ByteArray(0) else sized(files[0]) + sized(files[1]) + files[2]
             val h = MeshNative.open(key, packed, name.toByteArray(), now())
+            return if (h == 0L) null else MeshNode(h, now)
+        }
+
+        /** Null if the words do not open this backup. */
+        fun recover(key: ByteArray, words: String, file: ByteArray, now: () -> Long): MeshNode? {
+            val h = MeshNative.recover(key, words.toByteArray(), file, now())
             return if (h == 0L) null else MeshNode(h, now)
         }
 
@@ -79,6 +88,7 @@ internal class MeshNode private constructor(private val handle: Long, private va
                     Action.Http(id, method, url, ByteArray(r.remaining()).also { r.get(it) })
                 }
                 10 -> Action.Wipe
+                12 -> Action.SaveBackup(body)
                 else -> error("unknown action $kind")
             }
         }

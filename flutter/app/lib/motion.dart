@@ -32,8 +32,7 @@ class Petal {
   }
 
   @override
-  bool operator ==(Object other) =>
-      other is Petal && other.waves == waves && other.depth == depth && other.turn == turn;
+  bool operator ==(Object other) => other is Petal && other.waves == waves && other.depth == depth && other.turn == turn;
   @override
   int get hashCode => Object.hash(waves, depth, turn);
 }
@@ -177,7 +176,11 @@ class PopIn extends StatefulWidget {
 }
 
 class _PopInState extends State<PopIn> with SingleTickerProviderStateMixin {
-  late final _c = AnimationController(vsync: this, duration: Duration(milliseconds: 650 + widget.delay), value: widget.isOn ? 0 : 1);
+  late final _c = AnimationController(
+    vsync: this,
+    duration: Duration(milliseconds: 650 + widget.delay),
+    value: widget.isOn ? 0 : 1,
+  );
   bool _started = false;
 
   @override
@@ -327,8 +330,7 @@ class _ShakeState extends State<Shake> with SingleTickerProviderStateMixin {
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: _c,
     child: widget.child,
-    builder: (_, child) =>
-        Transform.translate(offset: Offset(math.sin(_c.value * math.pi * 5) * 14 * (1 - _c.value), 0), child: child),
+    builder: (_, child) => Transform.translate(offset: Offset(math.sin(_c.value * math.pi * 5) * 14 * (1 - _c.value), 0), child: child),
   );
 }
 
@@ -428,7 +430,10 @@ class GrowRoute<T> extends PageRoute<T> {
             fit: StackFit.expand,
             children: [
               child!,
-              if (tint > 0) IgnorePointer(child: ColoredBox(color: color!.withValues(alpha: tint))),
+              if (tint > 0)
+                IgnorePointer(
+                  child: ColoredBox(color: color!.withValues(alpha: tint)),
+                ),
             ],
           ),
         );
@@ -448,9 +453,12 @@ class _Grow extends CustomClipper<Path> {
     if (t >= 1) return Path()..addRect(Offset.zero & size);
     final a = from ?? Rect.fromCircle(center: Offset(size.width / 2, size.height), radius: 1);
     final c = a.center;
-    final far = [Offset.zero, Offset(size.width, 0), Offset(0, size.height), Offset(size.width, size.height)]
-        .map((p) => (p - c).distance)
-        .reduce(math.max);
+    final far = [
+      Offset.zero,
+      Offset(size.width, 0),
+      Offset(0, size.height),
+      Offset(size.width, size.height),
+    ].map((p) => (p - c).distance).reduce(math.max);
     final start = a.shortestSide / 2;
     // The dips of the petals have to clear the corners too.
     final r = start + (far / (1 - shape.depth) * (1 + shape.depth) * 1.02 - start) * t;

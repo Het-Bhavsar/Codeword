@@ -7,6 +7,7 @@ import 'package:mesh_ble/mesh_ble.dart';
 
 import 'home.dart';
 import 'look.dart';
+import 'menu.dart';
 import 'motion.dart';
 import 'people.dart';
 import 'store.dart';
@@ -144,12 +145,16 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> _photo(ImageSource from) async {
     if (!s.isOnline) return toast(context, 'Photos need the internet. Text works over Bluetooth.');
     final XFile? x;
+    // Opens another app, which should not lock this one.
+    s.isPicking = true;
     try {
       // Re-encoding also drops the place and camera details from the photo.
       x = await ImagePicker().pickImage(source: from, maxWidth: 2048, maxHeight: 2048, imageQuality: 85, requestFullMetadata: false);
     } on PlatformException {
       if (mounted) toast(context, 'No access to photos. Allow it in your phone’s settings.');
       return;
+    } finally {
+      s.isPicking = false;
     }
     if (x == null) return;
     final data = await x.readAsBytes();
@@ -197,87 +202,53 @@ class _ChatPageState extends State<ChatPage> {
     _focus.requestFocus();
   }
 
-  void _menu(Msg m) {
-    if (m.deleted) return;
-    HapticFeedback.mediumImpact();
-    final l = Look.of(context);
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (sheet) {
-        void then(void Function() job) {
-          Navigator.pop(sheet);
-          job();
-        }
+  /// The message that the menu is showing, which is hidden in the list meanwhile.
+  Msg? _lifted;
 
-        Widget item(IconData icon, String text, void Function() job, {bool red = false}) => ListTile(
-          leading: Icon(icon, color: red ? l.warn : null),
-          title: Text(text, style: TextStyle(color: red ? l.warn : null)),
-          onTap: () => then(job),
-        );
-        return SafeArea(
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      for (final (i, e) in const ['👍', '❤️', '😂', '😮', '😢', '🙏'].indexed)
-                        PopIn(
-                          delay: 35 * i,
-                          scale: 0,
-                          curve: bouncy,
-                          child: Press(
-                            label: 'React with $e',
-                            onTap: () => then(() => _guard(() => s.react(chat, m, e))),
-                            child: Morph(
-                              m.reactions[0] == e ? const Petal(6, .1) : unchecked,
-                              color: m.reactions[0] == e ? hueFor(seedOf(chat)) : l.page,
-                              size: 52,
-                              child: ExcludeSemantics(
-                                child: Text(e, textScaler: TextScaler.noScaling, style: const TextStyle(fontSize: 27, height: 1.2)),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 8),
-                item(Icons.reply, 'Reply', () => _reply(m)),
-                if (m.text.isNotEmpty)
-                  item(Icons.copy, 'Copy', () => Clipboard.setData(ClipboardData(text: m.text))),
-                if (m.isMine && m.file == null)
-                  item(Icons.edit_outlined, 'Edit', () {
-                    setState(() {
-                      _editing = m;
-                      _replyTo = null;
-                      _input.text = m.text;
-                    });
-                    _focus.requestFocus();
-                  }),
-                item(
-                  Icons.delete_outline,
-                  'Delete for me',
-                  () => _guard(() => s.delete(chat, m, everywhere: false)),
-                  red: true,
-                ),
-                if (m.isMine)
-                  item(
-                    Icons.delete_forever_outlined,
-                    'Delete for everyone',
-                    () => _guard(() => s.delete(chat, m, everywhere: true)),
-                    red: true,
-                  ),
-              ],
+  Future<void> _menu(BuildContext from, Msg m, Widget copy) async {
+    if (m.deleted || _lifted != null) return;
+    HapticFeedback.mediumImpact();
+    // A keyboard that closes underneath would move everything.
+    _focus.unfocus();
+    final place = placeOf(from)();
+    if (place == null) return;
+    final box = context.findRenderObject()! as RenderBox;
+    setState(() => _lifted = m);
+    final job = await Navigator.of(context).push(
+      MessageMenu(
+        place: place.shift(-box.localToGlobal(Offset.zero)),
+        bubble: InheritedTheme.captureAll(context, Material(type: MaterialType.transparency, child: copy)),
+        theme: Theme.of(context),
+        isMine: m.isMine,
+        hue: hueFor(seedOf(chat)),
+        mine: m.reactions[0],
+        onReact: (e) => _guard(() => s.react(chat, m, e)),
+        items: [
+          MenuItem(Icons.reply, 'Reply', () => _reply(m)),
+          if (m.text.isNotEmpty) MenuItem(Icons.copy, 'Copy', () => Clipboard.setData(ClipboardData(text: m.text))),
+          if (m.isMine && m.file == null)
+            MenuItem(Icons.edit_outlined, 'Edit', () {
+              setState(() {
+                _editing = m;
+                _replyTo = null;
+                _input.text = m.text;
+              });
+              _focus.requestFocus();
+            }),
+          MenuItem(Icons.delete_outline, 'Delete for me', () => _guard(() => s.delete(chat, m, everywhere: false)), isRed: true),
+          if (m.isMine)
+            MenuItem(
+              Icons.delete_forever_outlined,
+              'Delete for everyone',
+              () => _guard(() => s.delete(chat, m, everywhere: true)),
+              isRed: true,
             ),
-          ),
-        );
-      },
+        ],
+      ),
     );
+    if (!mounted) return;
+    setState(() => _lifted = null);
+    job?.call();
   }
 
   @override
@@ -306,7 +277,12 @@ class _ChatPageState extends State<ChatPage> {
           builder: (here) => Press(
             label: '$title, $under. About this chat',
             onTap: () => Navigator.of(context).push(
-              GrowRoute<void>(from: placeOf(here), shape: shapeOf(s, chat), color: hue, builder: (_) => Tinted(hue, child: InfoPage(s, chat))),
+              GrowRoute<void>(
+                from: placeOf(here),
+                shape: shapeOf(s, chat),
+                color: hue,
+                builder: (_) => Tinted(hue, child: InfoPage(s, chat)),
+              ),
             ),
             child: Row(
               spacing: 11,
@@ -316,8 +292,18 @@ class _ChatPageState extends State<ChatPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, height: 1.2, fontWeight: FontWeight.w700)),
-                      Text(under, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, height: 1.25, fontWeight: FontWeight.w400, color: l.faint)),
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 20, height: 1.2, fontWeight: FontWeight.w700),
+                      ),
+                      Text(
+                        under,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 14, height: 1.25, fontWeight: FontWeight.w400, color: l.faint),
+                      ),
                     ],
                   ),
                 ),
@@ -338,6 +324,30 @@ class _ChatPageState extends State<ChatPage> {
       body: SafeArea(
         child: Column(
           children: [
+            if (s.hasMoved(chat.contact))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+                child: Notice(
+                  '$title moved to another phone with a recovery key. Ask in person or on a call if it was really them. '
+                  'The safety number can’t tell you.',
+                  action: 'It was them',
+                  onAction: () => s.trustMove(chat.contact!),
+                ),
+              )
+            else if (s.twinOf(chat.contact) != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+                child: Notice(
+                  'This is another $title, with a different key from the one you had. Compare safety numbers before you trust it.',
+                  action: 'Compare',
+                  onAction: () => Navigator.of(context).push(
+                    GrowRoute<void>(
+                      color: hue,
+                      builder: (_) => Tinted(hue, child: InfoPage(s, chat)),
+                    ),
+                  ),
+                ),
+              ),
             Expanded(
               child: all.isEmpty
                   ? Center(
@@ -349,7 +359,13 @@ class _ChatPageState extends State<ChatPage> {
                               scale: 0,
                               turn: -2,
                               curve: bouncy,
-                              child: Avatar(title, seed: seedOf(chat), size: 130, isGroup: chat.isGroup, isChecked: s.isChecked(chat.contact)),
+                              child: Avatar(
+                                title,
+                                seed: seedOf(chat),
+                                size: 130,
+                                isGroup: chat.isGroup,
+                                isChecked: s.isChecked(chat.contact),
+                              ),
                             ),
                             const SizedBox(height: 22),
                             Text(
@@ -408,15 +424,26 @@ class _ChatPageState extends State<ChatPage> {
                                     alignment: Alignment.centerLeft,
                                     child: Icon(Icons.reply, color: l.text),
                                   ),
-                                  child: _Bubble(
-                                    store: s,
-                                    chat: chat,
-                                    m: m,
-                                    hue: hue,
-                                    isFirst: !joins(i - 1),
-                                    isLast: !joins(i + 1),
-                                    onTap: () => setState(() => _opened = _opened == m ? null : m),
-                                    onMenu: () => _menu(m),
+                                  child: Builder(
+                                    builder: (here) {
+                                      _Bubble bubble([VoidCallback? onTap, VoidCallback? onMenu]) => _Bubble(
+                                        store: s,
+                                        chat: chat,
+                                        m: m,
+                                        hue: hue,
+                                        isFirst: !joins(i - 1),
+                                        isLast: !joins(i + 1),
+                                        onTap: onTap,
+                                        onMenu: onMenu,
+                                      );
+                                      return Visibility.maintain(
+                                        visible: _lifted != m,
+                                        child: bubble(
+                                          () => setState(() => _opened = _opened == m ? null : m),
+                                          () => _menu(here, m, bubble()),
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ),
                               ),
@@ -559,7 +586,10 @@ class _Day extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 12),
     child: Center(
-      child: Text(text, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Look.of(context).faint)),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Look.of(context).faint),
+      ),
     ),
   );
 }
@@ -582,7 +612,12 @@ class _Quote extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-              Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, color: Look.of(context).faint)),
+              Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 15, color: Look.of(context).faint),
+              ),
             ],
           ),
         ),
@@ -658,7 +693,7 @@ class _Bubble extends StatelessWidget {
   final Msg m;
   final Color hue;
   final bool isFirst, isLast;
-  final VoidCallback onTap, onMenu;
+  final VoidCallback? onTap, onMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -674,15 +709,13 @@ class _Bubble extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       spacing: 4,
       children: [
-        if (m.goesAt != null || m.vanish != null)
-          Icon(Icons.timer_outlined, size: 13, color: soft, semanticLabel: 'Disappears'),
+        if (m.goesAt != null || m.vanish != null) Icon(Icons.timer_outlined, size: 13, color: soft, semanticLabel: 'Disappears'),
         Text(
           '${m.edited && !m.deleted ? 'edited ' : ''}${clock(context, m.at)}',
           textScaler: TextScaler.noScaling,
           style: TextStyle(fontSize: 12.5, color: soft),
         ),
-        if (mine && !m.deleted)
-          Ticks(store.stateOf(chat, m), color: soft, failed: onlyEmoji ? l.warn : const Color(0xFF7A0C06)),
+        if (mine && !m.deleted) Ticks(store.stateOf(chat, m), color: soft, failed: onlyEmoji ? l.warn : const Color(0xFF7A0C06)),
       ],
     );
 
@@ -698,7 +731,12 @@ class _Bubble extends StatelessWidget {
               spacing: 6,
               children: [
                 Morph(store.isChecked(m.from) ? checkedShape(m.from!) : unchecked, color: hueFor(m.from!), size: 15),
-                Flexible(child: Text(store.nameOf(m.from), style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: text))),
+                Flexible(
+                  child: Text(
+                    store.nameOf(m.from),
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: text),
+                  ),
+                ),
               ],
             ),
           ),
@@ -711,7 +749,10 @@ class _Bubble extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (replied != null)
-                  Text(store.nameOf(replied.from), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: text)),
+                  Text(
+                    store.nameOf(replied.from),
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: text),
+                  ),
                 Text(
                   replied == null ? 'Earlier message' : shortText(replied),
                   maxLines: 2,
@@ -761,7 +802,11 @@ class _Bubble extends StatelessWidget {
       duration: ms(context, 250),
       padding: onlyEmoji ? const EdgeInsets.all(4) : const EdgeInsets.fromLTRB(16, 10, 15, 9),
       decoration: BoxDecoration(
-        color: onlyEmoji ? Colors.transparent : mine ? hue : l.raised,
+        color: onlyEmoji
+            ? Colors.transparent
+            : mine
+            ? hue
+            : l.raised,
         borderRadius: BorderRadius.only(
           topLeft: !mine && !isFirst ? small : big,
           topRight: mine && !isFirst ? small : big,
@@ -799,28 +844,25 @@ class _Bubble extends StatelessWidget {
                 clipBehavior: Clip.none,
                 children: [
                   body,
-                  if (counts.isNotEmpty)
-                    Positioned(
-                      bottom: -21,
-                      right: mine ? 16 : null,
-                      left: mine ? null : 16,
-                      child: PopIn(
-                        key: ValueKey(said),
-                        from: Offset.zero,
-                        scale: 0,
-                        turn: -.6,
-                        curve: bouncy,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: l.raised,
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: l.page, width: 2.5),
-                          ),
-                          child: Text(said, style: TextStyle(fontSize: 14.5, color: l.text)),
+                  // Always there, so that the first reaction bursts too.
+                  Positioned(
+                    bottom: -21,
+                    right: mine ? 16 : null,
+                    left: mine ? null : 16,
+                    child: Burst(
+                      said,
+                      color: hue,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: l.raised,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: l.page, width: 2.5),
                         ),
+                        child: Text(said, style: TextStyle(fontSize: 14.5, color: l.text)),
                       ),
                     ),
+                  ),
                 ],
               ),
             ),
@@ -844,13 +886,8 @@ class _Photo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget box(Widget child) => Container(
-      width: 272,
-      height: 196,
-      alignment: Alignment.center,
-      color: Colors.black.withValues(alpha: .12),
-      child: child,
-    );
+    Widget box(Widget child) =>
+        Container(width: 272, height: 196, alignment: Alignment.center, color: Colors.black.withValues(alpha: .12), child: child);
     return Padding(
       padding: const EdgeInsets.only(top: 2, bottom: 5),
       child: ClipRRect(
@@ -911,7 +948,12 @@ class _FileRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(file.name, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: ink, fontWeight: FontWeight.w600)),
+                Text(
+                  file.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: ink, fontWeight: FontWeight.w600),
+                ),
                 Text(file.stored == null ? '$size, on its way' : size, style: TextStyle(color: soft, fontSize: 14)),
               ],
             ),

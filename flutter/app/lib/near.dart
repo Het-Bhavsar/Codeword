@@ -77,8 +77,7 @@ class _NearFieldState extends State<NearField> with SingleTickerProviderStateMix
   @override
   void didUpdateWidget(NearField old) {
     super.didUpdateWidget(old);
-    final news = widget.people.length != old.people.length ||
-        widget.people.any((p) => p.unread > (_balls[p.id]?.who.unread ?? 0));
+    final news = widget.people.length != old.people.length || widget.people.any((p) => p.unread > (_balls[p.id]?.who.unread ?? 0));
     _sync();
     if (news) _wake();
   }
@@ -170,14 +169,14 @@ class _NearFieldState extends State<NearField> with SingleTickerProviderStateMix
             AnimatedBuilder(
               key: ValueKey(b.who.id),
               animation: _frame,
-              child: PopIn(from: const Offset(0, 50), scale: .1, curve: bouncy, child: _Blob(b, onOpen: widget.onOpen, field: this)),
-              builder: (_, child) => Positioned(
-                left: b.at.dx - b.size / 2,
-                top: b.at.dy - b.size / 2,
-                width: b.size,
-                height: b.size,
-                child: child!,
+              child: PopIn(
+                from: const Offset(0, 50),
+                scale: .1,
+                curve: bouncy,
+                child: _Blob(b, onOpen: widget.onOpen, field: this),
               ),
+              builder: (_, child) =>
+                  Positioned(left: b.at.dx - b.size / 2, top: b.at.dy - b.size / 2, width: b.size, height: b.size, child: child!),
             ),
         ],
       );

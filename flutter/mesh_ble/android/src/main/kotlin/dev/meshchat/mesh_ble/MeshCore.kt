@@ -65,6 +65,21 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     /** The PIN, locked by face or fingerprint. Goes with everything else in a wipe. */
     val biometricFile: File get() = File(folder, "biometric")
 
+    /**
+     * The account, sealed with the recovery key. Outside [folder], because the
+     * phone's own backup may take this file and nothing else.
+     */
+    private val backup = AtomicFile(File(File(context.filesDir, "backup").apply { mkdirs() }, "account.meshbackup"))
+
+    /** Also true on a new phone, if the old one's backup was put back. */
+    val hasBackup: Boolean get() = backup.baseFile.exists()
+
+    fun readBackup(): ByteArray? = try {
+        backup.readFully()
+    } catch (_: IOException) {
+        null
+    }
+
     private fun stored(name: String) = AtomicFile(File(folder, name))
 
     /** [done] gets null if it worked, otherwise what went wrong. */
@@ -80,6 +95,27 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
             radio.start()
             handler.removeCallbacks(ticker)
             handler.post(ticker)
+        }
+        main.post { done(problem) }
+    }
+
+    /**
+     * Brings an account back from [file], or from the backup on this phone.
+     * Call [start] next. [done] gets null if it worked.
+     */
+    fun recover(words: String, file: ByteArray?, done: (String?) -> Unit) = handler.post {
+        val data = file ?: readBackup()
+        val problem = when {
+            isSetUp || node != null -> "AlreadySetUp"
+            data == null -> "NoBackup"
+            else -> try {
+                node = MeshNode.recover(storageKey(), words, data) { System.currentTimeMillis() / 1000 }
+                if (node == null) "WrongWords" else null
+            } catch (e: GeneralSecurityException) {
+                "KeyUnavailable"
+            } catch (e: IOException) {
+                "StorageFailed"
+            }
         }
         main.post { done(problem) }
     }
@@ -164,12 +200,14 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
         var reply: String? = null
         while (true) {
             when (val a = waiting.removeFirstOrNull() ?: break) {
-                is Action.Save -> if (!save(a.name, a.data)) {
+                is Action.Save -> if (!save(stored(a.name), a.data)) {
                     // Sending now could reuse a key after a restart.
                     note("save_failed")
                     waiting.clear()
                     reply = """{"error":"StorageFailed"}"""
                 }
+                // Not worth stopping for: the next change tries again.
+                is Action.SaveBackup -> if (!save(backup, a.data)) note("backup_failed")
                 is Action.Write -> radio.write(a.link, a.chunk)
                 is Action.Close -> radio.close(a.link)
                 is Action.Http -> request(a)
@@ -182,8 +220,7 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
         return reply
     }
 
-    private fun save(name: String, data: ByteArray): Boolean {
-        val file = stored(name)
+    private fun save(file: AtomicFile, data: ByteArray): Boolean {
         val out = try {
             file.startWrite()
         } catch (_: IOException) {
@@ -208,6 +245,7 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
         } catch (_: GeneralSecurityException) {
             // The files still go.
         }
+        backup.delete()
         folder.deleteRecursively()
         folder.mkdirs()
         waiting.removeAll { it !is Action.Reply }

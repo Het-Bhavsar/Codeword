@@ -23,7 +23,9 @@ Future<void> fonts() async {
 
   final dir = '$root/bin/cache/artifacts/material_fonts';
   for (final family in ['Roboto', 'CupertinoSystemText', 'CupertinoSystemDisplay', '.SF UI Text', '.SF UI Display']) {
-    await load(family, [for (final w in ['Regular', 'Medium', 'Bold']) '$dir/Roboto-$w.ttf']);
+    await load(family, [
+      for (final w in ['Regular', 'Medium', 'Bold']) '$dir/Roboto-$w.ttf',
+    ]);
   }
   await load('MaterialIcons', ['$dir/MaterialIcons-Regular.otf']);
   await load('Gabarito', ['assets/Gabarito.ttf']);
@@ -58,6 +60,7 @@ Future<Uint8List> picture() async {
 void main() {
   for (final look in ['light', 'dark']) {
     testWidgets(look, (tester) async {
+      debugDisableShadows = false;
       await tester.runAsync(fonts);
       tester.view
         ..physicalSize = const Size(1170, 2532)
@@ -71,7 +74,13 @@ void main() {
           {'id': 4, 'name': 'Lucia Costa', 'safety': '1' * 60},
         ]
         ..groups = [
-          {'id': 'g', 'name': 'Sunday trek', 'admin': true, 'members': [1, 2, 3], 'strangers': 0},
+          {
+            'id': 'g',
+            'name': 'Sunday trek',
+            'admin': true,
+            'members': [1, 2, 3],
+            'strangers': 0,
+          },
         ]
         ..nearby = [1, 2, 3]
         ..hasPin = true;
@@ -91,19 +100,43 @@ void main() {
 
       const me = null;
       add('c1', Msg('1', from: 1, text: 'Did you get home?', at: at(21, 40, 1)));
-      add('c1', Msg('2', from: me, text: 'Yes, just now. No signal on the whole road', at: at(21, 52, 1)), state: MsgState.read);
+      add(
+        'c1',
+        Msg('2', from: me, text: 'Yes, just now. No signal on the whole road', at: at(21, 52, 1)),
+        state: MsgState.read,
+      );
       add('c1', Msg('3', from: 1, text: 'Look at this', at: at(0, 1)));
-      add('c1', Msg('4', from: 1, text: 'From the top, this morning', at: at(0, 1), file: Attachment('f', 'a.png', 'image/png', 9, 50))..reactions = {0: '❤️'});
-      add('c1', Msg('5', from: me, text: 'Beautiful! Are we still on for Sunday?', at: at(0, 2)), state: MsgState.read);
+      add(
+        'c1',
+        Msg('4', from: 1, text: 'From the top, this morning', at: at(0, 1), file: Attachment('f', 'a.png', 'image/png', 9, 50))
+          ..reactions = {0: '❤️'},
+      );
+      add(
+        'c1',
+        Msg('5', from: me, text: 'Beautiful! Are we still on for Sunday?', at: at(0, 2)),
+        state: MsgState.read,
+      );
       add('c1', Msg('6', from: 1, text: 'Yes. Meet at 5:30 at the old gate', at: at(0, 3), replyTo: '5')..reactions = {0: '👍'});
-      add('c1', Msg('7', from: me, text: 'Perfect, I will bring tea', at: at(0, 3)), state: MsgState.delivered);
+      add(
+        'c1',
+        Msg('7', from: me, text: 'Perfect, I will bring tea', at: at(0, 3)),
+        state: MsgState.delivered,
+      );
       add('c1', Msg('8', from: me, text: 'There is no internet up there, so stay in Bluetooth range', at: at(0, 4)));
       final g = store.chats.firstWhere((c) => c.isGroup)
         ..messages.add(Msg('1', from: 2, text: 'Who has the big water bottle?', at: at(0, 2)))
         ..unread = 3;
       expect(g.unread, 3);
-      add('c2', Msg('1', from: 2, text: 'Your parcel is held: http://paypa1.com/pay', at: at(18, 20, 1))..warnings = ['Danger: LookalikeLetters (paypa1.com)']);
-      add('c3', Msg('1', from: me, text: 'Sent you the address', at: at(11, 5, 2)), state: MsgState.read);
+      add(
+        'c2',
+        Msg('1', from: 2, text: 'Your parcel is held: http://paypa1.com/pay', at: at(18, 20, 1))
+          ..warnings = ['Danger: LookalikeLetters (paypa1.com)'],
+      );
+      add(
+        'c3',
+        Msg('1', from: me, text: 'Sent you the address', at: at(11, 5, 2)),
+        state: MsgState.read,
+      );
       add('c4', Msg('1', from: 4, text: 'See you next week 👋', at: at(9, 15, 4)));
       await store.setChecked(1, true);
       await store.setChecked(4, true);
@@ -128,13 +161,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 230));
       await shot('open');
       await tester.pumpAndSettle();
-      await tester.runAsync(() => precacheImage(ResizeImage(MemoryImage(p.files[50]!), width: 720), tester.element(find.byType(Scaffold).last)));
+      await tester.runAsync(
+        () => precacheImage(ResizeImage(MemoryImage(p.files[50]!), width: 720), tester.element(find.byType(Scaffold).last)),
+      );
       await tester.pumpAndSettle();
       await shot('chat');
       await tester.longPress(find.textContaining('Meet at 5:30', findRichText: true).last);
       await tester.pumpAndSettle();
       await shot('menu');
-      await tester.tapAt(const Offset(200, 80));
+      await tester.tap(find.byIcon(Icons.add).last);
+      await tester.pumpAndSettle();
+      await shot('more');
+      await tester.tapAt(const Offset(200, 60));
       await tester.pumpAndSettle();
       await tester.tap(find.text('In range, over Bluetooth'));
       await tester.pumpAndSettle();
@@ -156,77 +194,121 @@ void main() {
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
+      p
+        ..biometrics = ['Face ID']
+        ..facePin = '482913'
+        ..refusesFace = true;
       await store.lock();
+      store.biometrics = await store.mesh.biometrics();
       await tester.pumpAndSettle();
       await shot('lock');
       await store.wipe();
       await tester.pumpAndSettle();
       await shot('welcome');
+      await tester.tap(find.text('I have a recovery key'));
+      await tester.pumpAndSettle();
+      await shot('recover');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Asha');
+      await tester.tap(find.text('Start'));
+      await tester.pumpAndSettle();
+      for (final d in const ['4', '8', '2']) {
+        await tester.tap(find.text(d));
+        await tester.pumpAndSettle();
+      }
+      await shot('pin');
+      for (final d in const ['9', '1', '3', '4', '8', '2', '9', '1', '3']) {
+        await tester.tap(find.text(d));
+        await tester.pumpAndSettle(const Duration(milliseconds: 300));
+      }
+      await shot('face');
+      await tester.tap(find.text('Only my PIN'));
+      await tester.pumpAndSettle();
+      await shot('key');
+      await tester.tap(find.text('Show my 24 words'));
+      await tester.pumpAndSettle();
+      await shot('words');
+      await tester.tap(find.text('I wrote them down'));
+      await tester.pumpAndSettle();
+      await shot('check');
       await tester.pumpWidget(const SizedBox());
       store.dispose();
       tester.view.reset();
+      debugDisableShadows = true;
     }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   }
 
   // Frames of the motion, for a video: 30 a second into `test/shots/clip`.
-  testWidgets('clip', (tester) async {
-    await tester.runAsync(fonts);
-    tester.view
-      ..physicalSize = const Size(780, 1688)
-      ..devicePixelRatio = 2
-      ..padding = const FakeViewPadding(top: 94, bottom: 68);
-    final p = FakePhone(tester)
-      ..contacts = [
-        {'id': 1, 'name': 'Ben Roy', 'safety': '1' * 60},
-        {'id': 2, 'name': 'Tara Shah', 'safety': '2' * 60},
-        {'id': 3, 'name': 'Imran', 'safety': '3' * 60},
-        {'id': 4, 'name': 'Lucia Costa', 'safety': '4' * 60},
-      ]
-      ..nearby = [1, 2, 3];
-    final store = ChatStore();
-    await tester.pumpWidget(MeshApp(store));
-    await store.begin();
-    await store.setLook('light');
-    await store.setChecked(1, true);
-    p.event(p.message(4, 'l', 'See you next week'));
-    var n = 0;
-    Future<void> roll(int frames) async {
-      for (var i = 0; i < frames; i++) {
-        await tester.pump(const Duration(microseconds: 33333));
-        await expectLater(find.byType(MeshApp), matchesGoldenFile('shots/clip/${'${n++}'.padLeft(4, '0')}.png'));
+  testWidgets(
+    'clip',
+    (tester) async {
+      debugDisableShadows = false;
+      await tester.runAsync(fonts);
+      tester.view
+        ..physicalSize = const Size(780, 1688)
+        ..devicePixelRatio = 2
+        ..padding = const FakeViewPadding(top: 94, bottom: 68);
+      final p = FakePhone(tester)
+        ..isSetUp = false
+        ..biometrics = ['Face ID'];
+      final store = ChatStore();
+      await tester.pumpWidget(MeshApp(store));
+      await store.begin();
+      var n = 0;
+      Future<void> roll(int frames) async {
+        for (var i = 0; i < frames; i++) {
+          await tester.pump(const Duration(microseconds: 33333));
+          await expectLater(find.byType(MeshApp), matchesGoldenFile('shots/clip/${'${n++}'.padLeft(4, '0')}.png'));
+        }
       }
-    }
 
-    await roll(36);
-    final g = await tester.startGesture(tester.getCenter(find.text('Ben Roy')));
-    for (var i = 0; i < 12; i++) {
-      await g.moveBy(Offset(11, 9 - i * 1.0), timeStamp: Duration(milliseconds: 33 * i));
-      await roll(1);
-    }
-    await g.up(timeStamp: const Duration(milliseconds: 400));
-    await roll(48);
-    p.event(p.message(1, 'a', 'Tea at 6?')..['via'] = 'bluetooth');
-    await roll(28);
-    await tester.tap(find.text('Ben Roy'));
-    await roll(34);
-    await tester.enterText(find.byType(TextField).last, 'Yes! I will bring snacks');
-    await roll(20);
-    await tester.tap(find.byTooltip('Send'));
-    await roll(34);
-    p.event({'type': 'delivered', 'contact': 1, 'msg': store.chatWith(contact: 1).last!.id, 'via': 'bluetooth'});
-    await roll(16);
-    p.event(p.message(1, 'b', 'Perfect', at: DateTime.now().add(const Duration(seconds: 2)))..['via'] = 'bluetooth');
-    await roll(28);
-    p.event({'type': 'reaction', 'contact': 1, 'msg': 'r', 'to': store.chatWith(contact: 1).messages[1].id, 'text': '❤️'});
-    await roll(24);
-    await tester.tap(find.textContaining('snacks', findRichText: true).last);
-    await roll(40);
-    await tester.pageBack();
-    await roll(30);
-    await tester.pumpWidget(const SizedBox());
-    store.dispose();
-    tester.view.reset();
-  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}), skip: !const bool.fromEnvironment('clip'));
+      await roll(26);
+      await tester.enterText(find.byType(TextField), 'Asha');
+      await roll(8);
+      await tester.tap(find.text('Start'));
+      await roll(24);
+      for (final d in '482913482913'.split('')) {
+        await tester.tap(find.text(d));
+        await roll(d == '3' ? 16 : 4);
+      }
+      await roll(26);
+      await tester.tap(find.text('Turn on Face ID'));
+      await roll(30);
+      await tester.tap(find.text('Show my 24 words'));
+      await roll(56);
+      store.finishSetup();
+      p
+        ..contacts = [
+          {'id': 1, 'name': 'Ben Roy', 'safety': '1' * 60},
+          {'id': 2, 'name': 'Tara Shah', 'safety': '2' * 60},
+          {'id': 3, 'name': 'Imran', 'safety': '3' * 60},
+          {'id': 4, 'name': 'Lucia Costa', 'safety': '4' * 60},
+        ]
+        ..nearby = [1, 2, 3];
+      store.status = await store.mesh.status();
+      await store.refresh();
+      await store.setLook('light');
+      await store.setChecked(1, true);
+      p.event(p.message(4, 'l', 'See you next week'));
+      p.event(p.message(1, 'a', 'I got the tickets! Saturday, front row')..['via'] = 'bluetooth');
+      await roll(34);
+      await tester.tap(find.text('Ben Roy'));
+      await roll(30);
+      await tester.longPress(find.textContaining('tickets', findRichText: true).last);
+      await roll(34);
+      await tester.tap(find.byIcon(Icons.add).last);
+      await roll(34);
+      await tester.tap(find.text('🎉'));
+      await roll(40);
+      await tester.pumpWidget(const SizedBox());
+      store.dispose();
+      tester.view.reset();
+      debugDisableShadows = true;
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+    skip: !const bool.fromEnvironment('clip'),
+  );
 
   testWidgets('icon', (tester) async {
     tester.view
@@ -235,7 +317,10 @@ void main() {
     await tester.pumpWidget(
       const Directionality(
         textDirection: TextDirection.ltr,
-        child: ColoredBox(color: ink, child: Center(child: Cluster(size: 760))),
+        child: ColoredBox(
+          color: ink,
+          child: Center(child: Cluster(size: 760)),
+        ),
       ),
     );
     await tester.pumpAndSettle();
