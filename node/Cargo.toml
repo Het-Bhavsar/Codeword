@@ -22,5 +22,6 @@ vodozemac = "0.12"
 
 [dev-dependencies]
 mesh-relay = { path = "../relay" }
+codeword-directory = { path = "../directory" }
 tiny_http = "0.12"
 ureq = "3"

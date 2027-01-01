@@ -1598,6 +1598,11 @@ fn letter(body: Body, group: Option<GroupId>, vanish_secs: Option<u32>, now: u64
     Letter { id: OsRng.r#gen(), sent_at: now, group, vanish_secs, body }
 }
 
+/// Who a card for a new contact says it is from.
+pub fn card_name(invite: &str) -> Option<String> {
+    parse_card(invite).ok().filter(|c| c.reply_to.is_none()).map(|c| c.name.chars().take(64).collect())
+}
+
 fn parse_card(text: &str) -> Result<Card, Error> {
     let raw = text.trim().strip_prefix(CARD_PREFIX).ok_or(Error::BadCard)?;
     postcard::from_bytes(&B64.decode(raw).map_err(|_| Error::BadCard)?).map_err(|_| Error::BadCard)

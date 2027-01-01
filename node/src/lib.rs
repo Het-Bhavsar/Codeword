@@ -11,6 +11,7 @@
 
 mod commands;
 mod ffi;
+mod names;
 mod net;
 pub mod pipe;
 pub mod recovery;
@@ -19,7 +20,7 @@ mod seal;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use mesh_core::help::Kind;
-use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::Key, vault::Vault};
+use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::{Key, mac}, vault::Vault};
 use pipe::{Joiner, Splitter};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -82,7 +83,24 @@ struct State {
     recovery: Option<Key>,
     /// Whether requests go through the Tor app on this phone, or not at all.
     tor: bool,
+    /// Usernames. Added later, so it has to stay the last one: see `read_state`.
+    names: names::Names,
 }
+
+enum Job {
+    Net(Net),
+    Name(names::NameJob),
+}
+
+/// The engine's backup, and what usernames add to it.
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    names: names::Kept,
+    engine: Vec<u8>,
+}
+
+/// In front of a `Backup`. Older ones are only the engine's.
+const BACKUP_TWO: &[u8] = b"codeword backup 2";
 
 #[derive(Default, Serialize, Deserialize)]
 struct Bulk {
@@ -111,7 +129,9 @@ pub struct Node {
     unlocked: Option<(String, Opened)>,
     /// Stands in for this node while the decoy PIN is in use.
     decoy: Option<Box<Node>>,
-    requests: BTreeMap<u64, Net>,
+    requests: BTreeMap<u64, Job>,
+    /// Filled into `state` when saving, like the engine.
+    names: names::Names,
     next_request: u64,
     net_at: u64,
     online: bool,
@@ -136,10 +156,20 @@ fn lock<T: Serialize>(key: &Key, what: &T) -> Vec<u8> {
 }
 
 fn unlock<T: DeserializeOwned>(key: &Key, file: &[u8]) -> Option<T> {
+    postcard::from_bytes(&unlock_bytes(key, file)?).ok()
+}
+
+/// Also reads the files of versions without usernames, where they are missing
+/// at the end. All their defaults are zeros.
+fn read_state(key: &Key, file: &[u8]) -> Option<State> {
+    let plain = unlock_bytes(key, file)?;
+    postcard::from_bytes(&plain).or_else(|_| postcard::from_bytes(&[&plain[..], &[0; 8]].concat())).ok()
+}
+
+fn unlock_bytes(key: &Key, file: &[u8]) -> Option<Vec<u8>> {
     let (nonce, sealed) = file.split_at_checked(24)?;
     let nonce: [u8; 24] = nonce.try_into().ok()?;
-    let plain = XChaCha20Poly1305::new(key.into()).decrypt(&nonce.into(), sealed).ok()?;
-    postcard::from_bytes(&plain).ok()
+    XChaCha20Poly1305::new(key.into()).decrypt(&nonce.into(), sealed).ok()
 }
 
 /// Names a file in events without giving away its key.
@@ -157,8 +187,12 @@ impl Node {
     /// this one can open only what the contacts have not yet heard about.
     pub fn recover(words: &str, file: &[u8], key: Key, now: u64) -> Option<Self> {
         let backup = recovery::open(&recovery::read_words(words)?, file)?;
-        let (engine, lost) = Engine::from_backup(&backup, now).ok()?;
+        let two: Option<Backup> = backup.strip_prefix(BACKUP_TWO).and_then(|b| postcard::from_bytes(b).ok());
+        let (engine, lost) = Engine::from_backup(two.as_ref().map_or(&backup, |b| &b.engine), now).ok()?;
         let mut n = Self::fresh(engine, key);
+        if let Some(b) = two {
+            n.names.bring_back(b.names);
+        }
         for name in lost {
             let id = n.state.next_event;
             n.state.next_event += 1;
@@ -183,9 +217,11 @@ impl Node {
     /// `None` if a file is damaged or the key is wrong. Do not replace the
     /// files in that case without asking the person.
     pub fn restore(state: &[u8], vault: &[u8], bulk: &[u8], key: Key, now: u64) -> Option<Self> {
-        let mut state: State = unlock(&key, state)?;
+        let mut state = read_state(&key, state)?;
+        let names = std::mem::take(&mut state.names);
         let engine = Engine::import(&std::mem::take(&mut state.engine), &key, now).ok()?;
         let mut n = Self::with(engine, key, state, Vault::from_bytes(vault.to_vec()).ok()?);
+        n.names = names;
         if !n.state.has_pin {
             match n.open_vault("") {
                 Some(o) => n.unlocked = Some((String::new(), o)),
@@ -213,6 +249,7 @@ impl Node {
             unlocked: None,
             decoy: None,
             requests: BTreeMap::new(),
+            names: names::Names::default(),
             next_request: 1,
             net_at: 0,
             online: false,
@@ -241,13 +278,16 @@ impl Node {
             out.push(Action::SaveVault(self.vault.as_bytes().to_vec()));
         }
         self.state.engine = self.engine.export(&self.key);
+        std::mem::swap(&mut self.state.names, &mut self.names);
         out.push(Action::Save(lock(&self.key, &self.state)));
+        std::mem::swap(&mut self.state.names, &mut self.names);
         self.state.engine.clear();
         if let Some(k) = &self.state.recovery {
-            let mark = self.engine.backup_mark();
+            let mark = mac(b"backup", &[&self.engine.backup_mark(), &self.names.backup_mark()]);
             if mark != self.saved_backup {
                 self.saved_backup = mark;
-                out.push(Action::SaveRecovery(recovery::seal(k, &self.engine.backup())));
+                let b = Backup { names: self.names.keep(), engine: self.engine.backup() };
+                out.push(Action::SaveRecovery(recovery::seal(k, &[BACKUP_TWO, &postcard::to_stdvec(&b).expect("serializable")].concat())));
             }
         }
         self.saved_revision = self.engine.revision();
@@ -347,6 +387,9 @@ impl Node {
         let (out, jobs, events) = self.engine.tick(now, if ask { Reach::Internet } else { Reach::Offline });
         actions.extend(self.finish(out, events, now));
         actions.extend(jobs.into_iter().filter_map(|j| self.request(j)));
+        if online {
+            actions.extend(self.names_tick(now));
+        }
         if now >= self.saved_at + SAVE_EVERY_SECS {
             actions.extend(self.save(now));
             actions.extend(self.save_bulk());

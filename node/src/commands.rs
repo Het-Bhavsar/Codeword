@@ -75,6 +75,12 @@ impl Node {
             actions.retain(|a| matches!(a, Action::Reply(_)));
             return actions;
         }
+        if let Some((r, then)) = self.name_command(cmd, c, now) {
+            let mut actions = if cmd == "names" { vec![] } else { self.save(now) };
+            actions.extend(then);
+            actions.push(reply(r));
+            return actions;
+        }
         let mut out = vec![];
         let mut result = self.chat_command(cmd, c, file, &mut out, now);
         let mut actions = vec![];

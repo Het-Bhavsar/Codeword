@@ -1,7 +1,7 @@
 //! Turns the engine's internet work into plain requests to one relay. See
 //! `relay/src/lib.rs` for the addresses.
 
-use crate::{Action, Node, hex};
+use crate::{Action, Job, Node, hex};
 use mesh_core::Net;
 
 impl Node {
@@ -18,13 +18,17 @@ impl Node {
         let id = self.next_request;
         self.next_request += 1;
         let url = format!("{relay}/{path}");
-        self.requests.insert(id, job);
+        self.requests.insert(id, Job::Net(job));
         Some(Action::Http { id, method, url, body, tor: self.state.tor })
     }
 
     /// `body` is `None` if there was no answer or its status was not 200.
     pub fn on_http(&mut self, id: u64, body: Option<&[u8]>, now: u64) -> Vec<Action> {
-        let Some(job) = self.requests.remove(&id) else { return vec![] };
+        let job = match self.requests.remove(&id) {
+            Some(Job::Net(j)) => j,
+            Some(Job::Name(j)) => return self.on_directory(j, body, now),
+            None => return vec![],
+        };
         let Some(body) = body else {
             if let Net::PutBlob { id, .. } = job {
                 self.engine.on_blob_failed(id);
