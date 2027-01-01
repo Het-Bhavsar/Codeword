@@ -30,7 +30,7 @@ one: "New message". Apple learns that a phone got something, and when. The relay
 which packets hold something a person wrote. Anyone can switch this off in Settings. On Android the app keeps running and needs none of it.
 
 To run your own relay with this, set `APNS_KEY` (what is in the .p8 file), `APNS_KEY_ID`, `APNS_TEAM` and `APNS_APP` (the app's
-bundle ID). The workflow `testflight.yml` signs the app and sends it to TestFlight; its first lines name the secrets it needs.
+bundle ID, here `dev.codeword`). The workflow `google-play.yml` builds and signs the file for Google Play. The workflow `testflight.yml` signs the app and sends it to TestFlight; its first lines name the secrets it needs.
 
 Cryptography: vodozemac (Double Ratchet) inside an outer envelope of X25519 and ML-KEM-1024 (libcrux), HKDF and HMAC
 with SHA-512, and ChaCha20-Poly1305. Bluetooth links use Noise NN. The envelope and the way these parts are combined are

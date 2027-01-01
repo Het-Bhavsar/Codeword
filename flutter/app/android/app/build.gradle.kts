@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.meshchat.meshchat"
+    namespace = "dev.codeword"
     compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
@@ -15,8 +15,8 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "dev.meshchat.meshchat"
+        // Permanent once the app is on Google Play.
+        applicationId = "dev.codeword"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 26
@@ -31,9 +31,9 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // A test key, so that `flutter run --release` works. The workflow for
+            // Google Play asks for none and signs with the real one afterwards.
+            signingConfig = if (System.getenv("UNSIGNED") == null) signingConfigs.getByName("debug") else null
         }
     }
 }
