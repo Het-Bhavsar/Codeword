@@ -141,7 +141,7 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Name> {
+pub fn unhex(s: &str) -> Option<Name> {
     if s.len() != 32 || !s.is_ascii() {
         return None;
     }
@@ -152,8 +152,12 @@ fn unhex(s: &str) -> Option<Name> {
     Some(out)
 }
 
-#[derive(Default)]
-struct Guard(HashMap<String, Caller>);
+/// Slows down whoever asks too much.
+pub struct Guard {
+    burst: f64,
+    per_second: f64,
+    callers: HashMap<String, Caller>,
+}
 
 struct Caller {
     left: f64,
@@ -163,9 +167,13 @@ struct Caller {
 }
 
 impl Guard {
-    fn allows(&mut self, who: &str, upload: usize, now: u64) -> bool {
-        let c = self.0.entry(who.into()).or_insert(Caller { left: BURST, seen: now, since: now, bytes: 0 });
-        c.left = (c.left + now.saturating_sub(c.seen) as f64 * PER_SECOND).min(BURST);
+    pub fn new(burst: f64, per_second: f64) -> Self {
+        Self { burst, per_second, callers: HashMap::new() }
+    }
+
+    pub fn allows(&mut self, who: &str, upload: usize, now: u64) -> bool {
+        let c = self.callers.entry(who.into()).or_insert(Caller { left: self.burst, seen: now, since: now, bytes: 0 });
+        c.left = (c.left + now.saturating_sub(c.seen) as f64 * self.per_second).min(self.burst);
         c.seen = now;
         if now >= c.since + 3600 {
             (c.since, c.bytes) = (now, 0);
@@ -178,14 +186,16 @@ impl Guard {
         true
     }
 
-    fn clean(&mut self, now: u64) {
-        self.0.retain(|_, c| c.seen + 3600 > now);
+    /// Forgets those who would be back at the start anyway, after an hour at least.
+    pub fn clean(&mut self, now: u64) {
+        let full = (self.burst / self.per_second) as u64;
+        self.callers.retain(|_, c| c.seen + full.max(3600) > now);
     }
 }
 
 /// The address of the caller. Behind a host's own front door it is in
 /// `header`, which must be one that the front door always overwrites.
-fn caller(req: &Request, header: Option<&str>) -> String {
+pub fn caller(req: &Request, header: Option<&str>) -> String {
     let told = header.and_then(|h| req.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(h)));
     match told {
         Some(h) => h.value.as_str().chars().take(64).collect(),
@@ -199,7 +209,7 @@ pub fn serve(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64
 
 pub fn serve_behind(server: &Server, store: &Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Sync, header: Option<&str>) {
     let cleaned = AtomicU64::new(clock());
-    let guard = Mutex::new(Guard::default());
+    let guard = Mutex::new(Guard::new(BURST, PER_SECOND));
     std::thread::scope(|s| {
         for _ in 0..WORKERS {
             s.spawn(|| {
@@ -274,7 +284,7 @@ mod tests {
 
     #[test]
     fn a_flood_is_slowed_and_others_are_not() {
-        let mut g = Guard::default();
+        let mut g = Guard::new(BURST, PER_SECOND);
         let passed = (0..5000).filter(|_| g.allows("a", 0, 100)).count();
         assert_eq!(passed, BURST as usize);
         assert!(g.allows("b", 0, 100));
@@ -283,12 +293,12 @@ mod tests {
 
     #[test]
     fn one_address_cannot_fill_the_store() {
-        let mut g = Guard::default();
+        let mut g = Guard::new(BURST, PER_SECOND);
         let piece = PIECE + 16;
         let passed = (0..2500).filter(|_| g.allows("a", piece, 100)).count();
         assert_eq!(passed, BYTES_PER_ADDRESS / piece);
         assert!(g.allows("a", piece, 3700), "an hour later it can again");
         g.clean(9000);
-        assert!(g.0.is_empty(), "addresses are forgotten");
+        assert!(g.callers.is_empty(), "addresses are forgotten");
     }
 }

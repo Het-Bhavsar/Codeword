@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod engine;
 pub mod help;
 pub mod link;
+pub mod names;
 pub mod nostr;
 pub mod packet;
 pub mod router;

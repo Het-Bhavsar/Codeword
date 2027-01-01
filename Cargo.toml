@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "relay", "sim", "nostr-check", "node", "voice", "tool"]
+members = ["core", "relay", "directory", "sim", "nostr-check", "node", "voice", "tool"]
 resolver = "3"
 [profile.test]
 opt-level = 2
