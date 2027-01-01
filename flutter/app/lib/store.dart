@@ -7,7 +7,7 @@ import 'package:image/image.dart' as img;
 import 'package:mesh_ble/mesh_ble.dart';
 
 import 'languages.dart';
-import 'look.dart' show homeRelay;
+import 'look.dart' show hasTor, homeNames, homeRelay, namesOffIn;
 import 'media.dart' show voiceOf;
 import 'phone.dart';
 
@@ -417,6 +417,51 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
+  /// Usernames, and who asked to chat through one.
+  MeshNames names = const MeshNames();
+  final _nameNews = StreamController<MeshNameEvent>.broadcast();
+  Stream<MeshNameEvent> get nameNews => _nameNews.stream;
+
+  /// The server for usernames. Tests set their own.
+  static String nameServer = homeNames;
+
+  Future<void> _startNames() async {
+    final country = ui.PlatformDispatcher.instance.locale.countryCode;
+    await mesh.setNameServer(nameServer.isEmpty || namesOffIn.contains(country) ? null : nameServer);
+    names = await mesh.names();
+  }
+
+  Future<void> _nameEvent(MeshNameEvent e) async {
+    names = await mesh.names();
+    if (e.what == 'accepted') await _people();
+    if (e.what == 'lost') problem = '@${e.name} is no longer yours. It had not been used for a year.';
+    if (e.what == 'wrong') problem = 'Someone may be pretending to be @${e.name}. See Settings, Username.';
+    _nameNews.add(e);
+  }
+
+  Future<void> askByName(String text) => _do(() async {
+    await mesh.askByName(text);
+    names = await mesh.names();
+  });
+
+  Future<Chat> acceptName(MeshNameRequest r) async {
+    late int contact;
+    await _do(() async {
+      try {
+        contact = await mesh.acceptName(r.id);
+      } finally {
+        names = await mesh.names();
+      }
+      await _people();
+    });
+    return chatWith(contact: contact);
+  }
+
+  Future<void> declineName(MeshNameRequest r) => _do(() async {
+    await mesh.declineName(r.id);
+    names = await mesh.names();
+  });
+
   Future<void> setTor(bool on) => _do(() async {
     await mesh.setTor(on);
     status = await mesh.status();
@@ -737,7 +782,12 @@ class ChatStore extends ChangeNotifier {
       await mesh.setRelay(homeRelay);
       status = await mesh.status();
     }
+    if (!hasTor && status!.isTorOn) {
+      await mesh.setTor(false);
+      status = await mesh.status();
+    }
     _hasRelay = true;
+    await _startNames();
     devices = await mesh.devices();
     await _people();
     _openFaces();
@@ -913,6 +963,7 @@ class ChatStore extends ChangeNotifier {
     _timer = null;
     status = null;
     biometrics = null;
+    names = const MeshNames();
     foundBackup = isRecovered = false;
     lockAfter = 60;
     _hasRelay = false;
@@ -1219,6 +1270,8 @@ class ChatStore extends ChangeNotifier {
         if (!lost.contains(e.name)) lost.add(e.name);
       case MeshUnreadable():
         problem = 'A message from ${nameOf(e.contact)} could not be read.';
+      case MeshNameEvent():
+        await _nameEvent(e);
       case MeshHelpChanged():
         _helps = await mesh.helps();
       case MeshNearby() || MeshRadioChanged() || MeshLockedMessage():

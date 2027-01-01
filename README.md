@@ -33,6 +33,7 @@ It's fully open source, because you shouldn't have to take my word for any of th
 - **Works without internet.** If your friend is close, your text goes from your phone to theirs over Bluetooth. Other phones with Codeword can pass it along, but they can't read it.
 - **Works with internet too.** Then you can also send photos, files and voice notes, as far away as you like.
 - **No phone number, no email.** You pick a name and start.
+- **Usernames, if you want one.** Someone who knows it can ask to chat, and nothing happens until you say yes. There's no list to search. This is built and waiting for its server to go online.
 - **No AI in your chats.** If you want to connect your own AI tool, you can. You choose the chats, and the other person gets told.
 - **Groups, replies, reactions and disappearing messages.**
 - **Your picture and bio** are seen only by people you added.
@@ -51,6 +52,8 @@ It's fully open source, because you shouldn't have to take my word for any of th
 - **A recovery key** of 24 words, so a lost phone isn't a lost account.
 - **Call for help nearby,** even with no network. This one is public on purpose, so anyone close can come.
 - **Voice notes as text,** made on your phone. It's off until you turn it on.
+
+**Coming soon:** sending through Tor, so that not even the server sees your internet address.
 
 ## About quantum computers
 

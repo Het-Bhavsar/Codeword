@@ -145,6 +145,7 @@ sealed class MeshEvent {
     final via = MeshVia.values.asNameMap()[e['via']];
     List<String> warnings() => [for (final w in e['warnings'] as List) '${w['level']}: ${w['reason']} (${w['about']})'];
     return switch (e['type']) {
+      'name' => MeshNameEvent(id, e['what'] as String, e['name'] as String? ?? '', isChanged: e['changed'] == true),
       'message' when e['text'] != null => MeshMessage(
         id,
         contact: contact,
@@ -270,7 +271,15 @@ enum MeshChangeKind { reaction, edit, delete, read }
 /// Something about an earlier message. Before an edit or a delete, check that
 /// [contact] wrote the original: the engine keeps no history and cannot.
 class MeshChange extends MeshEvent {
-  const MeshChange(super.id, {required this.contact, required this.group, required this.kind, required this.messageId, required this.text, this.isMine = false});
+  const MeshChange(
+    super.id, {
+    required this.contact,
+    required this.group,
+    required this.kind,
+    required this.messageId,
+    required this.text,
+    this.isMine = false,
+  });
 
   /// Done by this person on another device.
   final bool isMine;
@@ -299,6 +308,37 @@ class MeshLinked extends MeshEvent {
 /// The main phone took this device off. Everything on it is already erased.
 class MeshUnlinked extends MeshEvent {
   const MeshUnlinked(super.id);
+}
+
+/// Something about usernames. [what] is one of: reserved, released, lost,
+/// wrong (the server hands out other keys for this person's name), found,
+/// sent, asked (a request came), accepted; or why it did not work: offline,
+/// taken, nobody, busy, refused.
+class MeshNameEvent extends MeshEvent {
+  const MeshNameEvent(super.id, this.what, this.name, {this.isChanged = false});
+  final String what, name;
+
+  /// With `found`: other keys than the last time this phone used the name.
+  final bool isChanged;
+}
+
+/// Someone who found this person's username and asks to chat.
+class MeshNameRequest {
+  const MeshNameRequest(this.id, this.name, this.text);
+  final String id, name, text;
+}
+
+class MeshNames {
+  const MeshNames({this.isOn = false, this.mine, this.isWrong = false, this.asked = const [], this.waiting = const []});
+  final bool isOn;
+  final String? mine;
+
+  /// The server hands out other keys for [mine].
+  final bool isWrong;
+  final List<MeshNameRequest> asked;
+
+  /// Usernames that were asked and have not answered.
+  final List<String> waiting;
 }
 
 /// Read [MeshBle.contacts] again.
@@ -497,6 +537,32 @@ class MeshBle {
 
   Future<int> finish(String card) async => (await _command({'cmd': 'finish', 'card': card}))['contact'] as int;
 
+  // Usernames, through a server of their own. What comes of these arrives as a
+  // [MeshNameEvent].
+
+  /// Null turns usernames off, and nothing is sent then.
+  Future<void> setNameServer(String? url) => _command({'cmd': 'name_server', 'url': url ?? ''});
+
+  Future<MeshNames> names() async {
+    final n = await _command({'cmd': 'names'}) as Map<String, dynamic>;
+    return MeshNames(
+      isOn: n['on'] as bool,
+      mine: n['mine'] as String?,
+      isWrong: n['wrong'] as bool,
+      asked: [for (final a in n['asked'] as List) MeshNameRequest(a['id'] as String, a['name'] as String, a['text'] as String)],
+      waiting: [for (final a in n['asks'] as List) a['name'] as String],
+    );
+  }
+
+  Future<void> reserveName(String name) => _command({'cmd': 'name_reserve', 'name': name});
+  Future<void> releaseName() => _command({'cmd': 'name_release'});
+  Future<void> findName(String name) => _command({'cmd': 'name_find', 'name': name});
+
+  /// Asks the one that was last found.
+  Future<void> askByName(String text) => _command({'cmd': 'name_ask', 'text': text});
+  Future<int> acceptName(String id) async => (await _command({'cmd': 'name_accept', 'id': id}))['contact'] as int;
+  Future<void> declineName(String id) => _command({'cmd': 'name_decline', 'id': id});
+
   // Several devices of one person. The new one shows [invite], the main phone
   // passes it to [linkDevice] and shows the answer, and the new one takes that
   // with [finishLink]. [MeshLinked] follows once the two have been in touch.
@@ -606,7 +672,12 @@ class MeshBle {
   /// Turns a voice note into text on this phone. [model] and [vad] are the
   /// paths of a language file of tinyasr and its speech finder.
   Future<String> writeOut(Uint8List note, {required String model, required String vad, required String language}) async {
-    final j = jsonDecode((await _invoke<String>('writeOut', [jsonEncode({'model': model, 'vad': vad, 'lang': language}), note]))!) as Map<String, dynamic>;
+    final j = jsonDecode(
+      (await _invoke<String>('writeOut', [
+        jsonEncode({'model': model, 'vad': vad, 'lang': language}),
+        note,
+      ]))!,
+    ) as Map<String, dynamic>;
     return j['ok'] as String? ?? (throw MeshException(j['error'] as String));
   }
 

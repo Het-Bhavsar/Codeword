@@ -10,8 +10,6 @@ import 'package:meshchat/people.dart';
 /// File name, title, what is missing, and the screen.
 final List<(String, String, String, WidgetBuilder)> designed = [
   ('passkey', 'Passkey instead of words', 'Needs a web address we own, and probably Apple’s paid account.', (_) => const _Passkey()),
-  ('username', 'Pick a username', 'Needs a second server, and legal clearance in India.', (_) => const _Username()),
-  ('found', 'Found by username', 'Needs the username server.', (_) => const _Found()),
   ('reach', 'Your own radio', 'LoRa and satellite need hardware to build and test with.', (_) => const _Reach()),
 ];
 
@@ -47,11 +45,10 @@ Widget _quiet(String s) => Padding(
 
 /// A page with a picture, words, and its buttons at the bottom.
 class _Ask extends StatelessWidget {
-  const _Ask({required this.art, required this.title, required this.text, required this.actions, this.extra});
+  const _Ask({required this.art, required this.title, required this.text, required this.actions});
   final Widget art;
   final String title, text;
   final List<Widget> actions;
-  final Widget? extra;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -67,7 +64,6 @@ class _Ask extends StatelessWidget {
             _big(title),
             const SizedBox(height: 12),
             _say(context, text),
-            if (extra != null) ...[const SizedBox(height: 22), extra!],
             const Spacer(),
             ...actions,
           ],
@@ -100,85 +96,6 @@ class _Passkey extends StatelessWidget {
       FilledButton(onPressed: () {}, child: const Text('Save a passkey')),
       _quiet('Use 24 words'),
     ],
-  );
-}
-
-class _Username extends StatelessWidget {
-  const _Username();
-  @override
-  Widget build(BuildContext context) {
-    final l = Look.of(context);
-    return Scaffold(
-      appBar: AppBar(),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(28, 0, 28, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _big('Let people find you', size: 33, align: TextAlign.left),
-              const SizedBox(height: 10),
-              _say(context, 'Anyone who knows your exact username can ask to chat. There is no list to browse.', align: TextAlign.left),
-              const SizedBox(height: 26),
-              Container(
-                padding: const EdgeInsets.fromLTRB(22, 16, 14, 16),
-                decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(30)),
-                child: Row(
-                  children: [
-                    Text(
-                      '@',
-                      style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: l.faint),
-                    ),
-                    const Expanded(
-                      child: Text('asha.draws', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700)),
-                    ),
-                    _icon(Icons.check, _green, 46),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Padding(
-                padding: const EdgeInsets.only(left: 22),
-                child: _say(context, 'It’s free', align: TextAlign.left),
-              ),
-              const SizedBox(height: 26),
-              Section(null, [
-                for (final (i, t) in const [
-                  (Icons.visibility_outlined, 'The server learns your username and your public key. Not your contacts or chats.'),
-                  (Icons.sync_problem, 'If a username ever points to a new key, your friends get a warning.'),
-                  (Icons.delete_outline, 'Give it up whenever you like. Nobody else can take it for a year.'),
-                ])
-                  ListTile(
-                    leading: Icon(i),
-                    title: Text(t, style: const TextStyle(fontSize: 16, height: 1.3)),
-                  ),
-              ]),
-              const Spacer(),
-              FilledButton(onPressed: () {}, child: const Text('Reserve it')),
-              _quiet('Stay hidden'),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _Found extends StatelessWidget {
-  const _Found();
-  @override
-  Widget build(BuildContext context) => Tinted(
-    hueFor(5),
-    child: _Ask(
-      art: const Avatar('Noor', seed: 5, size: 176),
-      title: 'Noor',
-      text: '@noor.k',
-      extra: const Notice('Anyone can pick this name. Before you share anything private, compare safety numbers in person or on a call.'),
-      actions: [
-        FilledButton(onPressed: () {}, child: const Text('Ask to chat')),
-        _quiet('Not the right person'),
-      ],
-    ),
   );
 }
 

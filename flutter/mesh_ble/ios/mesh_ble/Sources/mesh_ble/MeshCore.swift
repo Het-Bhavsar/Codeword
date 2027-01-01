@@ -258,6 +258,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
     let isHelp = type == "help" && parsed?["what"] as? String == "call"
     // What this person wrote on another device is no news.
     let isNews = type == "message" && parsed?["mine"] as? Bool != true
+      || type == "name" && parsed?["what"] as? String == "asked"
     if isHelp || isNews || type == "locked_message" {
       // iOS shows this only when the app is not open. No text: a locked screen
       // would show it to anyone.

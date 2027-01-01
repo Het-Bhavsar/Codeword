@@ -11,6 +11,16 @@ const appName = 'Codeword';
 /// it sees internet addresses and times.
 const homeRelay = String.fromEnvironment('RELAY', defaultValue: 'https://relay-production-fcc176c9.up.railway.app');
 
+/// The username server. Without one there are no usernames in the app.
+const homeNames = String.fromEnvironment('NAMES');
+
+/// Countries without usernames, as in `NAMES_OFF_IN=IN,XX`. It goes by the
+/// region set on the phone, which anyone can change.
+final namesOffIn = const String.fromEnvironment('NAMES_OFF_IN').split(',').toSet();
+
+/// Sending through Tor is built, and off until it was tried on a real phone.
+const hasTor = bool.fromEnvironment('TOR');
+
 const ink = Color(0xFF15211C);
 
 /// The app's own colours, for light and dark. People bring their own, see [hueFor].

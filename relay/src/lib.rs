@@ -26,7 +26,7 @@ const MAX_BYTES: usize = 256 << 20;
 const HEADERS: u64 = 400;
 /// How long a refused caller waits once the day's traffic is used up. Even
 /// saying no costs traffic, so a flood must not get many of them.
-const REFUSED_WAIT: Duration = Duration::from_secs(2);
+const REFUSED_WAIT: Duration = Duration::from_secs(5);
 const WORKERS: usize = 16;
 const MAX_ANSWER: usize = 2 << 20;
 /// For each internet address. Whole neighbourhoods can share one behind a

@@ -8,6 +8,7 @@ import 'package:mesh_ble/mesh_ble.dart';
 import 'home.dart';
 import 'look.dart';
 import 'motion.dart';
+import 'names.dart';
 import 'people.dart';
 import 'phone.dart';
 import 'store.dart';
@@ -369,6 +370,19 @@ class WaysPage extends StatelessWidget {
                 (box.maxHeight - 36) * .55,
               ),
               const SizedBox(height: 12),
+              if (store.names.isOn) ...[
+                card(
+                  Icons.alternate_email,
+                  hues[5],
+                  const Color(0xFFFFE88F),
+                  ink,
+                  'By username',
+                  'If they told you theirs. They have to say yes first.',
+                  FindPage(store),
+                  0,
+                ),
+                const SizedBox(height: 12),
+              ],
               card(
                 Icons.send,
                 hues[4],

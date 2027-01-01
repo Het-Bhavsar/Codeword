@@ -6,6 +6,7 @@ import 'extras.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
+import 'names.dart';
 import 'people.dart';
 import 'profile.dart';
 import 'setup.dart';
@@ -135,6 +136,21 @@ class SettingsPage extends StatelessWidget {
             ),
           ),
         ),
+        if (store.names.isOn)
+          Section(null, [
+            ListTile(
+              leading: Icon(Icons.alternate_email, color: store.names.isWrong ? l.warn : null),
+              title: const Text('Username'),
+              subtitle: Text(
+                store.names.isWrong
+                    ? 'Someone may be pretending to be you'
+                    : store.names.mine == null
+                    ? 'None. Let people find you by one.'
+                    : '@${store.names.mine}',
+              ),
+              onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => NamePage(store))),
+            ),
+          ]),
         Section(
           'Lock',
           [
@@ -250,7 +266,15 @@ class SettingsPage extends StatelessWidget {
             onTap: () => _relay(context),
           ),
           // iPhones have no Tor app that offers a way in for others.
-          if (Theme.of(context).platform == TargetPlatform.android)
+          if (!hasTor)
+            const ListTile(
+              enabled: false,
+              leading: Icon(Icons.layers_outlined),
+              title: Text('Send through Tor'),
+              subtitle: Text('Hides your address from the relay'),
+              trailing: Text('Coming soon', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            )
+          else if (Theme.of(context).platform == TargetPlatform.android)
             SwitchListTile(
               secondary: const Icon(Icons.layers_outlined),
               title: const Text('Send through Tor'),

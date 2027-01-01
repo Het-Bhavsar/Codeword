@@ -113,6 +113,12 @@ class FakePhone extends Phone {
   int wait = 0;
   List<Map<String, Object?>> helps = [];
   bool tor = false;
+  String? nameServer, myName;
+  bool nameWrong = false;
+  List<Map<String, Object?>> asked = [], asks = [];
+
+  void nameNews(String what, [String name = '', bool changed = false]) =>
+      _sink?.success(jsonEncode({'id': 0, 'type': 'name', 'what': what, 'name': name, 'changed': changed}));
   bool refusesFace = false, exported = false;
   final commands = <Map<String, dynamic>>[];
   final kept = <Map<String, Object?>>[];
@@ -240,6 +246,22 @@ class FakePhone extends Phone {
       case 'unlock':
         if (c['pin'] != pin) return 'WrongPin';
         locked = false;
+      case 'name_server':
+        nameServer = c['url'] == '' ? null : c['url'] as String;
+      case 'names':
+        return {'on': nameServer != null, 'mine': myName, 'wrong': nameWrong, 'asks': asks, 'asked': asked};
+      case 'name_reserve' || 'name_find':
+        if (!(c['name'] as String).contains('.')) return 'BadName';
+      case 'name_ask':
+        if ((c['text'] as String).contains('.com')) return 'HasLink';
+        asks.add({'name': 'noor.5127', 'at': 0, 'sent': true});
+      case 'name_accept':
+        final a = asked.firstWhere((a) => a['id'] == c['id']);
+        asked.remove(a);
+        contacts.add({'id': 9, 'name': a['name'], 'safety': '12345 ' * 12});
+        return {'contact': 9};
+      case 'name_decline':
+        asked.removeWhere((a) => a['id'] == c['id']);
       case 'invite':
         return {'card': 'MYCODE' * 42};
       case 'devices':

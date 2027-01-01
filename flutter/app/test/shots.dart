@@ -214,6 +214,8 @@ void main() {
         ..nearby = [1, 2, 3]
         ..hasPin = true;
       p.files[50] = (await tester.runAsync(picture))!;
+      ChatStore.nameServer = 'https://names.example';
+      addTearDown(() => ChatStore.nameServer = '');
       final store = ChatStore();
       await tester.pumpWidget(MeshApp(store));
       await store.begin();
@@ -334,6 +336,45 @@ void main() {
       await tester.tap(find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
       await shot('ways');
+      await tester.tap(find.text('By username'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'noor.5127');
+      await tester.tap(find.text('Find'));
+      await tester.pump();
+      p.nameNews('found', 'noor.5127');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Asha from the trek');
+      await tester.pumpAndSettle();
+      await shot('found');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Username'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'asha.2741');
+      await tester.pumpAndSettle();
+      await shot('username');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      p.asked = [
+        {'id': 'aa', 'name': 'Noor', 'text': 'We sat together on the bus. I took the photo of the lake', 'at': 0},
+        {'id': 'bc', 'name': 'Dev', 'text': '', 'at': 0},
+      ];
+      p.nameNews('asked');
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('want to chat'));
+      await tester.pumpAndSettle();
+      await shot('asked');
+      p.asked = [];
+      p.nameNews('asked');
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Add someone'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('You’re together'));
       await tester.pumpAndSettle();
       await shot('together');

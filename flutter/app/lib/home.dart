@@ -8,6 +8,7 @@ import 'code.dart';
 import 'look.dart';
 import 'media.dart';
 import 'motion.dart';
+import 'names.dart';
 import 'near.dart';
 import 'people.dart';
 import 'settings.dart';
@@ -132,6 +133,41 @@ class _HomePageState extends State<HomePage> {
                     'Add these people again: ${s.lost.join(', ')}. Your phones had not been in touch, so they could not come back.',
                     action: 'OK',
                     onAction: s.forgetLost,
+                  ),
+                ),
+              if (_find == null && s.names.asked.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                  child: Builder(
+                    builder: (here) => Press(
+                      onTap: () => _go(here, AskedPage(s)),
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(12, 12, 18, 12),
+                        decoration: BoxDecoration(color: sun, borderRadius: BorderRadius.circular(30)),
+                        child: Row(
+                          spacing: 14,
+                          children: [
+                            const Morph(
+                              Petal(6, .1),
+                              color: ink,
+                              size: 46,
+                              child: Icon(Icons.waving_hand, color: sun, size: 22),
+                            ),
+                            Expanded(
+                              child: Text(
+                                s.names.asked.length == 1
+                                    ? '${s.names.asked[0].name} wants to chat'
+                                    : '${s.names.asked.length} people want to chat',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: ink, fontSize: 18, height: 1.2, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            const Icon(Icons.chevron_right, color: ink),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               AnimatedSize(

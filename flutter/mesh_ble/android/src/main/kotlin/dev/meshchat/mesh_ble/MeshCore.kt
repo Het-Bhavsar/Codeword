@@ -321,7 +321,7 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
         // Flutter keeps listening when the app is behind another one.
         val isHelp = type == "help" && parsed.optString("what") == "call"
         // What this person wrote on another device is no news.
-        val isNews = type == "message" && !parsed.optBoolean("mine")
+        val isNews = type == "message" && !parsed.optBoolean("mine") || type == "name" && parsed.optString("what") == "asked"
         if ((isHelp || isNews || type == "locked_message") && !inFront()) onUnseen?.invoke(isHelp)
     }
 

@@ -198,20 +198,17 @@ void main() {
     await end(tester, s);
   });
 
-  testWidgets('Tor is offered on Android alone', (tester) async {
-    final (p, s) = await launch(tester);
+  testWidgets('Tor is coming soon: shown, off, and turned off where it was on', (tester) async {
+    final (p, s) = await launch(tester, (p) => p.tor = true);
+    expect(p.tor, false);
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Internet relay'), 200, scrollable: find.byType(Scrollable).last);
+    await tester.scrollUntilVisible(find.text('Send through Tor'), 200, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
-    final tor = find.text('Send through Tor', skipOffstage: false);
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      expect(tor, findsNothing);
-    } else {
-      await tapOn(tester, tor);
-      await tapOn(tester, find.text('Turn on'));
-      expect((p.tor, s.status!.isTorOn), (true, true));
-    }
+    expect(find.text('Coming soon'), findsOneWidget);
+    await tester.tap(find.text('Send through Tor'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(p.tor, false);
     await end(tester, s);
   }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
 }
