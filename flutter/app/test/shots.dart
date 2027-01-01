@@ -124,7 +124,9 @@ void main() {
       );
       add('c1', Msg('8', from: me, text: 'There is no internet up there, so stay in Bluetooth range', at: at(0, 4)));
       final g = store.chats.firstWhere((c) => c.isGroup)
-        ..messages.add(Msg('1', from: 2, text: 'Who has the big water bottle?', at: at(0, 2)))
+        ..messages.add(Msg('1', from: 3, text: 'Bus leaves at 5 sharp', at: at(0, 1)))
+        ..messages.add(Msg('2', from: 1, text: 'I have the snacks 🍪', at: at(0, 2)))
+        ..messages.add(Msg('3', from: 2, text: 'Who has the big water bottle?', at: at(0, 2)))
         ..unread = 3;
       expect(g.unread, 3);
       add(
@@ -194,6 +196,28 @@ void main() {
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sunday trek'));
+      await tester.pumpAndSettle();
+      await shot('group');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('New group'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ben Roy').last);
+      await tester.tap(find.text('Lucia Costa').last);
+      await tester.enterText(find.byType(TextField), 'Beach day');
+      await tester.pumpAndSettle();
+      await shot('newgroup');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      p.online = false;
+      p.nearby = [1];
+      store.status = await store.mesh.status();
+      await store.refresh();
+      await tester.pumpAndSettle();
+      await shot('offline');
       p
         ..biometrics = ['Face ID']
         ..facePin = '482913'
@@ -232,6 +256,9 @@ void main() {
       await tester.tap(find.text('I wrote them down'));
       await tester.pumpAndSettle();
       await shot('check');
+      store.finishSetup();
+      await tester.pumpAndSettle();
+      await shot('empty');
       await tester.pumpWidget(const SizedBox());
       store.dispose();
       tester.view.reset();
