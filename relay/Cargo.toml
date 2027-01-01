@@ -1,0 +1,9 @@
+[package]
+name = "mesh-relay"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+mesh-core = { path = "../core" }
+tiny_http = "0.12"

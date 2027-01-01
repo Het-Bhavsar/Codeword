@@ -1,0 +1,410 @@
+//! One phone's engine, wrapped for the native code in Swift and Kotlin.
+//!
+//! The native side reports what the radio and the network did, and carries out
+//! the `Action`s it gets back, in order. Everything that can go wrong without
+//! a radio lives here, so it is tested once for both platforms.
+//!
+//! Storage is three files. `state` has the keys needed to receive and relay,
+//! locked by the phone's hardware key. `vault` has the chats and the key to
+//! the inbox, locked by the PIN as well. `bulk` has packets carried for other
+//! people and files still to upload, all of it encrypted already.
+
+mod commands;
+mod ffi;
+mod net;
+pub mod pipe;
+pub mod seal;
+
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
+use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::Key, vault::Vault};
+use pipe::{Joiner, Splitter};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// A phone that connects but never finishes the handshake is cut off.
+const HANDSHAKE_SECS: u64 = 20;
+const SAVE_EVERY_SECS: u64 = 60;
+/// How often to ask the relay for news.
+const NET_EVERY_SECS: u64 = 15;
+/// One byte, which no real chunk can be. Tells the phone that dialled to hang
+/// up, because iOS gives the other side no way to end a connection.
+const GOODBYE: [u8; 1] = [0];
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    /// Write this to disk before doing the actions after it. Losing it could
+    /// make the phone encrypt two messages with one key.
+    Save(Vec<u8>),
+    SaveVault(Vec<u8>),
+    SaveBulk(Vec<u8>),
+    /// Keep a received file, sealed. Give it back to `open_file` to read it.
+    SaveFile { file: u64, sealed: Vec<u8> },
+    Write { link: u64, chunk: Vec<u8> },
+    Close { link: u64 },
+    /// Do this request and report to `on_http`, also if it failed.
+    Http { id: u64, method: &'static str, url: String, body: Vec<u8> },
+    /// JSON for the app. `id` is above 0 for events kept until `ack`.
+    Event(Value),
+    /// The answer to a command, as JSON.
+    Reply(Value),
+    /// Delete every file and key, and stop using this node.
+    Wipe,
+}
+
+struct Line {
+    dialer: bool,
+    since: u64,
+    split: Splitter,
+    join: Joiner,
+    closing: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    engine: Vec<u8>,
+    inbox_public: Key,
+    /// Each event sealed, so they stay closed until the PIN is entered.
+    inbox: Vec<(u64, Vec<u8>)>,
+    next_event: u64,
+    has_pin: bool,
+    wrong_pins: u32,
+    try_again_at: u64,
+    pin_changed_at: u64,
+    relay: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Bulk {
+    carried: Vec<Vec<u8>>,
+    uploads: Vec<([u8; 16], Vec<u8>)>,
+}
+
+/// What the PIN opens.
+#[derive(Clone, Serialize, Deserialize)]
+struct Opened {
+    inbox: Key,
+    decoy: bool,
+    /// Belongs to the app's screens. The engine does not look inside.
+    chats: String,
+}
+
+pub struct Node {
+    engine: Engine,
+    key: Key,
+    lines: BTreeMap<u64, Line>,
+    /// All of `State` but its `engine`, which is filled in when saving.
+    state: State,
+    vault: Vault,
+    vault_changed: bool,
+    /// The PIN in use and what it opened. `None` while locked.
+    unlocked: Option<(String, Opened)>,
+    /// Stands in for this node while the decoy PIN is in use.
+    decoy: Option<Box<Node>>,
+    requests: BTreeMap<u64, Net>,
+    next_request: u64,
+    net_at: u64,
+    saved_revision: u64,
+    saved_at: u64,
+    saved_bulk: Vec<Vec<u8>>,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn lock<T: Serialize>(key: &Key, what: &T) -> Vec<u8> {
+    let plain = postcard::to_stdvec(what).expect("serializable");
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let sealed = XChaCha20Poly1305::new(key.into()).encrypt(&nonce.into(), &plain[..]).expect("in-memory seal");
+    [nonce.to_vec(), sealed].concat()
+}
+
+fn unlock<T: DeserializeOwned>(key: &Key, file: &[u8]) -> Option<T> {
+    let (nonce, sealed) = file.split_at_checked(24)?;
+    let nonce: [u8; 24] = nonce.try_into().ok()?;
+    let plain = XChaCha20Poly1305::new(key.into()).decrypt(&nonce.into(), sealed).ok()?;
+    postcard::from_bytes(&plain).ok()
+}
+
+/// Names a file in events without giving away its key.
+fn file_id(a: &Attachment) -> String {
+    hex(&a.blob_id(0))
+}
+
+impl Node {
+    pub fn create(name: &str, key: Key) -> Self {
+        let inbox = seal::new_secret();
+        let opened = Opened { inbox, decoy: false, chats: String::new() };
+        let plain = postcard::to_stdvec(&opened).expect("serializable");
+        let vault = Vault::create(&key, "", &plain).expect("small");
+        let state = State { inbox_public: seal::public(&inbox), next_event: 1, ..State::default() };
+        let mut n = Self::with(Engine::new(name), key, state, vault);
+        n.unlocked = Some((String::new(), opened));
+        n.vault_changed = true;
+        n
+    }
+
+    /// `None` if a file is damaged or the key is wrong. Do not replace the
+    /// files in that case without asking the person.
+    pub fn restore(state: &[u8], vault: &[u8], bulk: &[u8], key: Key, now: u64) -> Option<Self> {
+        let mut state: State = unlock(&key, state)?;
+        let engine = Engine::import(&std::mem::take(&mut state.engine), &key, now).ok()?;
+        let mut n = Self::with(engine, key, state, Vault::from_bytes(vault.to_vec()).ok()?);
+        if !n.state.has_pin {
+            match n.open_vault("") {
+                Some(o) => n.unlocked = Some((String::new(), o)),
+                // Stopped while the first PIN was being set: the vault was
+                // written and this file was not.
+                None => n.state.has_pin = true,
+            }
+        }
+        // Losing these costs other people a delay, so damage is not fatal.
+        let bulk: Bulk = unlock(&n.key, bulk).unwrap_or_default();
+        bulk.carried.into_iter().for_each(|raw| n.engine.restore_carried(raw, now));
+        bulk.uploads.into_iter().for_each(|(id, data)| n.engine.restore_upload(id, data, now));
+        n.saved_bulk = n.bulk_names();
+        Some(n)
+    }
+
+    fn with(engine: Engine, key: Key, state: State, vault: Vault) -> Self {
+        Self {
+            engine,
+            key,
+            lines: BTreeMap::new(),
+            state,
+            vault,
+            vault_changed: false,
+            unlocked: None,
+            decoy: None,
+            requests: BTreeMap::new(),
+            next_request: 1,
+            net_at: 0,
+            // Never matches, so the first change is saved.
+            saved_revision: u64::MAX,
+            saved_at: 0,
+            saved_bulk: vec![],
+        }
+    }
+
+    fn open_vault(&self, pin: &str) -> Option<Opened> {
+        postcard::from_bytes(&self.vault.open(&self.key, pin)?).ok()
+    }
+
+    /// The inbox key, unless the phone is locked or showing the decoy.
+    fn inbox_key(&self) -> Option<&Key> {
+        self.unlocked.as_ref().filter(|(_, o)| !o.decoy).map(|(_, o)| &o.inbox)
+    }
+
+    fn save(&mut self, now: u64) -> Vec<Action> {
+        let mut out = vec![];
+        // First, because `state` is useless without the vault it belongs to.
+        if std::mem::take(&mut self.vault_changed) {
+            out.push(Action::SaveVault(self.vault.as_bytes().to_vec()));
+        }
+        self.state.engine = self.engine.export(&self.key);
+        out.push(Action::Save(lock(&self.key, &self.state)));
+        self.state.engine.clear();
+        self.saved_revision = self.engine.revision();
+        self.saved_at = now;
+        out
+    }
+
+    fn bulk_names(&self) -> Vec<Vec<u8>> {
+        // A packet's first bytes change on each hop but not while it is held.
+        let carried = self.engine.carried_for_others().map(|raw| raw[..raw.len().min(64)].to_vec());
+        carried.chain(self.engine.uploads().map(|(id, _)| id.to_vec())).collect()
+    }
+
+    fn save_bulk(&mut self) -> Option<Action> {
+        let names = self.bulk_names();
+        if names == self.saved_bulk {
+            return None;
+        }
+        self.saved_bulk = names;
+        let bulk = Bulk {
+            carried: self.engine.carried_for_others().cloned().collect(),
+            uploads: self.engine.uploads().map(|(id, d)| (*id, d.clone())).collect(),
+        };
+        Some(Action::SaveBulk(lock(&self.key, &bulk)))
+    }
+
+    // ---- Bluetooth ----
+
+    /// `max_chunk` is the most bytes one Bluetooth write can carry.
+    pub fn link_up(&mut self, link: u64, dialer: bool, max_chunk: usize, now: u64) -> Vec<Action> {
+        let line =
+            Line { dialer, since: now, split: Splitter::new(max_chunk), join: Joiner::default(), closing: false };
+        self.lines.insert(link, line);
+        let out = self.engine.link_up(link, dialer);
+        self.finish(out, vec![], now)
+    }
+
+    pub fn link_down(&mut self, link: u64, now: u64) -> Vec<Action> {
+        if self.lines.remove(&link).is_none() {
+            return vec![];
+        }
+        let out = self.engine.link_down(link);
+        self.finish(out, vec![], now)
+    }
+
+    pub fn on_chunk(&mut self, link: u64, chunk: &[u8], now: u64) -> Vec<Action> {
+        let Some(line) = self.lines.get_mut(&link).filter(|l| !l.closing) else { return vec![] };
+        if chunk == GOODBYE {
+            return self.hang_up(link, now);
+        }
+        match line.join.push(chunk) {
+            Ok(None) => vec![],
+            Ok(Some(message)) => {
+                let (out, events) = self.engine.on_link(link, &message, now);
+                if !self.engine.is_ready(link) {
+                    return self.hang_up(link, now);
+                }
+                self.finish(out, events, now)
+            }
+            // A lost chunk would make every later message unreadable.
+            Err(pipe::Broken) => self.hang_up(link, now),
+        }
+    }
+
+    fn hang_up(&mut self, link: u64, now: u64) -> Vec<Action> {
+        let Some(line) = self.lines.get_mut(&link) else { return vec![] };
+        let hard = line.dialer || line.closing;
+        line.closing = true;
+        line.since = now;
+        if hard {
+            self.lines.remove(&link);
+        }
+        let out = self.engine.link_down(link);
+        let first = if hard { Action::Close { link } } else { Action::Write { link, chunk: GOODBYE.to_vec() } };
+        let mut actions = vec![first];
+        actions.extend(self.finish(out, vec![], now));
+        actions
+    }
+
+    /// Call every few seconds, and whenever the phone wakes the app.
+    pub fn tick(&mut self, now: u64, online: bool) -> Vec<Action> {
+        let stuck: Vec<u64> = self
+            .lines
+            .iter()
+            .filter(|(l, line)| now > line.since + HANDSHAKE_SECS && (line.closing || !self.engine.is_ready(**l)))
+            .map(|(l, _)| *l)
+            .collect();
+        let mut actions = vec![];
+        for link in stuck {
+            actions.extend(self.hang_up(link, now));
+        }
+        let ask = online && self.state.relay.is_some() && now >= self.net_at + NET_EVERY_SECS;
+        if ask {
+            self.net_at = now;
+        }
+        let (out, jobs, events) = self.engine.tick(now, if ask { Reach::Internet } else { Reach::Offline });
+        actions.extend(self.finish(out, events, now));
+        actions.extend(jobs.into_iter().filter_map(|j| self.request(j)));
+        if now >= self.saved_at + SAVE_EVERY_SECS {
+            actions.extend(self.save(now));
+            actions.extend(self.save_bulk());
+        }
+        actions
+    }
+
+    // ---- Results ----
+
+    fn finish(&mut self, out: Vec<(u64, Vec<u8>)>, events: Vec<Event>, now: u64) -> Vec<Action> {
+        let mut files = vec![];
+        let mut after = vec![];
+        let mut drop_links = vec![];
+        let mut must_save = false;
+        for (link, message) in out {
+            if let Some(line) = self.lines.get_mut(&link).filter(|l| !l.closing) {
+                after.extend(line.split.split(&message).into_iter().map(|chunk| Action::Write { link, chunk }));
+            }
+        }
+        for e in events {
+            if let Event::DuplicateLink { link } = e {
+                drop_links.push(link);
+                continue;
+            }
+            let keep = !matches!(e, Event::Nearby { .. });
+            let id = if keep { self.state.next_event } else { 0 };
+            let Some((mut v, file)) = self.describe(e) else { continue };
+            v["id"] = json!(id);
+            if keep {
+                self.state.next_event += 1;
+                must_save = true;
+                let to = self.state.inbox_public;
+                if let Some(sealed) = file.and_then(|d| seal::seal(&to, &d)) {
+                    v["stored"] = json!(id);
+                    files.push(Action::SaveFile { file: id, sealed });
+                }
+                self.state.inbox.extend(seal::seal(&to, v.to_string().as_bytes()).map(|s| (id, s)));
+            }
+            if self.inbox_key().is_some() {
+                after.push(Action::Event(v));
+            } else if self.unlocked.is_none() && v["type"] == "message" {
+                // Enough for an alert, and nothing about who or what.
+                after.push(Action::Event(json!({"id": 0, "type": "locked_message"})));
+            }
+        }
+        // Before the state that mentions them. If the phone dies in between,
+        // the file is fetched again.
+        let mut actions = files;
+        if must_save || self.engine.revision() != self.saved_revision {
+            actions.extend(self.save(now));
+        }
+        actions.extend(after);
+        for link in drop_links {
+            actions.extend(self.hang_up(link, now));
+        }
+        actions
+    }
+
+    fn name_of(&self, contact: u64) -> String {
+        self.engine.contacts().find(|(c, _)| *c == contact).map(|(_, n)| n.to_string()).unwrap_or_default()
+    }
+
+    /// The event as JSON, and the contents if it is a finished file.
+    fn describe(&self, e: Event) -> Option<(Value, Option<Vec<u8>>)> {
+        let warned = |w: &[mesh_core::scan::Finding]| -> Vec<Value> {
+            w.iter()
+                .map(|w| json!({"level": format!("{:?}", w.level), "reason": format!("{:?}", w.reason), "about": w.about}))
+                .collect()
+        };
+        let v = match e {
+            Event::Message { contact, letter, warnings } => {
+                let mut v = json!({
+                    "type": "message", "contact": contact, "name": self.name_of(contact), "msg": hex(&letter.id),
+                    "sent_at": letter.sent_at, "vanish_secs": letter.vanish_secs,
+                    "group": letter.group.map(|g| hex(&g)), "warnings": warned(&warnings),
+                });
+                match letter.body {
+                    Body::Text { text, reply_to } => {
+                        v["text"] = json!(text);
+                        v["reply_to"] = json!(reply_to.map(|m| hex(&m)));
+                    }
+                    Body::File { file, caption } => {
+                        v["text"] = json!(caption);
+                        v["file"] = json!({"id": file_id(&file), "name": file.name, "mime": file.mime, "size": file.size});
+                    }
+                    // Reactions, edits and the rest come with the real screens.
+                    _ => return None,
+                }
+                v
+            }
+            Event::Delivered { contact, id } => json!({"type": "delivered", "contact": contact, "msg": hex(&id)}),
+            Event::Expired { contact, id } => json!({"type": "expired", "contact": contact, "msg": hex(&id)}),
+            Event::Nearby { contact } => json!({"type": "nearby", "contact": contact, "name": self.name_of(contact)}),
+            Event::Unreadable { contact } => json!({"type": "unreadable", "contact": contact}),
+            Event::GroupChanged { group } => json!({"type": "group", "group": hex(&group)}),
+            Event::FileReady { file, data, warnings } => {
+                let v = json!({"type": "file", "file": file_id(&file), "name": file.name, "mime": file.mime,
+                    "warnings": warned(&warnings)});
+                return Some((v, Some(data)));
+            }
+            Event::DuplicateLink { .. } => return None,
+        };
+        Some((v, None))
+    }
+}

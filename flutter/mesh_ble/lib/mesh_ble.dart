@@ -1,0 +1,406 @@
+/// Encrypted messages between phones: text over Bluetooth with no internet,
+/// and text and files through a relay when there is some.
+///
+/// The Bluetooth code is this package's own Kotlin and Swift. The engine is
+/// Rust. Both keep running when Flutter's screens do not, so this library only
+/// sends commands and shows what happened.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+
+class MeshException implements Exception {
+  const MeshException(this.code);
+
+  /// For example `NoPermission`, `Damaged`, `BadCard`, `TooLong`, `Locked`,
+  /// `WrongPin` or `Wait`.
+  final String code;
+
+  @override
+  String toString() => 'MeshException($code)';
+}
+
+class MeshContact {
+  const MeshContact(this.id, this.name, this.safetyNumber);
+
+  final int id;
+  final String name;
+
+  /// Both people should see the same one. If not, someone swapped the cards.
+  final String? safetyNumber;
+}
+
+class MeshGroup {
+  const MeshGroup(this.id, this.name, {required this.isAdmin, required this.members, required this.strangers});
+
+  final String id;
+  final String name;
+  final bool isAdmin;
+
+  /// Contact ids, without this phone.
+  final List<int> members;
+
+  /// People in the group who are not contacts yet. They cannot read what this
+  /// phone sends until the two swap cards, so the app should say so.
+  final int strangers;
+}
+
+class MeshFileInfo {
+  const MeshFileInfo(this.id, this.name, this.mime, this.size);
+
+  /// Matches [MeshFileReady.fileId] once the contents have arrived.
+  final String id;
+
+  /// Chosen by the sender. Do not use it as a path.
+  final String name;
+  final String mime;
+  final int size;
+}
+
+class MeshStatus {
+  const MeshStatus({
+    required this.links,
+    required this.carrying,
+    required this.isLocked,
+    required this.hasPin,
+    required this.relay,
+  });
+
+  final int links;
+  final int carrying;
+  final bool isLocked;
+  final bool hasPin;
+  final String? relay;
+}
+
+sealed class MeshEvent {
+  const MeshEvent(this.id);
+
+  /// Above 0 for events that are kept until [MeshBle.acknowledge].
+  final int id;
+
+  static MeshEvent? _parse(Map<String, dynamic> e) {
+    final id = e['id'] as int;
+    final contact = e['contact'] as int? ?? 0;
+    final message = e['msg'] as String? ?? '';
+    final file = e['file'];
+    List<String> warnings() => [for (final w in e['warnings'] as List) '${w['level']}: ${w['reason']} (${w['about']})'];
+    return switch (e['type']) {
+      'message' when e['text'] != null => MeshMessage(
+        id,
+        contact: contact,
+        name: e['name'] as String,
+        messageId: message,
+        text: e['text'] as String,
+        sentAt: DateTime.fromMillisecondsSinceEpoch((e['sent_at'] as int) * 1000),
+        vanishAfter: e['vanish_secs'] == null ? null : Duration(seconds: e['vanish_secs'] as int),
+        group: e['group'] as String?,
+        file: file is Map
+            ? MeshFileInfo(file['id'] as String, file['name'] as String, file['mime'] as String, file['size'] as int)
+            : null,
+        warnings: warnings(),
+      ),
+      'file' when e['stored'] != null => MeshFileReady(id, file as String, e['stored'] as int, warnings()),
+      'group' => MeshGroupChanged(id, e['group'] as String),
+      'locked_message' => MeshLockedMessage(id),
+      'delivered' => MeshDelivered(id, contact, message),
+      'expired' => MeshExpired(id, contact, message),
+      'unreadable' => MeshUnreadable(id, contact),
+      'nearby' => MeshNearby(id, contact, e['name'] as String),
+      'radio' => MeshRadioChanged(id, e['what'] as String),
+      _ => null,
+    };
+  }
+}
+
+class MeshMessage extends MeshEvent {
+  const MeshMessage(
+    super.id, {
+    required this.contact,
+    required this.name,
+    required this.messageId,
+    required this.text,
+    required this.sentAt,
+    required this.vanishAfter,
+    required this.group,
+    required this.file,
+    required this.warnings,
+  });
+
+  final int contact;
+  final String name;
+  final String messageId;
+
+  /// For a file, its caption.
+  final String text;
+  final DateTime sentAt;
+  final Duration? vanishAfter;
+
+  /// Null for a private message.
+  final String? group;
+  final MeshFileInfo? file;
+
+  /// What the on-phone scan found. Empty does not mean safe.
+  final List<String> warnings;
+}
+
+/// A file's contents arrived. Read them with [MeshBle.openFile].
+class MeshFileReady extends MeshEvent {
+  const MeshFileReady(super.id, this.fileId, this.stored, this.warnings);
+  final String fileId;
+  final int stored;
+  final List<String> warnings;
+}
+
+/// A group was made, changed or left. Read [MeshBle.groups] again.
+class MeshGroupChanged extends MeshEvent {
+  const MeshGroupChanged(super.id, this.group);
+  final String group;
+}
+
+/// Something arrived while locked. It comes in full after [MeshBle.unlock].
+class MeshLockedMessage extends MeshEvent {
+  const MeshLockedMessage(super.id);
+}
+
+class MeshDelivered extends MeshEvent {
+  const MeshDelivered(super.id, this.contact, this.messageId);
+  final int contact;
+  final String messageId;
+}
+
+/// Not delivered within 72 hours.
+class MeshExpired extends MeshEvent {
+  const MeshExpired(super.id, this.contact, this.messageId);
+  final int contact;
+  final String messageId;
+}
+
+class MeshUnreadable extends MeshEvent {
+  const MeshUnreadable(super.id, this.contact);
+  final int contact;
+}
+
+/// A contact's phone is connected directly.
+class MeshNearby extends MeshEvent {
+  const MeshNearby(super.id, this.contact, this.name);
+  final int contact;
+  final String name;
+}
+
+/// For a status line and for testing, such as `on`, `off` or `dialing`.
+class MeshRadioChanged extends MeshEvent {
+  const MeshRadioChanged(super.id, this.what);
+  final String what;
+}
+
+class MeshBle {
+  MeshBle._();
+  static final instance = MeshBle._();
+
+  static const _methods = MethodChannel('mesh_ble');
+  static const _events = EventChannel('mesh_ble/events');
+
+  final _unlocked = StreamController<void>.broadcast();
+
+  /// Asks for Bluetooth and notifications. False if Bluetooth was refused.
+  Future<bool> askPermissions() async => await _invoke<bool>('askPermissions') ?? false;
+
+  /// Whether this phone already has an identity.
+  Future<bool> isSetUp() async => await _invoke<bool>('isSetUp') ?? false;
+
+  /// Starts the engine and the radio. [name] is what contacts will see; it is
+  /// used only the first time.
+  Future<void> start(String name) => _invoke<void>('start', name);
+
+  Future<void> stop() => _invoke<void>('stop');
+
+  /// Everything that happened, oldest first, starting with what arrived while
+  /// the screens were closed or the app was locked. Listen once, and [acknowledge] what you stored.
+  Stream<MeshEvent> events() {
+    final out = StreamController<MeshEvent>();
+    StreamSubscription<dynamic>? live;
+    StreamSubscription<void>? unlocks;
+    // Live events wait here until the backlog is out.
+    List<String>? waiting;
+    var seen = 0;
+
+    void emit(Map<String, dynamic> e) {
+      final id = e['id'] as int;
+      if (id > 0 && id <= seen) return;
+      if (id > 0) seen = id;
+      final parsed = MeshEvent._parse(e);
+      if (parsed != null && !out.isClosed) out.add(parsed);
+    }
+
+    void emitText(String e) => emit(jsonDecode(e) as Map<String, dynamic>);
+
+    Future<void> backlog() async {
+      if (waiting != null) return;
+      waiting = [];
+      try {
+        for (final e in await _command({'cmd': 'pending'}) as List) {
+          emit(e as Map<String, dynamic>);
+        }
+      } on MeshException catch (e) {
+        // While locked there is nothing to show yet.
+        if (e.code != 'Locked' && !out.isClosed) out.addError(e);
+      }
+      final held = waiting!;
+      waiting = null;
+      held.forEach(emitText);
+    }
+
+    out.onListen = () {
+      // Listen before asking for the backlog, so nothing falls in between.
+      live = _events.receiveBroadcastStream().listen((e) {
+        final w = waiting;
+        w == null ? emitText(e as String) : w.add(e as String);
+      });
+      unlocks = _unlocked.stream.listen((_) => backlog());
+      backlog();
+    };
+    out.onCancel = () async {
+      await unlocks?.cancel();
+      await live?.cancel();
+    };
+    return out.stream;
+  }
+
+  /// Lets the engine forget this event and all before it.
+  Future<void> acknowledge(MeshEvent e) async {
+    if (e.id > 0) await _command({'cmd': 'ack', 'up_to': e.id});
+  }
+
+  // Adding someone takes three steps: one phone shows [invite], the other
+  // passes it to [accept] and shows the answer, and the first [finish]es.
+
+  Future<String> invite() async => (await _command({'cmd': 'invite'}))['card'] as String;
+
+  Future<({int contact, String card})> accept(String card) async {
+    final r = await _command({'cmd': 'accept', 'card': card});
+    return (contact: r['contact'] as int, card: r['card'] as String);
+  }
+
+  Future<int> finish(String card) async => (await _command({'cmd': 'finish', 'card': card}))['contact'] as int;
+
+  Future<List<MeshContact>> contacts() async => [
+    for (final c in await _command({'cmd': 'contacts'}) as List)
+      MeshContact(c['id'] as int, c['name'] as String, c['safety'] as String?),
+  ];
+
+  /// Returns the message's id. It is kept for 72 hours until it gets through.
+  Future<String> send(int contact, String text, {Duration? vanishAfter}) async {
+    final r = await _command({'cmd': 'send', 'contact': contact, 'text': text, 'vanish_secs': vanishAfter?.inSeconds});
+    return r['msg'] as String;
+  }
+
+  Future<void> remove(int contact) => _command({'cmd': 'remove', 'contact': contact});
+
+  // Groups. Only the person who made one can change who is in it.
+
+  Future<List<MeshGroup>> groups() async => [
+    for (final g in await _command({'cmd': 'groups'}) as List)
+      MeshGroup(
+        g['id'] as String,
+        g['name'] as String,
+        isAdmin: g['admin'] as bool,
+        members: (g['members'] as List).cast<int>(),
+        strangers: g['strangers'] as int,
+      ),
+  ];
+
+  Future<String> createGroup(String name, List<int> members) async =>
+      (await _command({'cmd': 'create_group', 'name': name, 'members': members}))['group'] as String;
+
+  /// Replaces the list, which also removes people.
+  Future<void> setMembers(String group, List<int> members) =>
+      _command({'cmd': 'set_members', 'group': group, 'members': members});
+
+  Future<void> leaveGroup(String group) => _command({'cmd': 'leave_group', 'group': group});
+
+  Future<String> sendToGroup(String group, String text, {Duration? vanishAfter}) async {
+    final r = await _command({'cmd': 'send', 'group': group, 'text': text, 'vanish_secs': vanishAfter?.inSeconds});
+    return r['msg'] as String;
+  }
+
+  // The internet, which is off until there is a relay. Files need it.
+
+  /// An `https://` address, or null to use only Bluetooth.
+  Future<void> setRelay(String? url) => _command({'cmd': 'set_relay', 'url': url ?? ''});
+
+  /// Give either [contact] or [group]. Returns the message's id.
+  Future<String> sendFile(
+    Uint8List data, {
+    int? contact,
+    String? group,
+    required String name,
+    required String mime,
+    String caption = '',
+  }) async {
+    assert((contact == null) != (group == null));
+    final c = {'cmd': 'send_file', 'contact': ?contact, 'group': ?group, 'name': name, 'mime': mime, 'caption': caption};
+    return _result(await _invoke<String>('sendFile', [jsonEncode(c), data]))['msg'] as String;
+  }
+
+  /// Null if the file was deleted or the app is locked.
+  Future<Uint8List?> openFile(MeshFileReady file) => _invoke<Uint8List>('openFile', file.stored);
+
+  Future<void> deleteFile(MeshFileReady file) => _invoke<void>('deleteFile', file.stored);
+
+  // The PIN. Messages still arrive while locked, but stay sealed.
+
+  Future<void> setPin(String pin) => _command({'cmd': 'set_pin', 'pin': pin});
+
+  /// A second PIN that opens an empty app.
+  Future<void> setDecoyPin(String pin) => _command({'cmd': 'set_decoy', 'pin': pin});
+
+  Future<void> lock() => _command({'cmd': 'lock'});
+
+  /// Throws `WrongPin`, or `Wait` after too many wrong ones.
+  Future<void> unlock(String pin) async {
+    await _command({'cmd': 'unlock', 'pin': pin});
+    _unlocked.add(null);
+  }
+
+  /// The app's own chat history, kept behind the PIN. At most about 4 MB.
+  Future<String> loadChats() async => (await _command({'cmd': 'load_chats'}))['chats'] as String;
+
+  Future<void> saveChats(String chats) => _command({'cmd': 'save_chats', 'chats': chats});
+
+  /// Deletes everything at once, also while locked. There is no way back.
+  Future<void> wipe() => _command({'cmd': 'wipe'});
+
+  Future<MeshStatus> status() async {
+    final r = await _command({'cmd': 'status'});
+    return MeshStatus(
+      links: r['links'] as int,
+      carrying: r['carrying'] as int,
+      isLocked: r['locked'] as bool,
+      hasPin: r['has_pin'] as bool,
+      relay: r['relay'] as String?,
+    );
+  }
+
+  /// Times of radio events, without any message text.
+  Future<String> log() async => await _invoke<String>('log') ?? '';
+
+  Future<T?> _invoke<T>(String method, [Object? argument]) async {
+    try {
+      return await _methods.invokeMethod<T>(method, argument);
+    } on PlatformException catch (e) {
+      throw MeshException(e.code);
+    }
+  }
+
+  Future<dynamic> _command(Map<String, dynamic> c) async => _result(await _invoke<String>('command', jsonEncode(c)));
+
+  dynamic _result(String? reply) {
+    final r = jsonDecode(reply!) as Map<String, dynamic>;
+    final error = r['error'] as String?;
+    if (error != null) throw MeshException(error);
+    return r['ok'];
+  }
+}

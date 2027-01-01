@@ -1,0 +1,267 @@
+//! What the app's screens can ask for.
+
+use crate::{Action, Node, Opened, file_id, hex, seal};
+use mesh_core::engine::{GroupId, MAX_BODY};
+use mesh_core::{Body, vault::VaultError};
+use serde_json::{Value, json};
+
+const MIN_PIN: usize = 4;
+/// After this many wrong PINs in a row, each further try has to wait.
+const FREE_TRIES: u32 = 5;
+const LONGEST_WAIT_SECS: u64 = 3600;
+/// Someone shown the decoy could otherwise guess the real PIN by changing the
+/// decoy's to each possible one.
+const PIN_CHANGE_SECS: u64 = 60;
+
+type Bytes = Vec<(u64, Vec<u8>)>;
+
+fn why(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
+fn group_id(s: &str) -> Result<GroupId, String> {
+    let bytes: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
+    bytes.and_then(|b| b.try_into().ok()).ok_or("UnknownGroup".into())
+}
+
+impl Node {
+    /// Runs one command from the app. Always gives exactly one `Reply`.
+    pub fn command(&mut self, c: &Value, now: u64) -> Vec<Action> {
+        self.command_with(c, &[], now)
+    }
+
+    /// `file` goes with the command `send_file`.
+    pub fn command_with(&mut self, c: &Value, file: &[u8], now: u64) -> Vec<Action> {
+        let cmd = c["cmd"].as_str().unwrap_or_default();
+        if cmd == "wipe" {
+            return vec![Action::Wipe, Action::Reply(json!({"ok": {}}))];
+        }
+        let reply = |r: Result<Value, String>| {
+            Action::Reply(match r {
+                Ok(v) => json!({"ok": v}),
+                Err(e) => json!({"error": e}),
+            })
+        };
+        if let Some(r) = self.lock_command(cmd, c, now) {
+            let mut actions = self.save(now);
+            actions.push(reply(r));
+            return actions;
+        }
+        if self.unlocked.is_none() && cmd != "status" {
+            return vec![reply(Err("Locked".into()))];
+        }
+        if let Some(d) = self.decoy.as_mut() {
+            // Everything looks normal, and nothing reaches the real node.
+            let mut actions = d.command_with(c, file, now);
+            actions.retain(|a| matches!(a, Action::Reply(_)));
+            return actions;
+        }
+        let mut out = vec![];
+        let result = self.chat_command(cmd, c, file, &mut out, now);
+        let mut actions = match cmd {
+            "status" | "contacts" | "groups" | "pending" => vec![],
+            _ => self.save(now),
+        };
+        if cmd == "send_file" {
+            actions.extend(self.save_bulk());
+        }
+        actions.extend(self.finish(out, vec![], now));
+        actions.push(reply(result));
+        actions
+    }
+
+    /// Commands about the PIN and the vault, which work on either slot.
+    fn lock_command(&mut self, cmd: &str, c: &Value, now: u64) -> Option<Result<Value, String>> {
+        let text = |k: &str| c[k].as_str().unwrap_or_default();
+        let done = |r: Result<(), VaultError>| r.map(|_| json!({})).map_err(why);
+        if cmd == "unlock" {
+            return Some(self.enter_pin(text("pin"), now));
+        }
+        let (pin, opened) = match cmd {
+            "lock" | "set_pin" | "set_decoy" | "save_chats" | "load_chats" => match self.unlocked.clone() {
+                Some(u) => u,
+                None => return Some(Err("Locked".into())),
+            },
+            _ => return None,
+        };
+        Some(match cmd {
+            "lock" if !self.state.has_pin => Err("NoPin".into()),
+            "lock" => {
+                self.unlocked = None;
+                self.decoy = None;
+                Ok(json!({}))
+            }
+            "set_pin" | "set_decoy" if text("pin").chars().count() < MIN_PIN => Err("PinTooShort".into()),
+            "set_pin" if now < self.state.pin_changed_at + PIN_CHANGE_SECS => Err("Wait".into()),
+            "set_pin" => {
+                self.state.pin_changed_at = now;
+                let new = text("pin").to_string();
+                let r = self.vault.change_pin(&self.key, &pin, &new);
+                if opened.decoy && matches!(r, Err(VaultError::SamePin)) {
+                    // Saying so would give away the real PIN.
+                    return Some(Ok(json!({})));
+                }
+                if r.is_ok() {
+                    self.vault_changed = true;
+                    self.state.has_pin = true;
+                    self.unlocked = Some((new, opened));
+                }
+                done(r)
+            }
+            "set_decoy" if !self.state.has_pin => Err("NoPin".into()),
+            // Doing it would overwrite the real chats, and refusing would show
+            // that this is the decoy.
+            "set_decoy" if opened.decoy => Ok(json!({})),
+            "set_decoy" => {
+                let fake = Opened { inbox: seal::new_secret(), decoy: true, chats: String::new() };
+                let plain = postcard::to_stdvec(&fake).expect("serializable");
+                self.vault_changed = true;
+                done(self.vault.set_decoy(&self.key, &pin, text("pin"), &plain))
+            }
+            "save_chats" => {
+                let new = Opened { chats: text("chats").into(), ..opened };
+                let plain = postcard::to_stdvec(&new).expect("serializable");
+                let r = self.vault.save(&self.key, &pin, &plain);
+                if r.is_ok() {
+                    self.vault_changed = true;
+                    self.unlocked = Some((pin, new));
+                }
+                done(r)
+            }
+            _ => Ok(json!({"chats": opened.chats})),
+        })
+    }
+
+    fn enter_pin(&mut self, pin: &str, now: u64) -> Result<Value, String> {
+        if now < self.state.try_again_at {
+            return Err("Wait".into());
+        }
+        let Some(opened) = self.open_vault(pin) else {
+            self.state.wrong_pins = self.state.wrong_pins.saturating_add(1);
+            if let Some(extra) = self.state.wrong_pins.checked_sub(FREE_TRIES) {
+                self.state.try_again_at = now + (30u64 << extra.min(10)).min(LONGEST_WAIT_SECS);
+            }
+            return Err("WrongPin".into());
+        };
+        self.state.wrong_pins = 0;
+        self.state.try_again_at = 0;
+        self.decoy = opened.decoy.then(|| {
+            let mut d = Node::create("", self.key);
+            d.state.has_pin = true;
+            Box::new(d)
+        });
+        self.unlocked = Some((pin.into(), opened));
+        Ok(json!({}))
+    }
+
+    fn chat_command(&mut self, cmd: &str, c: &Value, file: &[u8], out: &mut Bytes, now: u64) -> Result<Value, String> {
+        let text = |k: &str| c[k].as_str().unwrap_or_default();
+        let contact = c["contact"].as_u64().unwrap_or_default();
+        let members: Vec<u64> = c["members"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        let vanish = c["vanish_secs"].as_u64().map(|v| v as u32);
+        Ok(match cmd {
+            "status" => json!({
+                "links": self.lines.keys().filter(|l| self.engine.is_ready(**l)).count(),
+                "carrying": self.engine.carrying(),
+                "locked": self.unlocked.is_none(),
+                "has_pin": self.state.has_pin,
+                "relay": self.state.relay,
+            }),
+            "invite" => json!({"card": self.engine.invite(now)}),
+            "accept" => {
+                let (id, card) = self.engine.accept(text("card").trim(), now).map_err(why)?;
+                json!({"contact": id, "card": card})
+            }
+            "finish" => json!({"contact": self.engine.finish(text("card").trim(), now).map_err(why)?}),
+            "remove" => {
+                self.engine.remove(contact, now).map_err(why)?;
+                json!({})
+            }
+            "contacts" => self
+                .engine
+                .contacts()
+                .map(|(id, n)| json!({"id": id, "name": n, "safety": self.engine.safety_number(id)}))
+                .collect(),
+            "send" | "send_file" => {
+                let body = if cmd == "send" {
+                    Body::Text { text: text("text").into(), reply_to: None }
+                } else {
+                    // Checked before the file is queued, or it would upload for nothing.
+                    if text("caption").len() + text("name").len() + text("mime").len() > MAX_BODY / 2 {
+                        return Err("TooLong".into());
+                    }
+                    if self.state.relay.is_none() {
+                        return Err("NoRelay".into());
+                    }
+                    if c["group"].is_null() && !self.engine.contacts().any(|(id, _)| id == contact) {
+                        return Err("UnknownContact".into());
+                    }
+                    if !c["group"].is_null() {
+                        self.engine.reachable(&group_id(text("group"))?).map_err(why)?;
+                    }
+                    let file = self.engine.attach(text("name"), text("mime"), file, now).map_err(why)?;
+                    Body::File { file, caption: text("caption").into() }
+                };
+                let sent_file = if let Body::File { file, .. } = &body { Some(file_id(file)) } else { None };
+                let (id, o) = if c["group"].is_null() {
+                    self.engine.send(contact, body, vanish, now)
+                } else {
+                    self.engine.send_group(group_id(text("group"))?, body, vanish, now)
+                }
+                .map_err(why)?;
+                *out = o;
+                json!({"msg": hex(&id), "file": sent_file})
+            }
+            "groups" => self
+                .engine
+                .groups()
+                .iter()
+                .map(|(id, g)| {
+                    let known = self.engine.reachable(id).unwrap_or_default();
+                    // Less one for this phone. They must swap cards before
+                    // they can read each other.
+                    let strangers = g.members.len().saturating_sub(known.len() + 1);
+                    json!({"id": hex(id), "name": g.name, "admin": self.engine.is_admin(id),
+                        "members": known, "strangers": strangers})
+                })
+                .collect(),
+            "create_group" => {
+                let (id, o) = self.engine.create_group(text("name"), &members, now).map_err(why)?;
+                *out = o;
+                json!({"group": hex(&id)})
+            }
+            "set_members" => {
+                *out = self.engine.set_members(group_id(text("group"))?, &members, now).map_err(why)?;
+                json!({})
+            }
+            "leave_group" => {
+                *out = self.engine.leave_group(group_id(text("group"))?, now).map_err(why)?;
+                json!({})
+            }
+            "pending" => {
+                let key = self.inbox_key().expect("checked by the caller");
+                let open = |s: &Vec<u8>| serde_json::from_slice::<Value>(&seal::open(key, s)?).ok();
+                self.state.inbox.iter().filter_map(|(_, s)| open(s)).collect()
+            }
+            "ack" => {
+                let up_to = c["up_to"].as_u64().unwrap_or_default();
+                self.state.inbox.retain(|(id, _)| *id > up_to);
+                json!({})
+            }
+            "set_relay" => {
+                let url = text("url").trim().trim_end_matches('/');
+                if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+                    return Err("BadAddress".into());
+                }
+                self.state.relay = (!url.is_empty()).then(|| url.into());
+                json!({})
+            }
+            _ => return Err("UnknownCommand".into()),
+        })
+    }
+
+    /// Opens what `SaveFile` stored. `None` while locked.
+    pub fn open_file(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        seal::open(self.inbox_key()?, sealed)
+    }
+}

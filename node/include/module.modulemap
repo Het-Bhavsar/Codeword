@@ -1,0 +1,4 @@
+module MeshNode {
+  header "mesh_node.h"
+  export *
+}

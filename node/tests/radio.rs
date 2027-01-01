@@ -1,0 +1,486 @@
+//! Nodes joined by a pretend Bluetooth radio with the faults real ones have.
+
+use mesh_node::{Action, Node};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+
+const T: u64 = 1_800_000_000;
+
+fn http(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let r = match method {
+        "GET" => ureq::get(url).call(),
+        "PUT" => ureq::put(url).send(body),
+        _ => ureq::post(url).send(body),
+    };
+    r.ok()?.body_mut().read_to_vec().ok()
+}
+
+fn has(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+struct Phone {
+    node: Node,
+    key: [u8; 32],
+    /// state, vault, bulk
+    disk: [Vec<u8>; 3],
+    files: BTreeMap<u64, Vec<u8>>,
+    online: bool,
+    events: Vec<Value>,
+}
+
+struct Air {
+    now: u64,
+    phones: Vec<Phone>,
+    /// (phone, link) to (other phone, other link)
+    wires: BTreeMap<(usize, u64), (usize, u64)>,
+    next: u64,
+    rng: StdRng,
+    /// Chance that one chunk is lost.
+    loss: f64,
+    relay: Option<String>,
+    /// Every request and answer, as the relay's operator sees them.
+    wire: Vec<u8>,
+}
+
+impl Air {
+    fn new(names: &[&str]) -> Self {
+        let phones = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let key = [i as u8 + 1; 32];
+                Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![] }
+            })
+            .collect();
+        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![] }
+    }
+
+    fn cmd(&mut self, i: usize, c: Value) -> Value {
+        let a = self.phones[i].node.command(&c, self.now);
+        self.run(i, a).expect("one reply")
+    }
+
+    fn befriend(&mut self, a: usize, b: usize) -> u64 {
+        let card = self.cmd(a, json!({"cmd": "invite"}))["ok"]["card"].clone();
+        let reply = self.cmd(b, json!({"cmd": "accept", "card": card}))["ok"]["card"].clone();
+        self.cmd(a, json!({"cmd": "finish", "card": reply}))["ok"]["contact"].as_u64().unwrap()
+    }
+
+    /// Returns the dialler's link number.
+    fn dial(&mut self, a: usize, b: usize, chunk: usize) -> u64 {
+        let (x, y) = (self.next, self.next + 1);
+        self.next += 2;
+        self.wires.insert((a, x), (b, y));
+        self.wires.insert((b, y), (a, x));
+        let up = self.phones[b].node.link_up(y, false, chunk, self.now);
+        self.run(b, up);
+        let up = self.phones[a].node.link_up(x, true, chunk, self.now);
+        self.run(a, up);
+        x
+    }
+
+    fn cut(&mut self, i: usize, link: u64) {
+        if let Some((j, other)) = self.wires.remove(&(i, link)) {
+            self.wires.remove(&(j, other));
+            let a = self.phones[i].node.link_down(link, self.now);
+            self.run(i, a);
+            let b = self.phones[j].node.link_down(other, self.now);
+            self.run(j, b);
+        }
+    }
+
+    fn run(&mut self, i: usize, actions: Vec<Action>) -> Option<Value> {
+        let mut reply = None;
+        let mut queue: VecDeque<_> = actions.into_iter().map(|a| (i, a)).collect();
+        while let Some((i, a)) = queue.pop_front() {
+            match a {
+                Action::Save(d) => self.phones[i].disk[0] = d,
+                Action::SaveVault(d) => self.phones[i].disk[1] = d,
+                Action::SaveBulk(d) => self.phones[i].disk[2] = d,
+                Action::SaveFile { file, sealed } => drop(self.phones[i].files.insert(file, sealed)),
+                Action::Wipe => {
+                    self.phones[i].disk = Default::default();
+                    self.phones[i].files.clear();
+                }
+                Action::Http { id, method, url, body } => {
+                    self.wire.extend([url.as_bytes(), &body].concat());
+                    let answer = http(method, &url, &body);
+                    self.wire.extend(answer.iter().flatten());
+                    let more = self.phones[i].node.on_http(id, answer.as_deref(), self.now);
+                    queue.extend(more.into_iter().map(|a| (i, a)));
+                }
+                Action::Event(v) => self.phones[i].events.push(v),
+                Action::Reply(v) => reply = Some(v),
+                Action::Close { link } => self.cut(i, link),
+                Action::Write { link, chunk } => {
+                    if let Some(&(j, other)) = self.wires.get(&(i, link))
+                        && !self.rng.gen_bool(self.loss)
+                    {
+                        let more = self.phones[j].node.on_chunk(other, &chunk, self.now);
+                        queue.extend(more.into_iter().map(|a| (j, a)));
+                    }
+                }
+            }
+        }
+        reply
+    }
+
+    fn wait(&mut self, secs: u64) {
+        for _ in 0..secs.div_ceil(5) {
+            self.now += 5;
+            for i in 0..self.phones.len() {
+                let a = {
+                    let p = &mut self.phones[i];
+                    p.node.tick(self.now, p.online)
+                };
+                self.run(i, a);
+            }
+        }
+    }
+
+    fn texts(&self, i: usize) -> Vec<String> {
+        self.phones[i].events.iter().filter_map(|e| e["text"].as_str().map(String::from)).collect()
+    }
+
+    /// The app was killed and started again from its files.
+    fn restart(&mut self, i: usize) {
+        for (_, link) in self.wires.keys().filter(|w| w.0 == i).copied().collect::<Vec<_>>() {
+            self.cut(i, link);
+        }
+        let p = &mut self.phones[i];
+        p.node = Node::restore(&p.disk[0], &p.disk[1], &p.disk[2], p.key, self.now).unwrap();
+    }
+
+    fn start_relay(&mut self) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || mesh_relay::serve(&server, &Default::default(), || T));
+        for i in 0..self.phones.len() {
+            self.phones[i].online = true;
+            self.cmd(i, json!({"cmd": "set_relay", "url": format!("{url}/")}));
+        }
+        self.relay = Some(url);
+    }
+
+    fn links(&self, i: usize) -> usize {
+        self.wires.keys().filter(|(p, _)| *p == i).count()
+    }
+}
+
+#[test]
+fn text_crosses_every_chunk_size_and_is_receipted() {
+    // 20 is the smallest Bluetooth allows, 512 the largest.
+    for chunk in [20, 182, 244, 509, 512] {
+        let mut air = Air::new(&["Asha", "Ben"]);
+        let ben = air.befriend(0, 1);
+        air.dial(0, 1, chunk);
+        let long = "नमस्ते ".repeat(100);
+        air.cmd(0, json!({"cmd": "send", "contact": ben, "text": long}));
+        air.wait(600);
+        assert_eq!(air.texts(1), [long], "chunk {chunk}");
+        assert!(air.phones[0].events.iter().any(|e| e["type"] == "delivered"), "chunk {chunk}");
+        assert!(air.phones[1].events.iter().any(|e| e["type"] == "nearby" && e["name"] == "Asha"));
+    }
+}
+
+#[test]
+fn both_dialling_at_once_leaves_one_link() {
+    for _ in 0..20 {
+        let mut air = Air::new(&["Asha", "Ben"]);
+        let ben = air.befriend(0, 1);
+        air.dial(0, 1, 182);
+        air.dial(1, 0, 182);
+        air.wait(5);
+        assert_eq!((air.links(0), air.links(1)), (1, 1));
+        air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "once"}));
+        air.wait(30);
+        assert_eq!(air.texts(1), ["once"]);
+    }
+}
+
+#[test]
+fn a_redial_replaces_the_dead_link() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    let old = air.dial(0, 1, 182);
+    let new = air.dial(0, 1, 182);
+    assert!(!air.wires.contains_key(&(0, old)) && air.wires.contains_key(&(0, new)));
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "hi"}));
+    air.wait(30);
+    assert_eq!(air.texts(1), ["hi"]);
+}
+
+#[test]
+fn lost_chunks_end_the_link_and_redialling_delivers() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.loss = 0.02;
+    for n in 0..20 {
+        air.cmd(0, json!({"cmd": "send", "contact": ben, "text": n.to_string()}));
+    }
+    let mut dials = 0;
+    for _ in 0..200 {
+        if air.links(0) == 0 {
+            air.dial(0, 1, 182);
+            dials += 1;
+        }
+        air.wait(10);
+    }
+    let mut got: Vec<u32> = air.texts(1).iter().map(|t| t.parse().unwrap()).collect();
+    got.sort();
+    assert_eq!(got, (0..20).collect::<Vec<_>>());
+    assert!(dials > 1, "the faults were never exercised");
+}
+
+#[test]
+fn a_silent_stranger_is_cut_off() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let up = air.phones[0].node.link_up(900, true, 182, air.now);
+    assert!(matches!(up.last(), Some(Action::Write { .. })));
+    let mut closed = false;
+    for _ in 0..6 {
+        air.now += 5;
+        closed |= air.phones[0].node.tick(air.now, false).contains(&Action::Close { link: 900 });
+    }
+    assert!(closed);
+    // Garbage in place of a handshake.
+    air.phones[1].node.link_up(901, false, 182, air.now);
+    let a = air.phones[1].node.on_chunk(901, &[0, 1, 2, 3], air.now);
+    assert!(a.contains(&Action::Write { link: 901, chunk: vec![0] }));
+}
+
+#[test]
+fn a_restart_keeps_contacts_unread_messages_and_unsent_ones() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.dial(0, 1, 182);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "first"}));
+    let link = *air.wires.keys().next().unwrap();
+    air.cut(link.0, link.1);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "second"}));
+    for i in 0..2 {
+        let p = &air.phones[i];
+        let wrong = Node::restore(&p.disk[0], &p.disk[1], &p.disk[2], [9; 32], air.now);
+        assert!(wrong.is_none(), "wrong key must fail");
+        air.restart(i);
+    }
+    let pending = air.cmd(1, json!({"cmd": "pending"}));
+    assert_eq!(pending["ok"][0]["text"], "first");
+    let id = pending["ok"][0]["id"].clone();
+    air.cmd(1, json!({"cmd": "ack", "up_to": id}));
+    assert_eq!(air.cmd(1, json!({"cmd": "pending"}))["ok"], json!([]));
+    air.dial(1, 0, 182);
+    air.wait(60);
+    assert_eq!(air.texts(1), ["first", "second"]);
+}
+
+#[test]
+fn a_third_phone_carries_a_message_it_cannot_read() {
+    let mut air = Air::new(&["Asha", "Ben", "Carrier"]);
+    let ben = air.befriend(0, 1);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "via someone"}));
+    let l = air.dial(0, 2, 182);
+    air.wait(20);
+    air.cut(0, l);
+    air.dial(2, 1, 182);
+    air.wait(30);
+    assert_eq!(air.texts(1), ["via someone"]);
+    assert!(air.texts(2).is_empty());
+}
+
+#[test]
+fn a_bad_command_gets_an_error() {
+    let mut air = Air::new(&["Asha"]);
+    assert_eq!(air.cmd(0, json!({"cmd": "send", "contact": 5, "text": "x"}))["error"], "UnknownContact");
+    assert_eq!(air.cmd(0, json!({"cmd": "accept", "card": "nonsense"}))["error"], "BadCard");
+    assert_eq!(air.cmd(0, json!(7))["error"], "UnknownCommand");
+}
+
+#[test]
+fn a_locked_phone_still_receives_and_opens_it_after_the_pin() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    assert_eq!(air.cmd(1, json!({"cmd": "lock"}))["error"], "NoPin");
+    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "12"}))["error"], "PinTooShort");
+    air.cmd(1, json!({"cmd": "save_chats", "chats": "old chats"}));
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "lock"}));
+    // Killed and restarted by the system, with nobody there to type the PIN.
+    air.restart(1);
+
+    air.dial(0, 1, 182);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "secret plan"}));
+    air.wait(60);
+    assert!(air.phones[0].events.iter().any(|e| e["type"] == "delivered"), "the receipt must not wait for the PIN");
+    assert!(air.texts(1).is_empty());
+    assert!(air.phones[1].events.iter().all(|e| *e == json!({"id": 0, "type": "locked_message"})));
+    for c in ["pending", "contacts", "load_chats", "invite", "groups"] {
+        assert_eq!(air.cmd(1, json!({"cmd": c}))["error"], "Locked", "{c}");
+    }
+
+    air.restart(1);
+    assert_eq!(air.cmd(1, json!({"cmd": "unlock", "pin": "0000"}))["error"], "WrongPin");
+    assert!(air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}))["ok"].is_object());
+    let pending = air.cmd(1, json!({"cmd": "pending"}));
+    assert!(pending["ok"].as_array().unwrap().iter().any(|e| e["text"] == "secret plan"));
+    assert_eq!(air.cmd(1, json!({"cmd": "load_chats"}))["ok"]["chats"], "old chats");
+}
+
+#[test]
+fn guessing_pins_gets_slower_even_across_restarts() {
+    let mut air = Air::new(&["Asha"]);
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(0, json!({"cmd": "lock"}));
+    for _ in 0..5 {
+        assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "1111"}))["error"], "WrongPin");
+    }
+    air.restart(0);
+    assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}))["error"], "Wait");
+    air.now += 30;
+    assert!(air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}))["ok"].is_object());
+}
+
+#[test]
+fn the_decoy_shows_nothing_and_cannot_harm_the_real_chats() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    air.cmd(1, json!({"cmd": "save_chats", "chats": "real"}));
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
+    assert_eq!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "2468"}))["error"], "SamePin");
+    air.cmd(1, json!({"cmd": "set_decoy", "pin": "1357"}));
+    air.cmd(1, json!({"cmd": "lock"}));
+    air.cmd(1, json!({"cmd": "unlock", "pin": "1357"}));
+
+    air.dial(0, 1, 182);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "for real eyes"}));
+    air.wait(60);
+    assert_eq!(air.cmd(1, json!({"cmd": "status"}))["ok"]["has_pin"], true, "or the decoy gives itself away");
+    assert!(air.phones[1].events.is_empty(), "{:?}", air.phones[1].events);
+    assert_eq!(air.cmd(1, json!({"cmd": "contacts"}))["ok"], json!([]));
+    assert_eq!(air.cmd(1, json!({"cmd": "pending"}))["ok"], json!([]));
+    assert_eq!(air.cmd(1, json!({"cmd": "load_chats"}))["ok"]["chats"], "");
+    assert!(air.cmd(1, json!({"cmd": "invite"}))["ok"]["card"].is_string());
+    // Things the person forcing the unlock might try.
+    air.cmd(1, json!({"cmd": "save_chats", "chats": "fake"}));
+    assert!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "9999"}))["ok"].is_object());
+    // Guessing the real PIN here must look like any other change.
+    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}))["ok"].is_object());
+    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "7777"}))["error"], "Wait");
+    air.wait(60);
+    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "7777"}))["ok"].is_object());
+
+    air.cmd(1, json!({"cmd": "lock"}));
+    air.restart(1);
+    air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}));
+    assert_eq!(air.cmd(1, json!({"cmd": "load_chats"}))["ok"]["chats"], "real");
+    assert!(air.cmd(1, json!({"cmd": "pending"})).to_string().contains("for real eyes"));
+}
+
+#[test]
+fn a_crash_while_setting_the_pin_loses_nothing() {
+    let mut air = Air::new(&["Asha"]);
+    air.cmd(0, json!({"cmd": "save_chats", "chats": "kept"}));
+    let before = air.phones[0].disk[0].clone();
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    // The vault reached the disk and the state did not.
+    air.phones[0].disk[0] = before;
+    air.restart(0);
+    air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}));
+    assert_eq!(air.cmd(0, json!({"cmd": "load_chats"}))["ok"]["chats"], "kept");
+}
+
+#[test]
+fn wipe_works_while_locked_and_leaves_nothing() {
+    let mut air = Air::new(&["Asha"]);
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(0, json!({"cmd": "lock"}));
+    assert!(air.cmd(0, json!({"cmd": "wipe"}))["ok"].is_object());
+    assert!(air.phones[0].disk.iter().all(Vec::is_empty));
+}
+
+#[test]
+fn a_carrier_that_restarts_still_delivers() {
+    let mut air = Air::new(&["Asha", "Ben", "Carrier"]);
+    let ben = air.befriend(0, 1);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "via someone"}));
+    air.dial(0, 2, 182);
+    air.wait(70);
+    air.restart(2);
+    assert!(air.cmd(2, json!({"cmd": "status"}))["ok"]["carrying"].as_u64().unwrap() > 0);
+    air.dial(2, 1, 182);
+    air.wait(30);
+    assert_eq!(air.texts(1), ["via someone"]);
+}
+
+#[test]
+fn groups_work_through_the_bridge() {
+    let mut air = Air::new(&["Asha", "Ben", "Chitra"]);
+    let (ben, chitra) = (air.befriend(0, 1), air.befriend(0, 2));
+    air.befriend(1, 2);
+    air.dial(0, 1, 182);
+    air.dial(0, 2, 182);
+    let g = air.cmd(0, json!({"cmd": "create_group", "name": "Trek", "members": [ben, chitra]}))["ok"]["group"].clone();
+    air.wait(30);
+    let seen = air.cmd(1, json!({"cmd": "groups"}))["ok"][0].clone();
+    assert_eq!((&seen["name"], &seen["admin"], &seen["strangers"]), (&json!("Trek"), &json!(false), &json!(0)));
+    air.cmd(1, json!({"cmd": "send", "group": g, "text": "camp at 6"}));
+    air.wait(60);
+    for i in [0, 2] {
+        let e = air.phones[i].events.iter().find(|e| e["text"] == "camp at 6").expect("arrived");
+        assert_eq!((&e["group"], &e["name"]), (&g, &json!("Ben")));
+    }
+    let refused = air.cmd(1, json!({"cmd": "set_members", "group": g, "members": []}));
+    assert_eq!(refused["error"], "NotAdmin");
+    air.cmd(0, json!({"cmd": "set_members", "group": g, "members": [chitra]}));
+    air.wait(60);
+    assert_eq!(air.cmd(1, json!({"cmd": "groups"}))["ok"], json!([]));
+    assert_eq!(air.cmd(0, json!({"cmd": "send", "group": "zz", "text": "x"}))["error"], "UnknownGroup");
+}
+
+#[test]
+fn a_photo_crosses_the_relay_survives_a_restart_and_stays_sealed_while_locked() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    let ben = air.befriend(0, 1);
+    let photo: Vec<u8> = b"\xff\xd8\xff visible-marker ".iter().copied().cycle().take(100_000).collect();
+    let send = json!({"cmd": "send_file", "contact": ben, "name": "hill.jpg", "mime": "image/jpeg", "caption": "view"});
+    let a = air.phones[0].node.command_with(&send, &photo, air.now);
+    assert_eq!(air.run(0, a).unwrap()["error"], "NoRelay");
+    air.start_relay();
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "lock"}));
+    let a = air.phones[0].node.command_with(&send, &photo, air.now);
+    let sent = air.run(0, a).unwrap();
+    // Killed before anything was uploaded.
+    air.restart(0);
+    air.wait(120);
+
+    let (no, sealed) = air.phones[1].files.iter().next().map(|(n, s)| (*n, s.clone())).expect("file arrived");
+    assert!(!has(&sealed, "visible-marker") && air.phones[1].node.open_file(&sealed).is_none());
+    air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}));
+    assert_eq!(air.phones[1].node.open_file(&sealed).unwrap(), photo);
+    let pending = air.cmd(1, json!({"cmd": "pending"}));
+    let find = |t: &str| pending["ok"].as_array().unwrap().iter().find(|e| e["type"] == t).unwrap().clone();
+    assert_eq!((&find("message")["file"]["id"], &find("message")["text"]), (&sent["ok"]["file"], &json!("view")));
+    assert_eq!((&find("file")["file"], &find("file")["stored"]), (&sent["ok"]["file"], &json!(no)));
+    for secret in ["visible-marker", "hill.jpg", "Asha", "view"] {
+        assert!(!has(&air.wire, secret), "the relay saw {secret}");
+    }
+}
+
+#[test]
+fn a_relay_that_sends_junk_does_no_harm() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    air.befriend(0, 1);
+    air.cmd(0, json!({"cmd": "set_relay", "url": "https://relay.example"}));
+    for answer in [None, Some(&[][..]), Some(&[255; 1000]), Some(&[0, 5, 1, 2])] {
+        air.now += 15;
+        for a in air.phones[0].node.tick(air.now, true) {
+            if let Action::Http { id, .. } = a {
+                air.phones[0].node.on_http(id, answer, air.now);
+            }
+        }
+    }
+    assert!(air.cmd(0, json!({"cmd": "contacts"}))["ok"].is_array());
+}

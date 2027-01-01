@@ -1,0 +1,5 @@
+[workspace]
+members = ["core", "relay", "sim", "nostr-check", "node"]
+resolver = "3"
+[profile.test]
+opt-level = 2

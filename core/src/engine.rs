@@ -1,0 +1,1194 @@
+//! One phone's messenger: contacts, encryption, delivery and attachments.
+//!
+//! The app must save `export()` to disk after every call that returns events or
+//! output, before acting on them. Otherwise a crash could lose a message whose
+//! sender was already told it arrived.
+
+use crate::attachment::{Attachment, BlobId};
+use crate::crypto::*;
+use crate::link::Link;
+use crate::packet::{LIFETIME_HOURS, Packet, build, hour};
+use crate::satellite;
+use crate::scan::{self, Finding};
+use crate::router::{Config, Frame, LinkId, Out, Router};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use chacha20poly1305::{XChaCha20Poly1305, KeyInit, aead::Aead};
+use rand::{Rng, RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use vodozemac::olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle};
+use vodozemac::{Curve25519PublicKey, Curve25519SecretKey};
+
+pub type ContactId = u64;
+/// Names a message in replies, edits and receipts. In a group, everyone sees the
+/// same id, although each copy is encrypted separately.
+pub type MsgId = [u8; 8];
+pub type GroupId = [u8; 16];
+
+/// A contact counts as nearby this long after their beacon was last heard.
+const NEAR_SECS: u64 = 120;
+const HELLO_SECS: u64 = 60;
+/// Nearby messages get this head start before also going to the internet.
+const INTERNET_DELAY_SECS: u64 = 30;
+const REPOST_SECS: u64 = 300;
+/// How often two contacts replace their outer keys.
+const PQ_EVERY_SECS: u64 = 7 * DAY_SECS;
+/// An unanswered key change is retried once its packets have expired.
+const PQ_RETRY_SECS: u64 = (LIFETIME_HOURS as u64 + 1) * 3600;
+/// Carrier satellite links are slow and shared, so ask only now and then.
+const SATELLITE_POLL_SECS: u64 = 60;
+const SATELLITE_MAX_PACKET: usize = 768;
+const INVITE_SECS: u64 = 72 * 3600;
+const MAX_SESSIONS: usize = 4;
+const PIECES_IN_FLIGHT: usize = 4;
+const PIECE_TIMEOUT_SECS: u64 = 10;
+const CARD_PREFIX: &str = "mesh1:";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Body {
+    Text { text: String, reply_to: Option<MsgId> },
+    Reaction { to: MsgId, emoji: String },
+    /// For `Edit` and `Delete` the app must check that the same person wrote
+    /// the original. The engine keeps no history.
+    Edit { target: MsgId, text: String },
+    Delete { target: MsgId },
+    Read { up_to: MsgId },
+    /// Photos, voice notes and documents.
+    File { file: Attachment, caption: String },
+    /// Sent automatically so contacts can recognise each other's beacons.
+    Presence { key: Key },
+    /// Only accepted from the group's admin.
+    GroupInfo { group: Group },
+    GroupLeave,
+    /// Automatic post-quantum key changes. See `Contact::epochs`.
+    PqKey { epoch: u32, key: Vec<u8> },
+    PqAnswer { epoch: u32, key_name: [u8; 16], ciphertext: Vec<u8> },
+    PqDone,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub name: String,
+    /// Identity keys. The admin is a member too.
+    pub admin: [u8; 32],
+    pub members: Vec<[u8; 32]>,
+    pub revision: u32,
+}
+
+/// What is encrypted for one recipient.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Letter {
+    pub id: MsgId,
+    pub sent_at: u64,
+    pub group: Option<GroupId>,
+    /// Both apps delete the message this long after it is read.
+    pub vanish_secs: Option<u32>,
+    pub body: Body,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Every message is scanned. No warnings does not mean safe.
+    Message { contact: ContactId, letter: Letter, warnings: Vec<Finding> },
+    Delivered { contact: ContactId, id: MsgId },
+    /// Not delivered within 72 hours.
+    Expired { contact: ContactId, id: MsgId },
+    GroupChanged { group: GroupId },
+    FileReady { file: Attachment, data: Vec<u8>, warnings: Vec<Finding> },
+    /// Arrived from this contact but could not be decrypted.
+    Unreadable { contact: ContactId },
+    /// A contact's phone is connected over Bluetooth.
+    Nearby { contact: ContactId },
+    /// The same phone is already connected on another link. Close this one.
+    /// Both phones pick the same link.
+    DuplicateLink { link: LinkId },
+}
+
+/// What the phone can reach right now, as told by iOS or Android.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    Offline,
+    /// A carrier's direct-to-phone satellite data. Only short texts use it.
+    Satellite,
+    Internet,
+}
+
+/// Internet work for the app to do, ideally each on its own Tor circuit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Net {
+    Post { id: PacketId, mailbox: [u8; 16], raw: Vec<u8> },
+    Fetch { mailbox: [u8; 16] },
+    /// Asks whether a posted packet was released; answer with `on_token`.
+    Check { id: PacketId },
+    Release { token: Token },
+    PutBlob { id: BlobId, data: Vec<u8> },
+    GetBlob { id: BlobId },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    BadCard,
+    UnknownInvite,
+    UnknownContact,
+    UnknownGroup,
+    NotAdmin,
+    TooLong,
+    Crypto,
+    BadState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Card {
+    invite: [u8; 16],
+    reply_to: Option<[u8; 16]>,
+    name: String,
+    identity: [u8; 32],
+    envelope: [u8; 32],
+    one_time: [u8; 32],
+    secret: Key,
+}
+
+struct Contact {
+    name: String,
+    identity: Curve25519PublicKey,
+    envelope: Curve25519PublicKey,
+    /// Outer keys, oldest first. An ML-KEM-1024 exchange adds an epoch at once
+    /// and then weekly, and old ones are deleted when nothing sealed with them
+    /// can still arrive.
+    epochs: Vec<Epoch>,
+    /// The epoch used for sending.
+    sending: u32,
+    /// The contact with the lower identity key starts each key change.
+    offer: Option<PqOffer>,
+    last_change: u64,
+    /// The first one is used for sending.
+    sessions: Vec<Session>,
+    presence: Option<Key>,
+    last_near: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Epoch {
+    n: u32,
+    keys: PairKeys,
+    /// Set once both sides have moved on.
+    replaced_at: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PqOffer {
+    epoch: u32,
+    seed: Vec<u8>,
+    made: u64,
+}
+
+impl Contact {
+    fn epoch(&self, n: u32) -> Option<&PairKeys> {
+        self.epochs.iter().find(|e| e.n == n).map(|e| &e.keys)
+    }
+
+    fn send_keys(&self) -> &PairKeys {
+        self.epoch(self.sending).expect("the sending epoch is never deleted")
+    }
+
+    fn set_epoch(&mut self, n: u32, keys: PairKeys) {
+        self.epochs.retain(|e| e.n != n);
+        self.epochs.push(Epoch { n, keys, replaced_at: None });
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    contact: ContactId,
+    msg: MsgId,
+    raw: Vec<u8>,
+    post_at: u64,
+    posted: bool,
+    /// Automatic messages do not show as delivered.
+    silent: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Opened {
+    token: Token,
+    expiry_hour: u32,
+    release_at: Option<u64>,
+}
+
+struct Download {
+    file: Attachment,
+    pieces: Vec<Option<Vec<u8>>>,
+    asked: HashMap<u32, u64>,
+}
+
+struct Peer {
+    dialer: bool,
+    beacon: Option<[u8; 8]>,
+    /// Already reported as a contact nearby.
+    known: bool,
+    greeted_at: u64,
+}
+
+pub struct Engine {
+    name: String,
+    account: Account,
+    envelope: Curve25519SecretKey,
+    presence: Key,
+    invites: HashMap<[u8; 16], (Key, u64)>,
+    groups: BTreeMap<GroupId, Group>,
+    /// Group messages that overtook the news of the group itself.
+    early: Vec<(ContactId, Letter)>,
+    contacts: BTreeMap<ContactId, Contact>,
+    next_contact: ContactId,
+    outbox: BTreeMap<PacketId, Pending>,
+    opened: HashMap<PacketId, Opened>,
+    downloads: Vec<Download>,
+    blobs: BTreeMap<BlobId, (Vec<u8>, u64, bool)>,
+    router: Router,
+    links: BTreeMap<LinkId, Link>,
+    peers: BTreeMap<LinkId, Peer>,
+    /// Grows whenever something changes that must be saved before it is acted on.
+    revision: u64,
+    unsent: Out,
+    satellite_poll: u64,
+}
+
+fn random_key() -> Key {
+    let mut k = Key::default();
+    OsRng.fill_bytes(&mut k);
+    k
+}
+
+type Bytes = Vec<(LinkId, Vec<u8>)>;
+
+impl Engine {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.chars().take(64).collect(),
+            account: Account::new(),
+            envelope: Curve25519SecretKey::new(),
+            presence: random_key(),
+            invites: HashMap::new(),
+            groups: BTreeMap::new(),
+            early: vec![],
+            contacts: BTreeMap::new(),
+            next_contact: 1,
+            outbox: BTreeMap::new(),
+            opened: HashMap::new(),
+            downloads: vec![],
+            blobs: BTreeMap::new(),
+            router: Router::new(Config::default()),
+            links: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            revision: 0,
+            unsent: vec![],
+            satellite_poll: 0,
+        }
+    }
+
+    // ---- Contacts ----
+
+    fn card(&mut self, reply_to: Option<[u8; 16]>) -> (Card, String) {
+        self.account.generate_one_time_keys(1);
+        let one_time = self.account.one_time_keys().values().next().expect("just made").to_bytes();
+        self.account.mark_keys_as_published();
+        let card = Card {
+            invite: OsRng.r#gen(),
+            reply_to,
+            name: self.name.clone(),
+            identity: self.account.curve25519_key().to_bytes(),
+            envelope: Curve25519PublicKey::from(&self.envelope).to_bytes(),
+            one_time,
+            secret: random_key(),
+        };
+        let text = format!("{CARD_PREFIX}{}", B64.encode(postcard::to_stdvec(&card).expect("serializable")));
+        (card, text)
+    }
+
+    /// Step 1, on the first phone: show this as a QR code. Use each one once.
+    pub fn invite(&mut self, now: u64) -> String {
+        self.invites.retain(|_, (_, t)| *t + INVITE_SECS > now);
+        let (card, text) = self.card(None);
+        self.invites.insert(card.invite, (card.secret, now));
+        text
+    }
+
+    /// Step 2, on the second phone: scan it, then show the returned reply code.
+    pub fn accept(&mut self, invite: &str, now: u64) -> Result<(ContactId, String), Error> {
+        let theirs = parse_card(invite)?;
+        if theirs.reply_to.is_some() {
+            return Err(Error::BadCard);
+        }
+        let (mine, text) = self.card(Some(theirs.invite));
+        Ok((self.add(theirs, &mine.secret, now)?, text))
+    }
+
+    /// Step 3, back on the first phone: scan the reply code.
+    pub fn finish(&mut self, reply: &str, now: u64) -> Result<ContactId, Error> {
+        let theirs = parse_card(reply)?;
+        let invite = theirs.reply_to.ok_or(Error::BadCard)?;
+        let (secret, made) = *self.invites.get(&invite).ok_or(Error::UnknownInvite)?;
+        if made + INVITE_SECS <= now {
+            return Err(Error::UnknownInvite);
+        }
+        let id = self.add(theirs, &secret, now)?;
+        self.invites.remove(&invite);
+        Ok(id)
+    }
+
+    fn add(&mut self, c: Card, my_secret: &Key, now: u64) -> Result<ContactId, Error> {
+        let identity = Curve25519PublicKey::from_bytes(c.identity);
+        let envelope = Curve25519PublicKey::from_bytes(c.envelope);
+        if identity == self.account.curve25519_key() {
+            return Err(Error::BadCard);
+        }
+        let pair = PairKeys::derive(&self.envelope, &envelope, my_secret, &c.secret).ok_or(Error::Crypto)?;
+        let session = self
+            .account
+            .create_outbound_session(
+                SessionConfig::version_1(),
+                identity,
+                Curve25519PublicKey::from_bytes(c.one_time),
+            )
+            .map_err(|_| Error::Crypto)?;
+        let id = self.next_contact;
+        self.next_contact += 1;
+        self.contacts.insert(
+            id,
+            Contact {
+                name: c.name.chars().take(64).collect(),
+                identity,
+                envelope,
+                epochs: vec![Epoch { n: 0, keys: pair, replaced_at: None }],
+                sending: 0,
+                offer: None,
+                last_change: 0,
+                sessions: vec![session],
+                presence: None,
+                last_near: 0,
+            },
+        );
+        self.queue(id, letter(Body::Presence { key: self.presence }, None, None, now), now)?;
+        Ok(id)
+    }
+
+    pub fn contacts(&self) -> impl Iterator<Item = (ContactId, &str)> {
+        self.contacts.iter().map(|(id, c)| (*id, c.name.as_str()))
+    }
+
+    /// Both people see the same digits if nobody tampered with the cards.
+    pub fn safety_number(&self, contact: ContactId) -> Option<String> {
+        let c = self.contacts.get(&contact)?;
+        let mine = [
+            self.account.curve25519_key().to_bytes(),
+            Curve25519PublicKey::from(&self.envelope).to_bytes(),
+        ]
+        .concat();
+        let theirs = [c.identity.to_bytes(), c.envelope.to_bytes()].concat();
+        Some(safety_number(&mine, &theirs))
+    }
+
+    /// Also changes the beacon key, so the removed person can no longer tell
+    /// when this phone is nearby.
+    pub fn remove(&mut self, contact: ContactId, now: u64) -> Result<(), Error> {
+        self.contacts.remove(&contact).ok_or(Error::UnknownContact)?;
+        self.outbox.retain(|_, p| p.contact != contact);
+        self.presence = random_key();
+        let others: Vec<ContactId> = self.contacts.keys().copied().collect();
+        for id in others {
+            self.queue(id, letter(Body::Presence { key: self.presence }, None, None, now), now)?;
+        }
+        Ok(())
+    }
+
+    // ---- Presence ----
+
+    /// Broadcast this over Bluetooth, and change it together with the radio
+    /// address, or the two could be linked.
+    pub fn beacon(&self, now: u64) -> [u8; 8] {
+        beacon(&self.presence, now / BEACON_SLOT_SECS)
+    }
+
+    pub fn on_beacon(&mut self, heard: [u8; 8], now: u64) -> Option<ContactId> {
+        let slot = now / BEACON_SLOT_SECS;
+        let (id, c) = self.contacts.iter_mut().find(|(_, c)| {
+            c.presence.is_some_and(|k| (slot.saturating_sub(1)..=slot + 1).any(|s| beacon(&k, s) == heard))
+        })?;
+        c.last_near = now;
+        Some(*id)
+    }
+
+    // ---- Groups ----
+    // Every group message is encrypted to each member separately, so groups get
+    // the same protection as private chats. Members must have added each other.
+
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        members: &[ContactId],
+        now: u64,
+    ) -> Result<(GroupId, Bytes), Error> {
+        let me = self.account.curve25519_key().to_bytes();
+        let mut keys = vec![me];
+        for m in members {
+            keys.push(self.contacts.get(m).ok_or(Error::UnknownContact)?.identity.to_bytes());
+        }
+        let id: GroupId = OsRng.r#gen();
+        let name = name.chars().take(64).collect();
+        self.groups.insert(id, Group { name, admin: me, members: keys, revision: 1 });
+        Ok((id, self.announce(id, &[], now)?))
+    }
+
+    /// Admin only. Replaces the member list, which also removes people.
+    pub fn set_members(&mut self, group: GroupId, members: &[ContactId], now: u64) -> Result<Bytes, Error> {
+        let me = self.account.curve25519_key().to_bytes();
+        let mut keys = vec![me];
+        for m in members {
+            keys.push(self.contacts.get(m).ok_or(Error::UnknownContact)?.identity.to_bytes());
+        }
+        let g = self.groups.get_mut(&group).ok_or(Error::UnknownGroup)?;
+        if g.admin != me {
+            return Err(Error::NotAdmin);
+        }
+        let removed: Vec<_> = g.members.iter().filter(|m| !keys.contains(m)).copied().collect();
+        g.members = keys;
+        g.revision += 1;
+        self.announce(group, &removed, now)
+    }
+
+    fn announce(&mut self, id: GroupId, also: &[[u8; 32]], now: u64) -> Result<Bytes, Error> {
+        let g = self.groups[&id].clone();
+        let to: Vec<ContactId> = [&g.members[..], also].concat().iter().filter_map(|k| self.by_identity(k)).collect();
+        self.send_all(&to, letter(Body::GroupInfo { group: g }, Some(id), None, now), now)
+    }
+
+    pub fn leave_group(&mut self, group: GroupId, now: u64) -> Result<Bytes, Error> {
+        let to = self.reachable(&group)?;
+        self.groups.remove(&group);
+        self.send_all(&to, letter(Body::GroupLeave, Some(group), None, now), now)
+    }
+
+    pub fn groups(&self) -> &BTreeMap<GroupId, Group> {
+        &self.groups
+    }
+
+    /// Members this phone can write to. Anyone else in the group must swap
+    /// contact cards first, and the app should say so.
+    pub fn reachable(&self, group: &GroupId) -> Result<Vec<ContactId>, Error> {
+        let g = self.groups.get(group).ok_or(Error::UnknownGroup)?;
+        Ok(g.members.iter().filter_map(|k| self.by_identity(k)).collect())
+    }
+
+    fn by_identity(&self, key: &[u8; 32]) -> Option<ContactId> {
+        self.contacts.iter().find(|(_, c)| c.identity.as_bytes() == key).map(|(id, _)| *id)
+    }
+
+    pub fn send_group(
+        &mut self,
+        group: GroupId,
+        body: Body,
+        vanish_secs: Option<u32>,
+        now: u64,
+    ) -> Result<(MsgId, Bytes), Error> {
+        let to = self.reachable(&group)?;
+        let l = letter(body, Some(group), vanish_secs, now);
+        Ok((l.id, self.send_all(&to, l, now)?))
+    }
+
+    fn send_all(&mut self, to: &[ContactId], l: Letter, now: u64) -> Result<Bytes, Error> {
+        let mut all = vec![];
+        for c in to {
+            let out = self.queue(*c, l.clone(), now)?;
+            all.extend(self.pack(out));
+        }
+        Ok(all)
+    }
+
+    /// Decides whether a group message counts, and updates the group.
+    fn on_group(&mut self, contact: ContactId, id: GroupId, l: Letter) -> Vec<Event> {
+        let from = self.contacts[&contact].identity.to_bytes();
+        let me = self.account.curve25519_key().to_bytes();
+        match (l.body, self.groups.get_mut(&id)) {
+            (Body::GroupInfo { group }, known) => {
+                let newer = known.is_none_or(|g| g.admin == from && g.revision < group.revision);
+                if group.admin != from || !newer {
+                    return vec![];
+                }
+                if group.members.contains(&me) {
+                    self.groups.insert(id, group);
+                } else if self.groups.remove(&id).is_none() {
+                    return vec![];
+                }
+                let (now_known, rest) =
+                    std::mem::take(&mut self.early).into_iter().partition(|(_, e)| e.group == Some(id));
+                self.early = rest;
+                let mut events = vec![Event::GroupChanged { group: id }];
+                if self.groups.contains_key(&id) {
+                    events.extend(now_known.into_iter().flat_map(|(c, e)| self.on_group(c, id, e)));
+                }
+                events
+            }
+            (Body::GroupLeave, Some(g)) => {
+                g.members.retain(|m| *m != from);
+                vec![Event::GroupChanged { group: id }]
+            }
+            (body, Some(g)) if g.members.contains(&from) => {
+                vec![message(contact, Letter { body, ..l })]
+            }
+            (body, None) if self.early.len() < 100 => {
+                self.early.push((contact, Letter { body, ..l }));
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    // ---- Sending ----
+
+    pub fn send(
+        &mut self,
+        contact: ContactId,
+        body: Body,
+        vanish_secs: Option<u32>,
+        now: u64,
+    ) -> Result<(MsgId, Bytes), Error> {
+        let l = letter(body, None, vanish_secs, now);
+        let id = l.id;
+        let out = self.queue(contact, l, now)?;
+        Ok((id, self.pack(out)))
+    }
+
+    /// Encrypts a file. Send the result in a `Body::File`. That message can go
+    /// over Bluetooth, but the file itself only travels over the internet.
+    pub fn attach(&mut self, name: &str, mime: &str, data: &[u8], now: u64) -> Result<Attachment, Error> {
+        let (file, pieces) = Attachment::encrypt(name, mime, data).ok_or(Error::TooLong)?;
+        self.blobs.extend(pieces.into_iter().map(|(id, d)| (id, (d, now, false))));
+        Ok(file)
+    }
+
+    fn queue(&mut self, contact: ContactId, l: Letter, now: u64) -> Result<Out, Error> {
+        let c = self.contacts.get_mut(&contact).ok_or(Error::UnknownContact)?;
+        let plain = postcard::to_stdvec(&l).expect("serializable");
+        // Check the size first, so a refused message does not use up a key.
+        if plain.len() > MAX_BODY {
+            return Err(Error::TooLong);
+        }
+        self.revision += 1;
+        let (kind, sealed) = c.sessions[0].encrypt(&plain).map_err(|_| Error::Crypto)?.to_parts();
+        let (token, raw) = build(c.send_keys(), kind, &sealed, now).ok_or(Error::TooLong)?;
+        let near = now < c.last_near + NEAR_SECS;
+        let post_at = if near { now + INTERNET_DELAY_SECS } else { now };
+        let silent =
+            !matches!(l.body, Body::Text { .. } | Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. } | Body::File { .. });
+        let pending = Pending { contact, msg: l.id, raw: raw.clone(), post_at, posted: false, silent };
+        self.outbox.insert(id_of(&token), pending);
+        Ok(self.router.insert(raw, true, now))
+    }
+
+    // ---- Bluetooth links ----
+
+    pub fn link_up(&mut self, link: LinkId, dialer: bool) -> Bytes {
+        let started = if dialer { Link::dial().map(|(l, m)| (l, Some(m))) } else { Link::answer().map(|l| (l, None)) };
+        let Ok((l, hello)) = started else { return vec![] };
+        self.links.insert(link, l);
+        self.peers.insert(link, Peer { dialer, beacon: None, known: false, greeted_at: 0 });
+        hello.map(|m| (link, m)).into_iter().collect()
+    }
+
+    pub fn link_down(&mut self, link: LinkId) -> Bytes {
+        self.links.remove(&link);
+        self.peers.remove(&link);
+        let out = self.router.link_down(link);
+        self.pack(out)
+    }
+
+    pub fn on_link(&mut self, link: LinkId, bytes: &[u8], now: u64) -> (Bytes, Vec<Event>) {
+        let Some(l) = self.links.get_mut(&link) else { return (vec![], vec![]) };
+        if !l.is_ready() {
+            let Ok(reply) = l.handshake(bytes) else {
+                self.links.remove(&link);
+                return (vec![], vec![]);
+            };
+            let mut all: Bytes = reply.map(|m| (link, m)).into_iter().collect();
+            let mut out = self.greet(now);
+            out.extend(self.router.link_up(link));
+            all.extend(self.pack(out));
+            return (all, vec![]);
+        }
+        let Some(frame) = l.open(bytes).and_then(|f| Frame::decode(&f)) else { return (vec![], vec![]) };
+        if let Frame::Hello(b) = frame {
+            return (vec![], self.on_hello(link, b, now));
+        }
+        let mut events = vec![];
+        let (out, packet, tokens) = self.router.on_frame(link, frame, now);
+        events.extend(packet.into_iter().flat_map(|raw| self.open_packet(&raw, now)));
+        events.extend(tokens.iter().filter_map(|t| self.delivered(t)));
+        (self.pack(out), events)
+    }
+
+    /// Beacons travel inside encrypted links because iOS does not let an app
+    /// put its own data in a Bluetooth advertisement.
+    fn greet(&mut self, now: u64) -> Out {
+        let b = self.beacon(now);
+        let (links, peers) = (&self.links, &mut self.peers);
+        peers
+            .iter_mut()
+            .filter(|(l, p)| now >= p.greeted_at + HELLO_SECS && links.get(l).is_some_and(Link::is_ready))
+            .map(|(l, p)| {
+                p.greeted_at = now;
+                (*l, Frame::Hello(b))
+            })
+            .collect()
+    }
+
+    fn on_hello(&mut self, link: LinkId, heard: [u8; 8], now: u64) -> Vec<Event> {
+        let mut events = vec![];
+        if let Some(contact) = self.on_beacon(heard, now)
+            && let Some(p) = self.peers.get_mut(&link).filter(|p| !p.known)
+        {
+            p.known = true;
+            events.push(Event::Nearby { contact });
+        }
+        let mine = self.beacon(now);
+        let other = self.peers.iter().find(|(l, p)| **l != link && p.beacon == Some(heard)).map(|(l, p)| (*l, p.dialer));
+        let Some(p) = self.peers.get_mut(&link) else { return events };
+        p.beacon = Some(heard);
+        if let Some((old, old_dialer)) = other {
+            // Keep the link dialled by the phone with the lower beacon. If one
+            // phone dialled both, the older link is probably dead.
+            let drop_new = old_dialer != p.dialer && p.dialer != (mine < heard);
+            events.push(Event::DuplicateLink { link: if drop_new { link } else { old } });
+        }
+        events
+    }
+
+    pub fn is_ready(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(Link::is_ready)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn pack(&mut self, out: Out) -> Bytes {
+        out.into_iter().filter_map(|(l, f)| Some((l, self.links.get_mut(&l)?.seal(&f.encode())?))).collect()
+    }
+
+    // ---- Receiving ----
+
+    fn open_packet(&mut self, raw: &[u8], now: u64) -> Vec<Event> {
+        let Some(p) = Packet::parse(raw, now) else { return vec![] };
+        let id = p.id();
+        self.revision += 1;
+        if let Some(o) = self.opened.get_mut(&id) {
+            // Seen before, so the sender missed the receipt. Send it again.
+            o.release_at = Some(now);
+            return vec![];
+        }
+        let Some((contact, epoch, token, kind, body)) = self.contacts.iter().find_map(|(c, k)| {
+            k.epochs.iter().find_map(|e| p.open(&e.keys).map(|(t, kind, b)| (*c, e.n, t, kind, b)))
+        }) else {
+            return vec![];
+        };
+        let Some(l) = self.decrypt(contact, kind, &body).and_then(|p| postcard::from_bytes::<Letter>(&p).ok()) else {
+            return vec![Event::Unreadable { contact }];
+        };
+        // A short random wait, so the reply does not point straight at us.
+        let release_at = Some(now + OsRng.gen_range(1..=4));
+        self.opened.insert(id, Opened { token, expiry_hour: p.expiry_hour(), release_at });
+        self.saw_epoch(contact, epoch, now);
+        match l.body {
+            Body::Presence { key } => {
+                self.contacts.get_mut(&contact).unwrap().presence = Some(key);
+                return vec![];
+            }
+            Body::PqKey { epoch, key } => {
+                self.on_pq_key(contact, epoch, &key, now);
+                return vec![];
+            }
+            Body::PqAnswer { epoch, key_name, ciphertext } => {
+                self.on_pq_answer(contact, epoch, key_name, &ciphertext, now);
+                return vec![];
+            }
+            Body::PqDone => return vec![],
+            _ => {}
+        }
+        let events = match l.group {
+            Some(g) => self.on_group(contact, g, l),
+            None => vec![message(contact, l)],
+        };
+        for e in &events {
+            if let Event::Message { letter: Letter { body: Body::File { file, .. }, .. }, .. } = e
+                && file.is_sane()
+            {
+                let pieces = vec![None; file.pieces() as usize];
+                self.downloads.push(Download { file: file.clone(), pieces, asked: HashMap::new() });
+            }
+        }
+        events
+    }
+
+    // ---- Post-quantum key changes ----
+    // Answers go out on the next tick, because these run while receiving.
+
+    fn queue_auto(&mut self, contact: ContactId, body: Body, now: u64) {
+        if let Ok(out) = self.queue(contact, letter(body, None, None, now), now) {
+            self.unsent.extend(out);
+        }
+    }
+
+    fn start_key_changes(&mut self, now: u64) {
+        let me = self.account.curve25519_key().to_bytes();
+        for c in self.contacts.values_mut() {
+            c.epochs.retain(|e| e.replaced_at.is_none_or(|t| t + PQ_RETRY_SECS > now));
+        }
+        let due: Vec<ContactId> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| me < c.identity.to_bytes())
+            .filter(|(_, c)| match &c.offer {
+                Some(o) => o.made + PQ_RETRY_SECS <= now,
+                None => c.sending == 0 || c.last_change + PQ_EVERY_SECS <= now,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            let (seed, key) = pq_offer();
+            let c = self.contacts.get_mut(&id).unwrap();
+            let epoch = c.sending + 1;
+            c.offer = Some(PqOffer { epoch, seed: seed.to_vec(), made: now });
+            self.queue_auto(id, Body::PqKey { epoch, key }, now);
+        }
+    }
+
+    fn on_pq_key(&mut self, contact: ContactId, epoch: u32, key: &[u8], now: u64) {
+        let me = self.account.curve25519_key().to_bytes();
+        let c = self.contacts.get_mut(&contact).unwrap();
+        if me < c.identity.to_bytes() || epoch != c.sending.saturating_add(1) {
+            return;
+        }
+        let Some((ciphertext, keys)) = pq_answer(c.send_keys(), key) else { return };
+        // Keep sending with the old keys until the other side proves it has
+        // these, which it does by using them.
+        c.set_epoch(epoch, keys);
+        self.queue_auto(contact, Body::PqAnswer { epoch, key_name: pq_name(key), ciphertext }, now);
+    }
+
+    fn on_pq_answer(&mut self, contact: ContactId, epoch: u32, name: [u8; 16], ct: &[u8], now: u64) {
+        let c = self.contacts.get_mut(&contact).unwrap();
+        let Some(o) = c.offer.as_ref().filter(|o| o.epoch == epoch) else { return };
+        let Ok(seed) = PqSeed::try_from(&o.seed[..]) else { return };
+        if pq_name(&pq_public(&seed)) != name {
+            return;
+        }
+        let Some(keys) = pq_finish(c.send_keys(), &seed, ct) else { return };
+        c.offer = None;
+        c.set_epoch(epoch, keys);
+        c.sending = epoch;
+        c.last_change = now;
+        self.queue_auto(contact, Body::PqDone, now);
+    }
+
+    /// A packet sealed with epoch `n` shows that the sender has those keys.
+    fn saw_epoch(&mut self, contact: ContactId, n: u32, now: u64) {
+        let c = self.contacts.get_mut(&contact).unwrap();
+        for e in c.epochs.iter_mut().filter(|e| e.n < n) {
+            e.replaced_at.get_or_insert(now);
+        }
+        if n > c.sending {
+            c.sending = n;
+            c.last_change = now;
+            self.queue_auto(contact, Body::PqDone, now);
+        }
+    }
+
+    /// How many post-quantum key changes this chat has been through.
+    pub fn key_changes(&self, contact: ContactId) -> Option<u32> {
+        self.contacts.get(&contact).map(|c| c.sending)
+    }
+
+    fn decrypt(&mut self, contact: ContactId, kind: usize, body: &[u8]) -> Option<Vec<u8>> {
+        let msg = OlmMessage::from_parts(kind, body).ok()?;
+        let c = self.contacts.get_mut(&contact)?;
+        for i in 0..c.sessions.len() {
+            if let Ok(plain) = c.sessions[i].decrypt(&msg) {
+                // Answer on the session the other side is using.
+                let s = c.sessions.remove(i);
+                c.sessions.insert(0, s);
+                return Some(plain);
+            }
+        }
+        let OlmMessage::PreKey(first) = &msg else { return None };
+        let new = self.account.create_inbound_session(SessionConfig::version_1(), c.identity, first).ok()?;
+        c.sessions.insert(0, new.session);
+        c.sessions.truncate(MAX_SESSIONS);
+        Some(new.plaintext)
+    }
+
+    fn delivered(&mut self, token: &Token) -> Option<Event> {
+        let p = self.outbox.remove(&id_of(token))?;
+        self.revision += 1;
+        (!p.silent).then_some(Event::Delivered { contact: p.contact, id: p.msg })
+    }
+
+    // ---- Attachments ----
+
+    fn on_blob(&mut self, id: BlobId, sealed: &[u8]) -> Option<Event> {
+        let (d, i) = self.downloads.iter().enumerate().find_map(|(d, dl)| {
+            (0..dl.file.pieces()).find(|i| dl.pieces[*i as usize].is_none() && dl.file.blob_id(*i) == id).map(|i| (d, i))
+        })?;
+        let dl = &mut self.downloads[d];
+        dl.pieces[i as usize] = Some(dl.file.open(i, sealed)?);
+        if dl.pieces.iter().any(Option::is_none) {
+            return None;
+        }
+        let done = self.downloads.remove(d);
+        let data: Vec<u8> = done.pieces.into_iter().flatten().flatten().collect();
+        let warnings = scan::file(&done.file.name, &done.file.mime, Some(&data));
+        Some(Event::FileReady { file: done.file, data, warnings })
+    }
+
+    fn ask_pieces(&mut self, now: u64) -> Vec<Net> {
+        let mut net = vec![];
+        for dl in &mut self.downloads {
+            dl.asked.retain(|i, t| dl.pieces[*i as usize].is_none() && *t + PIECE_TIMEOUT_SECS > now);
+            for i in 0..dl.file.pieces() {
+                if dl.asked.len() >= PIECES_IN_FLIGHT {
+                    break;
+                }
+                if dl.pieces[i as usize].is_none() && !dl.asked.contains_key(&i) {
+                    dl.asked.insert(i, now);
+                    net.push(Net::GetBlob { id: dl.file.blob_id(i) });
+                }
+            }
+        }
+        net
+    }
+
+    // ---- Time and internet ----
+
+    /// Call every few seconds. `reach` decides how much internet work it adds.
+    pub fn tick(&mut self, now: u64, reach: Reach) -> (Bytes, Vec<Net>, Vec<Event>) {
+        let online = reach != Reach::Offline;
+        let (mut net, mut events) = (vec![], vec![]);
+        self.start_key_changes(now);
+        let mut out = std::mem::take(&mut self.unsent);
+        out.extend(self.greet(now));
+        out.extend(self.router.tick(now));
+        let h = hour(now);
+
+        let due: Vec<Token> = self
+            .opened
+            .values_mut()
+            .filter(|o| o.release_at.is_some_and(|t| t <= now))
+            .map(|o| {
+                o.release_at = None;
+                o.token
+            })
+            .collect();
+        for token in due {
+            out.extend(self.router.release(token));
+            if online {
+                net.push(Net::Release { token });
+            }
+        }
+        self.opened.retain(|_, o| o.expiry_hour > h);
+
+        let expired: Vec<PacketId> = self
+            .outbox
+            .iter()
+            .filter(|(_, p)| Packet::parse(&p.raw, now).is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            let p = self.outbox.remove(&id).unwrap();
+            if !p.silent {
+                events.push(Event::Expired { contact: p.contact, id: p.msg });
+            }
+        }
+        self.blobs.retain(|_, (_, t, _)| *t + LIFETIME_HOURS as u64 * 3600 > now);
+
+        if online {
+            if reach == Reach::Internet {
+                net.extend(self.ask_pieces(now));
+            }
+            net.extend(self.internet_work(now, reach));
+        }
+        (self.pack(out), net, events)
+    }
+
+    fn internet_work(&mut self, now: u64, reach: Reach) -> Vec<Net> {
+        let mut net = vec![];
+        let today = now / DAY_SECS;
+        let thin = reach == Reach::Satellite;
+        if thin {
+            if now < self.satellite_poll {
+                return net;
+            }
+            self.satellite_poll = now + SATELLITE_POLL_SECS;
+        }
+        for (id, p) in &mut self.outbox {
+            // Key changes, files and group lists wait for a better link.
+            if thin && (p.silent || p.raw.len() > SATELLITE_MAX_PACKET) {
+                continue;
+            }
+            if p.posted {
+                net.push(Net::Check { id: *id });
+            }
+            if p.post_at <= now {
+                p.post_at = now + REPOST_SECS;
+                let keys = self.contacts[&p.contact].send_keys();
+                net.push(Net::Post { id: *id, mailbox: mailbox(&keys.send, today), raw: p.raw.clone() });
+            }
+        }
+        for (id, (data, _, up)) in self.blobs.iter_mut().filter(|(_, b)| !b.2 && !thin) {
+            *up = true;
+            net.push(Net::PutBlob { id: *id, data: data.clone() });
+        }
+        let days = today.saturating_sub(LIFETIME_HOURS as u64 / 24)..=today + 1;
+        for c in self.contacts.values() {
+            for e in &c.epochs {
+                net.extend(days.clone().map(|d| Net::Fetch { mailbox: mailbox(&e.keys.recv, d) }));
+            }
+        }
+        net
+    }
+
+    // ---- Satellite modem (optional add-on hardware) ----
+
+    /// Short texts not yet delivered, as frames for an Iridium modem. Each
+    /// frame costs money, so the app calls this only when the user asks.
+    pub fn satellite_frames(&mut self, now: u64) -> Vec<(PacketId, Vec<u8>)> {
+        let today = now / DAY_SECS;
+        self.outbox
+            .iter()
+            .filter(|(_, p)| !p.silent && !p.posted)
+            .filter_map(|(id, p)| {
+                let to = mailbox(&self.contacts[&p.contact].send_keys().send, today);
+                Some((*id, satellite::frame_packet(&to, &p.raw)?))
+            })
+            .collect()
+    }
+
+    /// True if this text would fit one satellite message to this contact.
+    /// Checks a copy, so no key is used up.
+    pub fn fits_satellite(&self, contact: ContactId, text: &str) -> bool {
+        let Some(c) = self.contacts.get(&contact) else { return false };
+        let l = letter(Body::Text { text: text.into(), reply_to: None }, None, None, 0);
+        let plain = postcard::to_stdvec(&l).expect("serializable").len() + 4;
+        let mut copy = Session::from_pickle(c.sessions[0].pickle());
+        let Ok(m) = copy.encrypt(vec![0; plain]) else { return false };
+        build(c.send_keys(), 0, &m.to_parts().1, 0).is_some_and(|(_, raw)| raw.len() <= satellite::MAX_PACKET)
+    }
+
+    pub fn on_posted(&mut self, id: PacketId) {
+        if let Some(p) = self.outbox.get_mut(&id) {
+            p.posted = true;
+        }
+    }
+
+    /// A piece failed to upload and should be tried again.
+    pub fn on_blob_failed(&mut self, id: BlobId) {
+        if let Some(b) = self.blobs.get_mut(&id) {
+            b.2 = false;
+        }
+    }
+
+    pub fn on_fetched(&mut self, raw: &[u8], now: u64) -> Vec<Event> {
+        self.open_packet(raw, now)
+    }
+
+    pub fn on_token(&mut self, token: Token) -> (Bytes, Option<Event>) {
+        let out = self.router.release(token);
+        (self.pack(out), self.delivered(&token))
+    }
+
+    /// Encrypted pieces not uploaded yet. Save them beside `export()`.
+    pub fn uploads(&self) -> impl Iterator<Item = (&BlobId, &Vec<u8>)> {
+        self.blobs.iter().filter(|(_, b)| !b.2).map(|(id, b)| (id, &b.0))
+    }
+
+    pub fn restore_upload(&mut self, id: BlobId, data: Vec<u8>, now: u64) {
+        self.blobs.insert(id, (data, now, false));
+    }
+
+    pub fn on_blob_fetched(&mut self, id: BlobId, data: &[u8]) -> Option<Event> {
+        self.on_blob(id, data)
+    }
+
+    /// Packets this phone carries for other people. Save them beside
+    /// `export()`, which holds only its own.
+    pub fn carried_for_others(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.router.carried_for_others()
+    }
+
+    pub fn restore_carried(&mut self, raw: Vec<u8>, now: u64) {
+        self.router.insert(raw, false, now);
+    }
+
+    pub fn is_admin(&self, group: &GroupId) -> bool {
+        self.groups.get(group).is_some_and(|g| g.admin == self.account.curve25519_key().to_bytes())
+    }
+
+    // ---- Storage ----
+
+    /// Everything needed to restart, encrypted. Keep `key` in the phone's
+    /// hardware-backed keystore.
+    pub fn export(&self, key: &Key) -> Vec<u8> {
+        let saved = Saved {
+            name: self.name.clone(),
+            account: self.account.pickle(),
+            envelope: *self.envelope.to_bytes(),
+            presence: self.presence,
+            invites: self.invites.clone(),
+            contacts: self
+                .contacts
+                .iter()
+                .map(|(id, c)| {
+                    let s = SavedContact {
+                        name: c.name.clone(),
+                        identity: c.identity.to_bytes(),
+                        envelope: c.envelope.to_bytes(),
+                        epochs: c.epochs.clone(),
+                        sending: c.sending,
+                        offer: c.offer.clone(),
+                        last_change: c.last_change,
+                        sessions: c.sessions.iter().map(Session::pickle).collect(),
+                        presence: c.presence,
+                    };
+                    (*id, s)
+                })
+                .collect(),
+            next_contact: self.next_contact,
+            outbox: self.outbox.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            opened: self.opened.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            downloads: self.downloads.iter().map(|d| d.file.clone()).collect(),
+            groups: self.groups.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            early: self.early.clone(),
+        };
+        let plain = serde_json::to_vec(&saved).expect("serializable");
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce);
+        let sealed =
+            XChaCha20Poly1305::new(key.into()).encrypt(&nonce.into(), &plain[..]).expect("in-memory seal");
+        [nonce.to_vec(), sealed].concat()
+    }
+
+    pub fn import(data: &[u8], key: &Key, now: u64) -> Result<Self, Error> {
+        let (nonce, sealed) = data.split_at_checked(24).ok_or(Error::BadState)?;
+        let nonce: [u8; 24] = nonce.try_into().unwrap();
+        let plain =
+            XChaCha20Poly1305::new(key.into()).decrypt(&nonce.into(), sealed).map_err(|_| Error::BadState)?;
+        let s: Saved = serde_json::from_slice(&plain).map_err(|_| Error::BadState)?;
+        let mut e = Self::new(&s.name);
+        e.account = Account::from_pickle(s.account);
+        e.envelope = Curve25519SecretKey::from_slice(&s.envelope);
+        e.presence = s.presence;
+        e.invites = s.invites.into_iter().collect();
+        e.next_contact = s.next_contact;
+        e.outbox = s.outbox.into_iter().collect();
+        e.opened = s.opened.into_iter().collect();
+        e.groups = s.groups.into_iter().collect();
+        e.early = s.early;
+        for file in s.downloads {
+            let pieces = vec![None; file.pieces() as usize];
+            e.downloads.push(Download { file, pieces, asked: HashMap::new() });
+        }
+        for (id, c) in s.contacts {
+            e.contacts.insert(
+                id,
+                Contact {
+                    name: c.name,
+                    identity: Curve25519PublicKey::from_bytes(c.identity),
+                    envelope: Curve25519PublicKey::from_bytes(c.envelope),
+                    epochs: c.epochs,
+                    sending: c.sending,
+                    offer: c.offer,
+                    last_change: c.last_change,
+                    sessions: c.sessions.into_iter().map(Session::from_pickle).collect(),
+                    presence: c.presence,
+                    last_near: 0,
+                },
+            );
+        }
+        for p in e.outbox.values() {
+            e.router.insert(p.raw.clone(), true, now);
+        }
+        Ok(e)
+    }
+
+    /// Lets tests act as a dishonest group member.
+    #[doc(hidden)]
+    pub fn send_as_group_member_for_tests(&mut self, to: ContactId, g: GroupId, body: Body, now: u64) -> Bytes {
+        self.send_all(&[to], letter(body, Some(g), None, now), now).unwrap_or_default()
+    }
+
+    /// Packets held for anyone, this phone's own included.
+    pub fn carrying(&self) -> usize {
+        self.router.carrying()
+    }
+}
+
+/// Largest message body that still fits the biggest packet once encrypted.
+pub const MAX_BODY: usize = 2800;
+
+/// The only place that makes a `Message` event, so none skips the scan.
+fn message(contact: ContactId, letter: Letter) -> Event {
+    let warnings = match &letter.body {
+        Body::Text { text, .. } | Body::Edit { text, .. } => scan::text(text),
+        Body::File { file, caption } => [scan::text(caption), scan::file(&file.name, &file.mime, None)].concat(),
+        _ => vec![],
+    };
+    Event::Message { contact, letter, warnings }
+}
+
+fn letter(body: Body, group: Option<GroupId>, vanish_secs: Option<u32>, now: u64) -> Letter {
+    Letter { id: OsRng.r#gen(), sent_at: now, group, vanish_secs, body }
+}
+
+fn parse_card(text: &str) -> Result<Card, Error> {
+    let raw = text.trim().strip_prefix(CARD_PREFIX).ok_or(Error::BadCard)?;
+    postcard::from_bytes(&B64.decode(raw).map_err(|_| Error::BadCard)?).map_err(|_| Error::BadCard)
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedContact {
+    name: String,
+    identity: [u8; 32],
+    envelope: [u8; 32],
+    epochs: Vec<Epoch>,
+    sending: u32,
+    offer: Option<PqOffer>,
+    last_change: u64,
+    sessions: Vec<SessionPickle>,
+    presence: Option<Key>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    name: String,
+    account: AccountPickle,
+    envelope: Key,
+    presence: Key,
+    #[serde(with = "pairs")]
+    invites: HashMap<[u8; 16], (Key, u64)>,
+    contacts: Vec<(ContactId, SavedContact)>,
+    next_contact: ContactId,
+    outbox: Vec<(PacketId, Pending)>,
+    opened: Vec<(PacketId, Opened)>,
+    downloads: Vec<Attachment>,
+    groups: Vec<(GroupId, Group)>,
+    early: Vec<(ContactId, Letter)>,
+}
+
+/// JSON cannot use byte arrays as map keys.
+mod pairs {
+    use super::*;
+    type M = HashMap<[u8; 16], (Key, u64)>;
+    pub fn serialize<S: serde::Serializer>(m: &M, s: S) -> Result<S::Ok, S::Error> {
+        m.iter().collect::<Vec<_>>().serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<M, D::Error> {
+        Ok(Vec::<([u8; 16], (Key, u64))>::deserialize(d)?.into_iter().collect())
+    }
+}

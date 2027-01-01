@@ -1,0 +1,14 @@
+[package]
+name = "mesh-sim"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+mesh-core = { path = "../core" }
+mesh-relay = { path = "../relay" }
+rand = "0.8"
+ureq = "3"
+
+[dev-dependencies]
+tiny_http = "0.12"

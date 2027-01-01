@@ -1,0 +1,24 @@
+# Messenger engine
+
+The core of a private messenger for iOS and Android, our own Bluetooth library for Flutter, and a bare test app. The
+engine has run only on simulated phones, the Bluetooth code has never run on a phone, and nobody outside has reviewed its security. Do not rely on it for real secrets.
+
+| Folder | What it is |
+|---|---|
+| `core` | Encryption, contacts, groups, Bluetooth mesh routing, files, PIN vault, threat scanner, Nostr and satellite adapters |
+| `relay` | A small mailbox server for the internet path. It sees only encrypted packets |
+| `sim` | Simulated phones and the tests |
+| `node` | The engine as Kotlin and Swift call it: link handling, storage, commands, with a simulated faulty radio |
+| `flutter/mesh_ble` | The Flutter Bluetooth library and test app. Start with its README |
+| `flutter/checks` | Compiles the phone code and runs both bridges on Linux |
+| `nostr-check` | Tests the Nostr adapter against independent Nostr software |
+
+    cargo test                                              # all tests
+    cargo run --release -p mesh-sim --example compare       # compares relay methods
+    cargo run -p mesh-relay -- 127.0.0.1:8787               # starts a relay
+
+Cryptography: vodozemac (Double Ratchet) inside an outer envelope of X25519 and ML-KEM-1024 (libcrux), HKDF and HMAC
+with SHA-512, and ChaCha20-Poly1305. Bluetooth links use Noise NN. The envelope and the way these parts are combined are
+this project's own design and need an outside audit.
+
+Licence: Apache-2.0.

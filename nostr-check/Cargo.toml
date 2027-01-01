@@ -1,0 +1,13 @@
+[package]
+name = "nostr-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+mesh-core = { path = "../core" }
+nostr = "=0.45.0-alpha.3"
+nostr-relay-builder = "=0.45.0-alpha.3"
+serde_json = "1.0.158"
+tokio = { version = "1", features = ["full"] }
+tungstenite = "0.28"

@@ -1,0 +1,23 @@
+[package]
+name = "mesh-node"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+chacha20poly1305 = "0.10"
+jni = { version = "0.21", default-features = false }
+mesh-core = { path = "../core" }
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vodozemac = "0.12"
+
+[dev-dependencies]
+mesh-relay = { path = "../relay" }
+tiny_http = "0.12"
+ureq = "3"

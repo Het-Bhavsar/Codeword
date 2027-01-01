@@ -1,0 +1,62 @@
+# Builds the iPhone test app on a cloud Mac. It uses no Apple account and no
+# secrets: the result is unsigned, and is signed later by whoever installs it.
+# A private repository pays for Mac minutes, so this runs only when asked.
+name: iPhone test app
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      FLUTTER_ZIP: flutter_macos_arm64_3.50.4-stable.zip
+      FLUTTER_SHA256: 1a2b7f8d79929ac65234d9e779f88be6f7ef94b1244abd694637c371ed72f8ed
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flutter
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$FLUTTER_ZIP"
+          echo "$FLUTTER_SHA256  $FLUTTER_ZIP" | shasum -a 256 -c -
+          unzip -q "$FLUTTER_ZIP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build the engine
+        run: |
+          xcodebuild -version
+          flutter/mesh_ble/build-rust.sh ios
+      - name: Build the app for iPhones
+        working-directory: flutter/mesh_ble/example
+        run: |
+          flutter config --no-analytics
+          flutter build ios --release --no-codesign
+          mkdir -p "$RUNNER_TEMP/out/Payload"
+          cp -R build/ios/iphoneos/Runner.app "$RUNNER_TEMP/out/Payload/"
+          cd "$RUNNER_TEMP/out" && zip -qry mesh-test-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mesh-test-iphone
+          path: ${{ runner.temp }}/out/mesh-test-unsigned.ipa
+          retention-days: 14
+      # A simulator has no Bluetooth, but it shows whether the app opens.
+      - name: Open the app in a simulator
+        working-directory: flutter/mesh_ble/example
+        run: |
+          flutter build ios --simulator --debug
+          id=$(xcrun simctl list devices available -j |
+            python3 -c "import json,sys; print(next(d['udid'] for v in json.load(sys.stdin)['devices'].values() for d in v if d['name'].startswith('iPhone')))")
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" build/ios/iphonesimulator/Runner.app
+          app=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" build/ios/iphonesimulator/Runner.app/Info.plist)
+          xcrun simctl launch "$id" "$app"
+          sleep 20
+          xcrun simctl io "$id" screenshot "$RUNNER_TEMP/out/opened.png"
+          # Fails if the app is no longer running.
+          xcrun simctl spawn "$id" launchctl list | grep "$app"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: simulator-screenshot
+          path: ${{ runner.temp }}/out/opened.png
+          if-no-files-found: ignore
+          retention-days: 14
