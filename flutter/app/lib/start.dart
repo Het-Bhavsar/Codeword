@@ -47,16 +47,19 @@ class Brand extends StatelessWidget {
   const Brand({super.key});
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisAlignment: MainAxisAlignment.center,
-    spacing: 12,
-    children: [
-      ClipRRect(
-        borderRadius: BorderRadius.circular(11),
-        child: Image.asset('assets/icon.png', width: 40, height: 40, excludeFromSemantics: true),
-      ),
-      const Text(appName, style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800)),
-    ],
+  Widget build(BuildContext context) => FittedBox(
+    fit: BoxFit.scaleDown,
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      spacing: 12,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: Image.asset('assets/icon.png', width: 40, height: 40, excludeFromSemantics: true),
+        ),
+        const Text(appName, style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800)),
+      ],
+    ),
   );
 }
 
@@ -329,19 +332,30 @@ class _PinPadState extends State<PinPad> {
 
   @override
   Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, box) => _pad(context, box.maxHeight));
+  }
+
+  Widget _pad(BuildContext context, double tall) {
     final l = Look.of(context);
+    // Short screens get smaller keys, so that the last row is not cut off.
+    final words = MediaQuery.textScalerOf(context).scale(35) + 66 + (widget.note == '' ? 0 : MediaQuery.textScalerOf(context).scale(42));
+    final gap = tall < 600 ? 10.0 : 16.0;
+    final side = ((tall - 48 - words) / 4 - gap).clamp(54.0, 78.0);
     Widget key(Widget child, VoidCallback? onTap, {String? label, Petal shape = unchecked, Color? color}) => Press(
       label: label,
       onTap: _ready ? onTap : null,
       child: Opacity(
         opacity: widget.isOff ? .4 : 1,
-        child: Morph(shape, color: color ?? l.raised, size: 78, child: child),
+        child: Morph(shape, color: color ?? l.raised, size: side, child: child),
       ),
     );
     Widget digit(int d) => key(Text('$d', style: const TextStyle(fontSize: 31, height: 1.1, fontWeight: FontWeight.w600)), () => _digit(d));
     Widget row(List<Widget> keys) => Padding(
-      padding: const EdgeInsets.only(top: 16),
-      child: Row(mainAxisAlignment: MainAxisAlignment.center, spacing: 24, children: keys),
+      padding: EdgeInsets.only(top: gap),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(mainAxisAlignment: MainAxisAlignment.center, spacing: 24, children: keys),
+      ),
     );
     final extra = widget.extra;
     return Center(
@@ -393,7 +407,7 @@ class _PinPadState extends State<PinPad> {
               row([for (final d in r) digit(d)]),
             row([
               if (extra == null)
-                const SizedBox(width: 78)
+                SizedBox(width: side)
               else
                 key(
                   Icon(extra.$1, size: 34, color: ink),

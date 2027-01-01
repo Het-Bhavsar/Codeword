@@ -277,65 +277,67 @@ class _RecoveryKeyState extends State<RecoveryKey> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Write these on paper',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 29, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'In this order, and not as a screenshot. Anyone with them and your backup file can take your account.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: l.faint, fontSize: 16, height: 1.3),
-              ),
-              const SizedBox(height: 12),
               Expanded(
-                child: SingleChildScrollView(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 10,
-                    children: [
-                      for (final from in [0, 12])
-                        Expanded(
-                          child: Column(
-                            children: [
-                              for (var i = from; i < from + 12 && i < _words.length; i++)
-                                PopIn(
-                                  delay: 22 * i,
-                                  from: const Offset(0, 14),
-                                  scale: .7,
-                                  child: Container(
-                                    margin: const EdgeInsets.only(bottom: 5),
-                                    padding: const EdgeInsets.fromLTRB(6, 3, 10, 3),
-                                    decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(20)),
-                                    child: Row(
-                                      spacing: 9,
-                                      children: [
-                                        Morph(
-                                          checkedShape(i),
-                                          color: hues[i % hues.length],
-                                          size: 28,
-                                          child: Text(
-                                            '${i + 1}',
-                                            textScaler: TextScaler.noScaling,
-                                            style: const TextStyle(color: ink, fontSize: 13.5, height: 1.1, fontWeight: FontWeight.w700),
+                child: ListView(
+                  children: [
+                    const Text(
+                      'Write these on paper',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 29, fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'In this order, and not as a screenshot. Anyone with them and your backup file can take your account.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: l.faint, fontSize: 16, height: 1.3),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 10,
+                      children: [
+                        for (final from in [0, 12])
+                          Expanded(
+                            child: Column(
+                              children: [
+                                for (var i = from; i < from + 12 && i < _words.length; i++)
+                                  PopIn(
+                                    delay: 22 * i,
+                                    from: const Offset(0, 14),
+                                    scale: .7,
+                                    child: Container(
+                                      margin: const EdgeInsets.only(bottom: 5),
+                                      padding: const EdgeInsets.fromLTRB(6, 3, 10, 3),
+                                      decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(20)),
+                                      child: Row(
+                                        spacing: 9,
+                                        children: [
+                                          Morph(
+                                            checkedShape(i),
+                                            color: hues[i % hues.length],
+                                            size: 28,
+                                            child: Text(
+                                              '${i + 1}',
+                                              textScaler: TextScaler.noScaling,
+                                              style: const TextStyle(color: ink, fontSize: 13.5, height: 1.1, fontWeight: FontWeight.w700),
+                                            ),
                                           ),
-                                        ),
-                                        Flexible(
-                                          child: Text(
-                                            _words[i],
-                                            style: const TextStyle(fontSize: 17.5, height: 1.2, fontWeight: FontWeight.w600),
+                                          Flexible(
+                                            child: Text(
+                                              _words[i],
+                                              style: const TextStyle(fontSize: 17.5, height: 1.2, fontWeight: FontWeight.w600),
+                                            ),
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                    ],
-                  ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 10),
@@ -493,7 +495,7 @@ class _RecoverPageState extends State<RecoverPage> {
     final l = Look.of(context);
     final found = _file != null || widget.store.foundBackup;
     return Scaffold(
-      appBar: AppBar(title: const Text('Bring back my account')),
+      appBar: AppBar(title: const Text('Restore account')),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),

@@ -87,7 +87,8 @@ class _HomePageState extends State<HomePage> {
     final find = _find?.toLowerCase();
     final all = s.chats;
     // Large text needs the room for the list, which marks people in range too.
-    final roomy = MediaQuery.sizeOf(context).height / MediaQuery.textScalerOf(context).scale(1) >= 620;
+    final roomy =
+        (MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom) / MediaQuery.textScalerOf(context).scale(1) >= 620;
     final near = find != null || !roomy ? const <Chat>[] : all.where((c) => !c.isGroup && s.isNearby(c.contact!)).take(mostNear).toList();
     // By number, so that nobody changes place while messages arrive.
     final people = [...near]..sort((a, b) => a.contact!.compareTo(b.contact!));
@@ -495,6 +496,9 @@ class _ChatRow extends StatelessWidget {
     final title = store.titleOf(chat);
     final hue = hueFor(seedOf(chat));
     final face = GlobalObjectKey((store, chat.key));
+    // Large text needs the whole width for the name.
+    final large = MediaQuery.textScalerOf(context).scale(1) > 1.3;
+    final when = m == null ? '' : (day == 'Today' ? clock(context, m.at) : day);
     return Press(
       onTap: () => openChat(context, store, chat, placeOf(face.currentContext!)),
       onLongPress: () {
@@ -502,6 +506,8 @@ class _ChatRow extends StatelessWidget {
         showModalBottomSheet<void>(
           context: context,
           builder: (sheet) => SafeArea(
+            left: false,
+            right: false,
             minimum: const EdgeInsets.symmetric(vertical: 12),
             child: ListTile(
               leading: Icon(chat.isPinned ? Icons.push_pin : Icons.push_pin_outlined),
@@ -572,6 +578,7 @@ class _ChatRow extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (m != null && large) Text(when, style: TextStyle(fontSize: 14, color: l.faint)),
                 ],
               ),
             ),
@@ -579,7 +586,7 @@ class _ChatRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.end,
               spacing: 4,
               children: [
-                if (m != null) Text(day == 'Today' ? clock(context, m.at) : day, style: TextStyle(fontSize: 14, color: l.faint)),
+                if (m != null && !large) Text(when, style: TextStyle(fontSize: 14, color: l.faint)),
                 if (chat.unread > 0)
                   PopIn(
                     key: ValueKey(chat.unread),

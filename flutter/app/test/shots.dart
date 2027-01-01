@@ -19,6 +19,7 @@ import 'package:meshchat/media.dart';
 import 'package:meshchat/store.dart';
 
 import 'fake.dart';
+import 'fit.dart';
 import 'portrait.dart';
 
 Future<void> fonts() async {
@@ -76,9 +77,9 @@ Future<void> _more(
   DateTime Function(int, int, [int]) at,
 ) async {
   Future<void> tap(Finder f) async {
-    await tester.ensureVisible(f);
+    if (fit == null) await tester.ensureVisible(f);
     await tester.pumpAndSettle();
-    await tester.tap(f);
+    await tapSeen(tester, f);
     await tester.pumpAndSettle();
   }
 
@@ -195,6 +196,7 @@ void main() {
         ..physicalSize = const Size(1170, 2532)
         ..devicePixelRatio = 3
         ..padding = const FakeViewPadding(top: 141, bottom: 102);
+      fitTo(tester);
       final p = FakePhone(tester)
         ..contacts = [
           {'id': 1, 'name': 'Ben Roy', 'safety': '48213 90177 26504 81936 55120 73849 10265 94471 38092 67715 20958 43361'},
@@ -303,7 +305,7 @@ void main() {
         await g.up();
         await tester.pumpAndSettle();
       }
-      await tester.tap(find.text('Ben Roy'));
+      await tapSeen(tester, find.text('Ben Roy'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 230));
       await shot('open');
@@ -313,46 +315,54 @@ void main() {
       );
       await tester.pumpAndSettle();
       await shot('chat');
+      if (fit != null) {
+        final meet = find.textContaining('Meet at 5:30', findRichText: true);
+        for (var i = 0; i < 20 && meet.evaluate().isEmpty; i++) {
+          await tester.drag(find.byType(Scrollable).first, const Offset(0, 60));
+          await tester.pumpAndSettle();
+        }
+      }
       await tester.longPress(find.textContaining('Meet at 5:30', findRichText: true).last);
       await tester.pumpAndSettle();
       await shot('menu');
-      await tester.tap(find.byIcon(Icons.add).last);
+      await tapSeen(tester, find.byIcon(Icons.add).last);
       await tester.pumpAndSettle();
       await shot('more');
       await tester.tapAt(const Offset(200, 60));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('In range, over Bluetooth'));
+      await tapSeen(tester, find.text('In range, over Bluetooth'));
       await tester.pumpAndSettle();
       await shot('info');
       await tester.pageBack();
       await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Tara Shah'));
+      await tapSeen(tester, find.text('Tara Shah'));
       await tester.pumpAndSettle();
       await shot('warning');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Add someone'));
+      await tapSeen(tester, find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
       await shot('ways');
-      await tester.tap(find.text('By username'));
+      await tapSeen(tester, find.text('By username'));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'noor.5127');
-      await tester.tap(find.text('Find'));
+      if (fit != null) await tester.pumpAndSettle(const Duration(milliseconds: 300));
+      await typeSeen(tester, find.byType(TextField), 'noor.5127');
+      await tapSeen(tester, find.text('Find'));
       await tester.pump();
       p.nameNews('found', 'noor.5127');
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Asha from the trek');
+      await typeSeen(tester, find.byType(TextField), 'Asha from the trek');
       await tester.pumpAndSettle();
       await shot('found');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Settings'));
+      await tapSeen(tester, find.byTooltip('Settings'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Username'));
+      await tapSeen(tester, find.text('Username'));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'asha.2741');
+      await typeSeen(tester, find.byType(TextField), 'asha.2741');
       await tester.pumpAndSettle();
       await shot('username');
       await tester.pageBack();
@@ -365,7 +375,7 @@ void main() {
       ];
       p.nameNews('asked');
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('want to chat'));
+      await tapSeen(tester, find.textContaining('want to chat'));
       await tester.pumpAndSettle();
       await shot('asked');
       p.asked = [];
@@ -373,40 +383,40 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Add someone'));
+      await tapSeen(tester, find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('You’re together'));
+      await tapSeen(tester, find.text('You’re together'));
       await tester.pumpAndSettle();
       await shot('together');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Add someone'));
+      await tapSeen(tester, find.byTooltip('Add someone'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('They’re far away'));
+      await tapSeen(tester, find.text('They’re far away'));
       await tester.pumpAndSettle();
       await shot('add');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Settings'));
+      await tapSeen(tester, find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
-      await tester.tap(find.text('Hills, tea and bad puns'));
+      await tapSeen(tester, find.text('Hills, tea and bad puns'));
       await tester.pumpAndSettle();
       await shot('profile');
       await tester.pageBack();
       await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Sunday trek'));
+      await tapSeen(tester, find.text('Sunday trek'));
       await tester.pumpAndSettle();
       await shot('group');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('New group'));
+      await tapSeen(tester, find.byTooltip('New group'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Ben Roy').last);
-      await tester.tap(find.text('Lucia Costa').last);
-      await tester.enterText(find.byType(TextField), 'Beach day');
+      await tapSeen(tester, find.text('Ben Roy').last);
+      await tapSeen(tester, find.text('Lucia Costa').last);
+      await typeSeen(tester, find.byType(TextField), 'Beach day');
       await tester.pumpAndSettle();
       await shot('newgroup');
       await tester.pageBack();
@@ -433,36 +443,36 @@ void main() {
       await shot('welcome');
       await tester.ensureVisible(find.text('I have a recovery key'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('I have a recovery key'));
+      await tapSeen(tester, find.text('I have a recovery key'));
       await tester.pumpAndSettle();
       await shot('recover');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Asha');
+      await typeSeen(tester, find.byType(TextField), 'Asha');
       await tester.ensureVisible(find.text('Start'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Start'));
+      await tapSeen(tester, find.text('Start'));
       await tester.pumpAndSettle();
       await shot('picture');
-      await tester.tap(find.text('Not now'));
+      await tapSeen(tester, find.text('Not now'));
       await tester.pumpAndSettle();
       for (final d in const ['4', '8', '2']) {
-        await tester.tap(find.text(d));
+        await tapSeen(tester, find.text(d));
         await tester.pumpAndSettle();
       }
       await shot('pin');
       for (final d in const ['9', '1', '3', '4', '8', '2', '9', '1', '3']) {
-        await tester.tap(find.text(d));
+        await tapSeen(tester, find.text(d));
         await tester.pumpAndSettle(const Duration(milliseconds: 300));
       }
       await shot('face');
-      await tester.tap(find.text('Only my PIN'));
+      await tapSeen(tester, find.text('Only my PIN'));
       await tester.pumpAndSettle();
       await shot('key');
-      await tester.tap(find.text('Show my 24 words'));
+      await tapSeen(tester, find.text('Show my 24 words'));
       await tester.pumpAndSettle();
       await shot('words');
-      await tester.tap(find.text('I wrote them down'));
+      await tapSeen(tester, find.text('I wrote them down'));
       await tester.pumpAndSettle();
       await shot('check');
       store.finishSetup();
@@ -525,7 +535,7 @@ void main() {
       }
 
       await roll(26);
-      await tester.enterText(find.byType(TextField), 'Asha');
+      await typeSeen(tester, find.byType(TextField), 'Asha');
       await roll(8);
       await tester.tap(find.text('Start'));
       await roll(24);

@@ -129,6 +129,10 @@ impl Node {
             } else {
                 actions.extend(self.ask_for_news(now));
             }
+            if !is_empty {
+                // A message about a photo has come, so fetch the photo now.
+                actions.extend(self.exchange(now));
+            }
         }
         actions
     }

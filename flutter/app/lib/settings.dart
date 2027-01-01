@@ -24,10 +24,14 @@ class SettingsPage extends StatelessWidget {
         color: Look.of(context).raised,
         builder: (context) => Scaffold(
           appBar: AppBar(),
-          body: NewPin(
-            isDecoy: decoy,
-            note: decoy ? 'Give this one if someone forces you. It opens an empty app.' : '',
-            onDone: (pin) => Navigator.pop(context, pin),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: NewPin(
+              isDecoy: decoy,
+              note: decoy ? 'Give this one if someone forces you. It opens an empty app.' : '',
+              onDone: (pin) => Navigator.pop(context, pin),
+            ),
           ),
         ),
       ),
@@ -93,7 +97,11 @@ class SettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Settings')),
-    body: ListenableBuilder(listenable: store, builder: (context, _) => _list(context)),
+    body: SafeArea(
+      top: false,
+      bottom: false,
+      child: ListenableBuilder(listenable: store, builder: (context, _) => _list(context)),
+    ),
   );
 
   Widget _list(BuildContext context) {
@@ -170,6 +178,8 @@ class SettingsPage extends StatelessWidget {
                 onTap: () => showModalBottomSheet<void>(
                   context: context,
                   builder: (sheet) => SafeArea(
+                    left: false,
+                    right: false,
                     minimum: const EdgeInsets.symmetric(vertical: 12),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -396,6 +406,10 @@ class _AskPinState extends State<_AskPin> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(),
-    body: PinPad(title: widget.title, note: _error, isError: _error != null, isBusy: _busy, onDone: _done),
+    body: SafeArea(
+      top: false,
+      bottom: false,
+      child: PinPad(title: widget.title, note: _error, isError: _error != null, isBusy: _busy, onDone: _done),
+    ),
   );
 }

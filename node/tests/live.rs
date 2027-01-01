@@ -123,7 +123,7 @@ fn servers() -> (String, String) {
 #[test]
 fn strangers_meet_by_name_then_chat_and_share_a_photo() {
     let (relay, names) = servers();
-    let (asha, ben) = (Phone::new("Asha", 1, &relay), Phone::new("Ben", 2, &relay));
+    let (asha, ben) = (Phone::new("Ashalata", 1, &relay), Phone::new("Benjamin", 2, &relay));
     for p in [&asha, &ben] {
         p.cmd(json!({"cmd": "name_server", "url": names}));
     }
@@ -168,7 +168,8 @@ fn strangers_meet_by_name_then_chat_and_share_a_photo() {
     for p in [&asha, &ben] {
         let s = p.0.seen.lock().unwrap();
         println!("{} requests, {} bytes", s.requests, s.wire.len());
-        for words in ["hello over", "and back", "chat.png", "a photo", "Asha", "Ben", "testben"] {
+        // Long names, because three letters turn up in random bytes by chance.
+        for words in ["hello over", "and back", "chat.png", "a photo", "Ashalata", "Benjamin", "testben"] {
             assert!(!s.wire.windows(words.len()).any(|w| w == words.as_bytes()), "{words} could be read");
         }
     }

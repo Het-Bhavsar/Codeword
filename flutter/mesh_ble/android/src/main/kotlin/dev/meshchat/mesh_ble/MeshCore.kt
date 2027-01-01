@@ -39,7 +39,10 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
         private val TOR = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 9050))
         private const val TICK_MS = 5_000L
         private const val LOG_BYTES = 512 * 1024L
-        private const val ANSWER_BYTES = 8 * 1024 * 1024
+        private const val ANSWER_BYTES = 17 * 1024 * 1024
+
+        /** The relay answers a wait only when there is news, 230 seconds at most. */
+        private const val WAIT_MILLIS = 260_000
 
         @Volatile private var instance: MeshCore? = null
 
@@ -53,7 +56,8 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     private val main = Handler(Looper.getMainLooper())
     private val radio = MeshRadio(context, handler, this)
     private val folder = File(context.noBackupFilesDir, "mesh").apply { mkdirs() }
-    private val web = Executors.newFixedThreadPool(2)
+    // One is nearly always held by the open wait for news.
+    private val web = Executors.newFixedThreadPool(5)
     private val log = File(folder, "log.txt")
     private var node: MeshNode? = null
     private var lastTick = 0L
@@ -283,10 +287,11 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
 
     private fun fetch(a: Action.Http): ByteArray? {
         val c = URL(a.url).openConnection(if (a.tor) TOR else Proxy.NO_PROXY) as HttpURLConnection
+        var keep = false
         try {
             c.requestMethod = a.method
             c.connectTimeout = 15_000
-            c.readTimeout = 30_000
+            c.readTimeout = if (a.url.endsWith("/w")) WAIT_MILLIS else 30_000
             c.instanceFollowRedirects = false
             c.useCaches = false
             // The usual one names the phone's model.
@@ -306,9 +311,11 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
                     n = it.read(part)
                 }
             }
+            // Read to its end, so the next request can use this connection.
+            keep = !a.tor && out.size() <= ANSWER_BYTES
             return if (out.size() <= ANSWER_BYTES) out.toByteArray() else null
         } finally {
-            c.disconnect()
+            if (!keep) c.disconnect()
         }
     }
 

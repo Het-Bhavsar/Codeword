@@ -252,51 +252,52 @@ class _NewGroupPageState extends State<NewGroupPage> {
     body: SafeArea(
       child: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: TextField(
-              controller: _name,
-              maxLength: 40,
-              decoration: const InputDecoration(hintText: 'Group name', counterText: ''),
-            ),
-          ),
-          AnimatedSize(
-            duration: ms(context, 300),
-            curve: Curves.easeOutCubic,
-            child: _picked.isEmpty
-                ? const SizedBox(width: double.infinity)
-                : SizedBox(
-                    height: 84,
-                    child: Center(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Row(
-                          spacing: 6,
-                          children: [
-                            for (final id in _picked)
-                              PopIn(
-                                key: ValueKey(id),
-                                scale: 0,
-                                turn: -2,
-                                curve: bouncy,
-                                child: Avatar(
-                                  widget.store.nameOf(id),
-                                  picture: widget.store.faceOf(id),
-                                  seed: id,
-                                  size: 64,
-                                  isChecked: widget.store.isChecked(id),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-          ),
           Expanded(
             child: ListView(
               children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: TextField(
+                    controller: _name,
+                    maxLength: 40,
+                    decoration: const InputDecoration(hintText: 'Group name', counterText: ''),
+                  ),
+                ),
+                AnimatedSize(
+                  duration: ms(context, 300),
+                  curve: Curves.easeOutCubic,
+                  child: _picked.isEmpty
+                      ? const SizedBox(width: double.infinity)
+                      : SizedBox(
+                          height: 84,
+                          child: Center(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              child: Row(
+                                spacing: 6,
+                                children: [
+                                  for (final id in _picked)
+                                    PopIn(
+                                      key: ValueKey(id),
+                                      scale: 0,
+                                      turn: -2,
+                                      curve: bouncy,
+                                      child: Avatar(
+                                        widget.store.nameOf(id),
+                                        picture: widget.store.faceOf(id),
+                                        seed: id,
+                                        size: 64,
+                                        isChecked: widget.store.isChecked(id),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+
                 for (final c in widget.store.people)
                   CheckboxListTile(
                     value: _picked.contains(c.id),
@@ -317,8 +318,16 @@ class _NewGroupPageState extends State<NewGroupPage> {
             padding: const EdgeInsets.all(16),
             child: ListenableBuilder(
               listenable: _name,
-              builder: (_, _) =>
-                  FilledButton(onPressed: _picked.isEmpty || _name.text.trim().isEmpty ? null : _make, child: const Text('Make group')),
+              builder: (_, _) => FilledButton(
+                onPressed: _picked.isEmpty || _name.text.trim().isEmpty ? null : _make,
+                child: Text(
+                  _picked.isEmpty
+                      ? 'Pick who is in it'
+                      : _name.text.trim().isEmpty
+                      ? 'Give it a name'
+                      : 'Make group',
+                ),
+              ),
             ),
           ),
         ],

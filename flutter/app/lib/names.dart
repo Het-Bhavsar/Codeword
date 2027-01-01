@@ -194,8 +194,8 @@ class _FindPageState extends State<FindPage> with _Asking {
                   child: Morph(
                     const Petal(6, .1),
                     color: ink,
-                    size: 150,
-                    child: Icon(_sent ? Icons.send : Icons.alternate_email, color: sun, size: 70),
+                    size: 120,
+                    child: Icon(_sent ? Icons.send : Icons.alternate_email, color: sun, size: 56),
                   ),
                 ),
               ),

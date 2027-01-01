@@ -209,7 +209,11 @@ class DevicesPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Your devices')),
-    body: ListenableBuilder(listenable: store, builder: (context, _) => _list(context)),
+    body: SafeArea(
+      top: false,
+      bottom: false,
+      child: ListenableBuilder(listenable: store, builder: (context, _) => _list(context)),
+    ),
   );
 
   Widget _list(BuildContext context) {

@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -205,46 +206,51 @@ class _ChatPageState extends State<ChatPage> {
 
   void _attach() => showModalBottomSheet<void>(
     context: context,
+    isScrollControlled: true,
     builder: (sheet) => SafeArea(
+      left: false,
+      right: false,
       minimum: const EdgeInsets.fromLTRB(16, 24, 16, 20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              for (final (icon, hue, name, job) in [
-                (Icons.photo_library_outlined, hues[0], 'Photos', () => _photos(Phone.on.pickPhotos)),
-                (Icons.photo_camera_outlined, hues[2], 'Camera', () => _photos(() async => [?await Phone.on.takePhoto()])),
-                (Icons.insert_drive_file_outlined, hues[3], 'File', _file),
-              ])
-                Press(
-                  onTap: () {
-                    Navigator.pop(sheet);
-                    job();
-                  },
-                  child: Column(
-                    spacing: 7,
-                    children: [
-                      Morph(
-                        const Petal(6, .1),
-                        color: hue,
-                        size: 74,
-                        child: Icon(icon, color: ink, size: 34),
-                      ),
-                      Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                    ],
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                for (final (icon, hue, name, job) in [
+                  (Icons.photo_library_outlined, hues[0], 'Photos', () => _photos(Phone.on.pickPhotos)),
+                  (Icons.photo_camera_outlined, hues[2], 'Camera', () => _photos(() async => [?await Phone.on.takePhoto()])),
+                  (Icons.insert_drive_file_outlined, hues[3], 'File', _file),
+                ])
+                  Press(
+                    onTap: () {
+                      Navigator.pop(sheet);
+                      job();
+                    },
+                    child: Column(
+                      spacing: 7,
+                      children: [
+                        Morph(
+                          const Petal(6, .1),
+                          color: hue,
+                          size: 74,
+                          child: Icon(icon, color: ink, size: 34),
+                        ),
+                        Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
                   ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          Text(
-            'Photos lose their place and camera details before they go. Files go as they are.',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 15, height: 1.35, color: Look.of(sheet).faint),
-          ),
-        ],
+              ],
+            ),
+            const SizedBox(height: 18),
+            Text(
+              'Photos lose their place and camera details before they go. Files go as they are.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 15, height: 1.35, color: Look.of(sheet).faint),
+            ),
+          ],
+        ),
       ),
     ),
   );
@@ -954,7 +960,7 @@ class _BubbleState extends State<_Bubble> {
       child: Align(
         alignment: side,
         child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .8),
+          constraints: BoxConstraints(maxWidth: math.min(MediaQuery.sizeOf(context).width * .8, 500)),
           child: AnimatedScale(
             scale: .84 + .16 * left,
             alignment: side,

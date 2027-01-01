@@ -86,7 +86,7 @@ class _MenuState extends State<_Menu> {
     final line = math.max(52.0, MediaQuery.textScalerOf(context).scale(17) * 1.3 + 26);
     const gap = 10.0;
     final top = safe.top + 8, bottom = page.height - safe.bottom - 12;
-    final reactions = _all ? 228.0 : 64.0;
+    final reactions = _all ? math.min(228.0, math.max(120.0, bottom - top - 2 * gap - 60 - 2 * line)) : 64.0;
     // The message gives way first, then the list scrolls.
     final room = bottom - top - reactions - 2 * gap;
     final list = math.min(r.items.length * line, room - 60);
@@ -128,18 +128,18 @@ class _MenuState extends State<_Menu> {
               ),
             ),
             Positioned(
-              left: 12,
-              right: 12,
+              left: 12 + safe.left,
+              right: 12 + safe.right,
               top: y - gap - reactions,
               height: reactions,
               child: Opacity(
                 opacity: fade,
-                child: Align(alignment: side, child: _reactions(l)),
+                child: Align(alignment: side, child: _reactions(l, reactions - 14)),
               ),
             ),
             Positioned(
-              left: 12,
-              right: 12,
+              left: 12 + safe.left,
+              right: 12 + safe.right,
               top: y + message + gap,
               height: list,
               child: Opacity(
@@ -198,7 +198,7 @@ class _MenuState extends State<_Menu> {
     );
   }
 
-  Widget _reactions(Look l) => PopIn(
+  Widget _reactions(Look l, double tall) => PopIn(
     from: const Offset(0, 24),
     scale: .3,
     align: r.isMine ? Alignment.bottomRight : Alignment.bottomLeft,
@@ -214,7 +214,7 @@ class _MenuState extends State<_Menu> {
           child: _all
               ? SizedBox(
                   width: 8 * 42,
-                  height: 214,
+                  height: tall,
                   child: GridView.count(
                     padding: EdgeInsets.zero,
                     crossAxisCount: 8,

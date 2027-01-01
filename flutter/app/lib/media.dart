@@ -308,28 +308,36 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       canPop: false,
       onPopInvokedWithResult: (did, _) => did ? null : _end(false),
       child: Scaffold(
+        // The keyboard may still be closing.
+        resizeToAvoidBottomInset: false,
         body: SafeArea(
           child: Column(
             children: [
-              const Spacer(),
-              SizedBox(
-                height: 330,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    ring(const Petal(9, .09), 270, .22, .2),
-                    ring(const Petal(7, .1, .3), 212, .45, .14),
-                    Morph(
-                      const Petal(6, .1),
-                      color: hue,
-                      size: 158,
-                      child: Icon(_paused ? Icons.pause : Icons.mic, size: 66, color: ink),
+              Expanded(
+                flex: 5,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: SizedBox.square(
+                    dimension: 330,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        ring(const Petal(9, .09), 270, .22, .2),
+                        ring(const Petal(7, .1, .3), 212, .45, .14),
+                        Morph(
+                          const Petal(6, .1),
+                          color: hue,
+                          size: 158,
+                          child: Icon(_paused ? Icons.pause : Icons.mic, size: 66, color: ink),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
               Text(
                 clockOf(_clock.elapsed),
+                textScaler: TextScaler.noScaling,
                 style: const TextStyle(fontSize: 52, fontWeight: FontWeight.w800, fontFeatures: [FontFeature.tabularFigures()]),
               ),
               const SizedBox(height: 4),
@@ -339,6 +347,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
                     : _paused
                     ? 'Paused'
                     : 'Listening. Tap the arrow to send.',
+                textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 17, color: l.faint),
               ),
               const Spacer(),
@@ -616,49 +625,57 @@ class LinkPage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Spacer(),
-              const Center(
-                child: PopIn(
-                  scale: .2,
-                  turn: -1,
-                  curve: bouncy,
-                  child: Morph(
-                    Petal(8, .12),
-                    color: Color(0xFFFF875C),
-                    size: 160,
-                    child: Icon(Icons.link_off, color: ink, size: 76),
+              Expanded(
+                child: Center(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      const Center(
+                        child: PopIn(
+                          scale: .2,
+                          turn: -1,
+                          curve: bouncy,
+                          child: Morph(
+                            Petal(8, .12),
+                            color: Color(0xFFFF875C),
+                            size: 130,
+                            child: Icon(Icons.link_off, color: ink, size: 62),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        bad ? 'This link looks dangerous' : 'Be careful with this link',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 29, height: 1.14, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '${{for (final w in warnings) plainWarning(w)}.join('. ')}.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 17, height: 1.38, color: l.faint),
+                      ),
+                      const SizedBox(height: 22),
+                      Container(
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(26)),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _address(context, front, owner),
+                            const SizedBox(height: 8),
+                            Text(
+                              'The bold part is who it belongs to. This was checked on your phone. Nobody was told.',
+                              style: TextStyle(fontSize: 15.5, height: 1.35, color: l.faint),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(height: 28),
-              Text(
-                bad ? 'This link looks dangerous' : 'Be careful with this link',
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 29, height: 1.14, fontWeight: FontWeight.w800),
-              ),
               const SizedBox(height: 12),
-              Text(
-                '${{for (final w in warnings) plainWarning(w)}.join('. ')}.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 17, height: 1.38, color: l.faint),
-              ),
-              const SizedBox(height: 22),
-              Container(
-                padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(color: l.raised, borderRadius: BorderRadius.circular(26)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _address(context, front, owner),
-                    const SizedBox(height: 8),
-                    Text(
-                      'The bold part is who it belongs to. This was checked on your phone. Nobody was told.',
-                      style: TextStyle(fontSize: 15.5, height: 1.35, color: l.faint),
-                    ),
-                  ],
-                ),
-              ),
-              const Spacer(),
               FilledButton(onPressed: () => Navigator.pop(context, false), child: const Text('Don’t open it')),
               const SizedBox(height: 4),
               TextButton(
@@ -794,41 +811,45 @@ class _SharedPageState extends State<SharedPage> {
     };
     return Scaffold(
       appBar: AppBar(title: const Text('Shared here')),
-      body: Column(
-        children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 14),
-            child: Row(
-              spacing: 8,
-              children: [
-                for (final (i, t) in const ['Photos', 'Voice', 'Files', 'Links'].indexed)
-                  Press(
-                    onTap: () {
-                      HapticFeedback.selectionClick();
-                      setState(() => _tab = i);
-                    },
-                    child: AnimatedContainer(
-                      duration: ms(context, 220),
-                      padding: const EdgeInsets.symmetric(horizontal: 17, vertical: 11),
-                      decoration: BoxDecoration(color: i == _tab ? hue : l.raised, borderRadius: BorderRadius.circular(22)),
-                      child: Text(
-                        t,
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: i == _tab ? ink : l.text),
+      body: SafeArea(
+        top: false,
+        bottom: false,
+        child: Column(
+          children: [
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 14),
+              child: Row(
+                spacing: 8,
+                children: [
+                  for (final (i, t) in const ['Photos', 'Voice', 'Files', 'Links'].indexed)
+                    Press(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _tab = i);
+                      },
+                      child: AnimatedContainer(
+                        duration: ms(context, 220),
+                        padding: const EdgeInsets.symmetric(horizontal: 17, vertical: 11),
+                        decoration: BoxDecoration(color: i == _tab ? hue : l.raised, borderRadius: BorderRadius.circular(22)),
+                        child: Text(
+                          t,
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: i == _tab ? ink : l.text),
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
-          Expanded(
-            child: isEmpty
-                ? Center(
-                    child: Text('Nothing here yet', style: TextStyle(fontSize: 17, color: l.faint)),
-                  )
-                : body,
-          ),
-        ],
+            Expanded(
+              child: isEmpty
+                  ? Center(
+                      child: Text('Nothing here yet', style: TextStyle(fontSize: 17, color: l.faint)),
+                    )
+                  : body,
+            ),
+          ],
+        ),
       ),
     );
   }

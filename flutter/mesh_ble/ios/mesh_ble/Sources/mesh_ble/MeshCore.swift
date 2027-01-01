@@ -13,7 +13,9 @@ public final class MeshCore: NSObject, MeshRadioListener {
 
   private static let tickSeconds: TimeInterval = 5
   private static let logBytes = 512 * 1024
-  private static let answerBytes = 8 * 1024 * 1024
+  private static let answerBytes = 17 * 1024 * 1024
+  /// The relay answers a wait only when there is news, 230 seconds at most.
+  private static let waitSeconds: TimeInterval = 260
 
   private let queue = DispatchQueue(label: "mesh")
   private let folder: URL
@@ -233,6 +235,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
       ask = URLRequest(url: u)
       ask?.httpMethod = method
       if method != "GET" { ask?.httpBody = body }
+      if url.hasSuffix("/w") { ask?.timeoutInterval = Self.waitSeconds }
     }
     let finish = { [weak self] (answer: Data?) in
       guard let self = self else { return }

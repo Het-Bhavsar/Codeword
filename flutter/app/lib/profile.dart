@@ -81,6 +81,8 @@ class _ProfileEditorState extends State<ProfileEditor> {
         },
       );
       return SafeArea(
+        left: false,
+        right: false,
         minimum: const EdgeInsets.symmetric(vertical: 12),
         child: Column(
           mainAxisSize: MainAxisSize.min,

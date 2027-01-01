@@ -395,7 +395,7 @@ class GrowRoute<T> extends PageRoute<T> {
             start: 0,
             top: 0,
             bottom: 0,
-            width: math.max(20, MediaQuery.paddingOf(context).left + 20),
+            width: math.min(64, MediaQuery.paddingOf(context).left + 20),
             child: ExcludeSemantics(
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
