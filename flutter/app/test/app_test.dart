@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchat/route.dart';
 import 'package:meshchat/chat.dart';
 import 'package:meshchat/main.dart';
 import 'package:meshchat/store.dart';
@@ -94,6 +95,25 @@ void main() {
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('the first picture compares the two ways, and plays again when touched', (tester) async {
+    FakePhone(tester).isSetUp = false;
+    final store = ChatStore();
+    await tester.pumpWidget(MeshApp(store));
+    await store.begin();
+    await tester.pump();
+    double seen(String s) =>
+        tester.widget<AnimatedOpacity>(find.ancestor(of: find.textContaining(s), matching: find.byType(AnimatedOpacity)).first).opacity;
+    expect((seen('their server'), seen('a relay')), (1, 0));
+    await tester.pumpAndSettle();
+    expect((seen('their server'), seen('a relay')), (0, 1));
+    await tester.tap(find.byType(RouteStory));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect((seen('their server'), seen('a relay')), (1, 0));
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
+  });
 
   testWidgets('first start: name, PIN, Face ID and recovery key', (tester) async {
     final (p, s) = await launch(

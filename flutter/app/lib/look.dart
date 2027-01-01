@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'motion.dart';
 
-const appName = 'Mesh';
+const appName = 'Airmate';
 
 const ink = Color(0xFF15211C);
 

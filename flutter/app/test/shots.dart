@@ -239,6 +239,31 @@ void main() {
     }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   }
 
+  // Frames of the first screen's picture, 30 a second into `test/shots/story`.
+  testWidgets(
+    'story',
+    (tester) async {
+      await tester.runAsync(fonts);
+      tester.view
+        ..physicalSize = const Size(780, 1688)
+        ..devicePixelRatio = 2
+        ..padding = const FakeViewPadding(top: 94, bottom: 68);
+      FakePhone(tester).isSetUp = false;
+      final store = ChatStore();
+      await tester.pumpWidget(MeshApp(store));
+      await store.begin();
+      for (var n = 0; n < 350; n++) {
+        await tester.pump(const Duration(microseconds: 33333));
+        await expectLater(find.byType(MeshApp), matchesGoldenFile('shots/story/${'$n'.padLeft(4, '0')}.png'));
+      }
+      await tester.pumpWidget(const SizedBox());
+      store.dispose();
+      tester.view.reset();
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+    skip: !const bool.fromEnvironment('clip'),
+  );
+
   // Frames of the motion, for a video: 30 a second into `test/shots/clip`.
   testWidgets(
     'clip',

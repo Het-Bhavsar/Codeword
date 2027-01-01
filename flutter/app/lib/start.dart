@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'look.dart';
 import 'motion.dart';
+import 'route.dart';
 import 'setup.dart';
 import 'store.dart';
 
@@ -71,24 +72,24 @@ class _WelcomePageState extends State<WelcomePage> {
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(28),
+            padding: const EdgeInsets.fromLTRB(28, 12, 28, 20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Center(child: Cluster(size: 210)),
-                const SizedBox(height: 28),
+                const RouteStory(),
+                const SizedBox(height: 26),
                 Text(
                   'Private chats, with or without internet',
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 32, height: 1.12, fontWeight: FontWeight.w800),
+                  style: const TextStyle(fontSize: 29, height: 1.12, fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'No phone number, no email, no AI. Only you and the people you write to can read your chats.',
+                  'No phone number, no email, no AI.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Look.of(context).faint, fontSize: 17.5, height: 1.4),
                 ),
-                const SizedBox(height: 32),
+                const SizedBox(height: 20),
                 TextField(
                   controller: _name,
                   maxLength: 40,

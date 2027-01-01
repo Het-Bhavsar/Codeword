@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compiles the Android code and runs its Rust bridge, without an Android SDK.
-#   check.sh <kotlinc> <android.jar> <flutter_embedding.jar>
+#   check.sh <kotlinc> <android.jar> <flutter_embedding.jar>[:<annotation-jvm.jar>]
 # First: cargo build --release -p mesh-node
 set -e
 cd "$(dirname "$0")"
