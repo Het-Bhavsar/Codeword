@@ -28,6 +28,7 @@ struct Phone {
     files: BTreeMap<u64, Vec<u8>>,
     online: bool,
     events: Vec<Value>,
+    backup: Vec<u8>,
 }
 
 struct Air {
@@ -51,7 +52,7 @@ impl Air {
             .enumerate()
             .map(|(i, n)| {
                 let key = [i as u8 + 1; 32];
-                Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![] }
+                Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![], backup: vec![] }
             })
             .collect();
         Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![] }
@@ -98,6 +99,7 @@ impl Air {
             match a {
                 Action::Save(d) => self.phones[i].disk[0] = d,
                 Action::SaveVault(d) => self.phones[i].disk[1] = d,
+                Action::SaveRecovery(d) => self.phones[i].backup = d,
                 Action::SaveBulk(d) => self.phones[i].disk[2] = d,
                 Action::SaveFile { file, sealed } => drop(self.phones[i].files.insert(file, sealed)),
                 Action::Wipe => {
@@ -303,9 +305,9 @@ fn a_locked_phone_still_receives_and_opens_it_after_the_pin() {
     let mut air = Air::new(&["Asha", "Ben"]);
     let ben = air.befriend(0, 1);
     assert_eq!(air.cmd(1, json!({"cmd": "lock"}))["error"], "NoPin");
-    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "12"}))["error"], "PinTooShort");
+    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "12"}))["error"], "BadPin");
     air.cmd(1, json!({"cmd": "save_chats", "chats": "old chats"}));
-    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "246810"}));
     air.cmd(1, json!({"cmd": "lock"}));
     // Killed and restarted by the system, with nobody there to type the PIN.
     air.restart(1);
@@ -321,8 +323,8 @@ fn a_locked_phone_still_receives_and_opens_it_after_the_pin() {
     }
 
     air.restart(1);
-    assert_eq!(air.cmd(1, json!({"cmd": "unlock", "pin": "0000"}))["error"], "WrongPin");
-    assert!(air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}))["ok"].is_object());
+    assert_eq!(air.cmd(1, json!({"cmd": "unlock", "pin": "000000"}))["error"], "WrongPin");
+    assert!(air.cmd(1, json!({"cmd": "unlock", "pin": "246810"}))["ok"].is_object());
     let pending = air.cmd(1, json!({"cmd": "pending"}));
     assert!(pending["ok"].as_array().unwrap().iter().any(|e| e["text"] == "secret plan"));
     assert_eq!(air.cmd(1, json!({"cmd": "load_chats"}))["ok"]["chats"], "old chats");
@@ -331,15 +333,24 @@ fn a_locked_phone_still_receives_and_opens_it_after_the_pin() {
 #[test]
 fn guessing_pins_gets_slower_even_across_restarts() {
     let mut air = Air::new(&["Asha"]);
-    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    for bad in ["24681", "2468101", "24681a", ""] {
+        assert_eq!(air.cmd(0, json!({"cmd": "set_pin", "pin": bad}))["error"], "BadPin");
+    }
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "246810"}));
+    assert!(air.cmd(0, json!({"cmd": "check_pin", "pin": "246810"}))["ok"].is_object());
+    // Two of the free tries go while unlocked, and count all the same.
+    for _ in 0..2 {
+        assert_eq!(air.cmd(0, json!({"cmd": "check_pin", "pin": "111111"}))["error"], "WrongPin");
+    }
     air.cmd(0, json!({"cmd": "lock"}));
-    for _ in 0..5 {
-        assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "1111"}))["error"], "WrongPin");
+    for _ in 0..3 {
+        assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "111111"}))["error"], "WrongPin");
     }
     air.restart(0);
-    assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}))["error"], "Wait");
+    assert_eq!(air.cmd(0, json!({"cmd": "unlock", "pin": "246810"}))["error"], "Wait");
+    assert!((28..=30).contains(&air.cmd(0, json!({"cmd": "status"}))["ok"]["wait_secs"].as_u64().unwrap()));
     air.now += 30;
-    assert!(air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}))["ok"].is_object());
+    assert!(air.cmd(0, json!({"cmd": "unlock", "pin": "246810"}))["ok"].is_object());
 }
 
 #[test]
@@ -347,11 +358,11 @@ fn the_decoy_shows_nothing_and_cannot_harm_the_real_chats() {
     let mut air = Air::new(&["Asha", "Ben"]);
     let ben = air.befriend(0, 1);
     air.cmd(1, json!({"cmd": "save_chats", "chats": "real"}));
-    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
-    assert_eq!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "2468"}))["error"], "SamePin");
-    air.cmd(1, json!({"cmd": "set_decoy", "pin": "1357"}));
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "246810"}));
+    assert_eq!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "246810"}))["error"], "SamePin");
+    air.cmd(1, json!({"cmd": "set_decoy", "pin": "135790"}));
     air.cmd(1, json!({"cmd": "lock"}));
-    air.cmd(1, json!({"cmd": "unlock", "pin": "1357"}));
+    air.cmd(1, json!({"cmd": "unlock", "pin": "135790"}));
 
     air.dial(0, 1, 182);
     air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "for real eyes"}));
@@ -364,16 +375,16 @@ fn the_decoy_shows_nothing_and_cannot_harm_the_real_chats() {
     assert!(air.cmd(1, json!({"cmd": "invite"}))["ok"]["card"].is_string());
     // Things the person forcing the unlock might try.
     air.cmd(1, json!({"cmd": "save_chats", "chats": "fake"}));
-    assert!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "9999"}))["ok"].is_object());
+    assert!(air.cmd(1, json!({"cmd": "set_decoy", "pin": "999999"}))["ok"].is_object());
     // Guessing the real PIN here must look like any other change.
-    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}))["ok"].is_object());
-    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "7777"}))["error"], "Wait");
+    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "246810"}))["ok"].is_object());
+    assert_eq!(air.cmd(1, json!({"cmd": "set_pin", "pin": "777777"}))["error"], "Wait");
     air.wait(60);
-    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "7777"}))["ok"].is_object());
+    assert!(air.cmd(1, json!({"cmd": "set_pin", "pin": "777777"}))["ok"].is_object());
 
     air.cmd(1, json!({"cmd": "lock"}));
     air.restart(1);
-    air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "unlock", "pin": "246810"}));
     assert_eq!(air.cmd(1, json!({"cmd": "load_chats"}))["ok"]["chats"], "real");
     assert!(air.cmd(1, json!({"cmd": "pending"})).to_string().contains("for real eyes"));
 }
@@ -383,18 +394,18 @@ fn a_crash_while_setting_the_pin_loses_nothing() {
     let mut air = Air::new(&["Asha"]);
     air.cmd(0, json!({"cmd": "save_chats", "chats": "kept"}));
     let before = air.phones[0].disk[0].clone();
-    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "246810"}));
     // The vault reached the disk and the state did not.
     air.phones[0].disk[0] = before;
     air.restart(0);
-    air.cmd(0, json!({"cmd": "unlock", "pin": "2468"}));
+    air.cmd(0, json!({"cmd": "unlock", "pin": "246810"}));
     assert_eq!(air.cmd(0, json!({"cmd": "load_chats"}))["ok"]["chats"], "kept");
 }
 
 #[test]
 fn wipe_works_while_locked_and_leaves_nothing() {
     let mut air = Air::new(&["Asha"]);
-    air.cmd(0, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "246810"}));
     air.cmd(0, json!({"cmd": "lock"}));
     assert!(air.cmd(0, json!({"cmd": "wipe"}))["ok"].is_object());
     assert!(air.phones[0].disk.iter().all(Vec::is_empty));
@@ -448,7 +459,7 @@ fn a_photo_crosses_the_relay_survives_a_restart_and_stays_sealed_while_locked() 
     let a = air.phones[0].node.command_with(&send, &photo, air.now);
     assert_eq!(air.run(0, a).unwrap()["error"], "NoRelay");
     air.start_relay();
-    air.cmd(1, json!({"cmd": "set_pin", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "set_pin", "pin": "246810"}));
     air.cmd(1, json!({"cmd": "lock"}));
     let a = air.phones[0].node.command_with(&send, &photo, air.now);
     let sent = air.run(0, a).unwrap();
@@ -458,7 +469,7 @@ fn a_photo_crosses_the_relay_survives_a_restart_and_stays_sealed_while_locked() 
 
     let (no, sealed) = air.phones[1].files.iter().next().map(|(n, s)| (*n, s.clone())).expect("file arrived");
     assert!(!has(&sealed, "visible-marker") && air.phones[1].node.open_file(&sealed).is_none());
-    air.cmd(1, json!({"cmd": "unlock", "pin": "2468"}));
+    air.cmd(1, json!({"cmd": "unlock", "pin": "246810"}));
     assert_eq!(air.phones[1].node.open_file(&sealed).unwrap(), photo);
     let pending = air.cmd(1, json!({"cmd": "pending"}));
     let find = |t: &str| pending["ok"].as_array().unwrap().iter().find(|e| e["type"] == t).unwrap().clone();
@@ -524,4 +535,141 @@ fn the_sender_keeps_a_copy_of_a_sent_file() {
     let sealed = air.phones[0].files[&number].clone();
     air.restart(0);
     assert_eq!(air.phones[0].node.open_file(&sealed).unwrap(), b"picture");
+}
+
+impl Air {
+    fn new_recovery(&mut self, i: usize) -> String {
+        let words = self.cmd(i, json!({"cmd": "new_recovery"}))["ok"]["words"].as_str().unwrap().to_string();
+        assert_eq!(words.split(' ').count(), 24);
+        assert!(self.cmd(i, json!({"cmd": "keep_recovery", "words": words}))["ok"].is_object());
+        words
+    }
+
+    /// The phone is gone. Only the words and the backup file are left.
+    fn recover(&mut self, i: usize, words: &str, backup: &[u8]) -> bool {
+        for (_, link) in self.wires.keys().filter(|w| w.0 == i).copied().collect::<Vec<_>>() {
+            self.cut(i, link);
+        }
+        let Some(node) = Node::recover(words, backup, [99; 32], self.now) else { return false };
+        self.phones[i].node = node;
+        self.phones[i].key = [99; 32];
+        self.phones[i].events.clear();
+        true
+    }
+
+    fn has_event(&self, i: usize, kind: &str) -> bool {
+        self.phones[i].events.iter().any(|e| e["type"] == kind)
+    }
+}
+
+#[test]
+fn a_lost_phone_comes_back_with_its_contacts_and_groups_and_the_old_one_is_cut_off() {
+    let mut air = Air::new(&["Asha", "Ben", "Thief"]);
+    let ben = air.befriend(0, 1);
+    let words = air.new_recovery(0);
+    air.dial(0, 1, 182);
+    air.wait(60);
+    air.cmd(0, json!({"cmd": "create_group", "name": "Trip", "members": [ben]}));
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "from before"}));
+    air.wait(60);
+    let safety = air.cmd(1, json!({"cmd": "contacts"}))["ok"][0].clone();
+    assert_eq!((&safety["quantum"], &safety["recoverable"]), (&json!(true), &json!(true)));
+
+    let (old_disk, old_key) = (air.phones[0].disk.clone(), air.phones[0].key);
+    let backup = air.phones[0].backup.clone();
+    assert!(!has(&backup, "Ben") && backup.len() % (32 * 1024) < 64, "says nothing about what is inside");
+    let other = air.new_recovery(1);
+    assert!(!air.recover(0, &other, &backup), "someone else's key");
+    // As people write it down: numbered, in capitals, cut to four letters.
+    let typed: String =
+        words.split(' ').enumerate().map(|(n, w)| format!("{}. {}\n", n + 1, &w.to_uppercase()[..w.len().min(4)])).collect();
+    assert!(air.recover(0, &typed, &backup));
+
+    // Sent before Ben hears about the new phone, so the app must say it failed.
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "lost on the way"}));
+    air.phones[1].events.clear();
+    air.dial(0, 1, 182);
+    air.wait(60);
+    assert!(air.has_event(1, "restored") && air.has_event(1, "expired"));
+    assert!(!air.texts(0).iter().any(|t| t == "from before"), "messages are not in the backup");
+    assert_eq!(air.cmd(0, json!({"cmd": "groups"}))["ok"][0]["name"], "Trip");
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "new phone"}));
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "welcome back"}));
+    air.wait(60);
+    assert!(air.texts(1).contains(&"new phone".into()) && air.texts(0).contains(&"welcome back".into()));
+    let now = air.cmd(1, json!({"cmd": "contacts"}))["ok"][0].clone();
+    assert_eq!(now, safety, "same person, same safety number, quantum-proof and recoverable again");
+
+    // The old phone turns up in someone else's hands.
+    air.phones[2].node = Node::restore(&old_disk[0], &old_disk[1], &old_disk[2], old_key, air.now).unwrap();
+    air.dial(2, 1, 182);
+    air.cmd(2, json!({"cmd": "send", "contact": ben, "text": "send me money"}));
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "only for the new phone"}));
+    air.wait(120);
+    assert!(!air.texts(1).contains(&"send me money".into()));
+    assert!(!air.texts(2).contains(&"only for the new phone".into()));
+
+    // The used key still opens the old file, but its way back in is spent.
+    air.cmd(1, json!({"cmd": "ack", "up_to": 9999}));
+    air.phones[1].events.clear();
+    assert!(air.recover(2, &words, &backup));
+    air.dial(2, 1, 182);
+    air.cmd(2, json!({"cmd": "send", "contact": ben, "text": "me again"}));
+    air.wait(120);
+    assert!(!air.has_event(1, "restored") && air.texts(1).is_empty());
+}
+
+#[test]
+fn recovery_works_twice_and_when_both_people_lose_their_phones() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    air.befriend(0, 1);
+    let (a, b) = (air.new_recovery(0), air.new_recovery(1));
+    air.dial(0, 1, 182);
+    air.wait(60);
+    let (fa, fb) = (air.phones[0].backup.clone(), air.phones[1].backup.clone());
+    assert!(air.recover(0, &a, &fa) && air.recover(1, &b, &fb));
+    let chat = |air: &mut Air, hello: &str| {
+        air.wait(60);
+        air.cmd(0, json!({"cmd": "send", "contact": 1, "text": hello}));
+        air.cmd(1, json!({"cmd": "send", "contact": 1, "text": hello}));
+        air.wait(60);
+        assert!(air.texts(0).contains(&hello.into()) && air.texts(1).contains(&hello.into()), "{hello}");
+    };
+    air.dial(0, 1, 182);
+    chat(&mut air, "both new");
+    let a = air.new_recovery(0);
+    let file = air.phones[0].backup.clone();
+    assert!(air.recover(0, &a, &file));
+    air.dial(0, 1, 182);
+    chat(&mut air, "and again");
+}
+
+#[test]
+fn a_contact_who_never_connected_must_be_added_again_after_recovery() {
+    let mut air = Air::new(&["Asha", "Ben"]);
+    air.befriend(0, 1);
+    let words = air.new_recovery(0);
+    let file = air.phones[0].backup.clone();
+    assert!(air.recover(0, &words, &file));
+    let pending = air.cmd(0, json!({"cmd": "pending"}));
+    assert_eq!((&pending["ok"][0]["type"], &pending["ok"][0]["name"]), (&json!("lost_contact"), &json!("Ben")));
+    assert_eq!(air.cmd(0, json!({"cmd": "contacts"}))["ok"], json!([]));
+}
+
+#[test]
+fn recovery_words_must_be_confirmed_and_hide_from_the_decoy() {
+    let mut air = Air::new(&["Asha"]);
+    let first = air.new_recovery(0);
+    let file = air.phones[0].backup.clone();
+    air.cmd(0, json!({"cmd": "new_recovery"}));
+    assert_eq!(air.cmd(0, json!({"cmd": "keep_recovery", "words": first}))["error"], "WrongWords");
+    assert_eq!(air.phones[0].backup, file, "the old key works until the new one is confirmed");
+    air.cmd(0, json!({"cmd": "set_pin", "pin": "246810"}));
+    air.cmd(0, json!({"cmd": "set_decoy", "pin": "135790"}));
+    air.cmd(0, json!({"cmd": "lock"}));
+    assert_eq!(air.cmd(0, json!({"cmd": "new_recovery"}))["error"], "Locked");
+    air.cmd(0, json!({"cmd": "unlock", "pin": "135790"}));
+    assert_eq!(air.cmd(0, json!({"cmd": "status"}))["ok"]["has_recovery"], true);
+    air.new_recovery(0);
+    assert_eq!(air.phones[0].backup, file, "the decoy must not replace the real backup");
 }

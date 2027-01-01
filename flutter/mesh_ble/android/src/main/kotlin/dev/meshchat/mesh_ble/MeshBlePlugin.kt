@@ -79,6 +79,34 @@ class MeshBlePlugin :
                 core.deleteFile((call.arguments as Number).toLong())
                 result.success(null)
             }
+            "biometrics" -> result.success(
+                if (Biometric.available(context)) listOf("", core.biometricFile.exists()) else null
+            )
+            "saveBiometric", "biometricPin" -> {
+                val screen = activity?.activity
+                val a = call.arguments as List<*>
+                if (Build.VERSION.SDK_INT < 30 || screen == null || !Biometric.available(context)) {
+                    return result.error("Unavailable", null, null)
+                }
+                val b = Biometric(screen, core.biometricFile)
+                // Android can report both an error and the button that caused it.
+                var answered = false
+                val answer = { value: String?, problem: String? ->
+                    if (!answered) {
+                        answered = true
+                        if (problem == null) result.success(value) else result.error(problem, null, null)
+                    }
+                }
+                if (call.method == "saveBiometric") {
+                    b.save(a[2] as String, a[0] as String, a[1] as String) { answer(null, it) }
+                } else {
+                    b.read(a[0] as String, a[1] as String, answer)
+                }
+            }
+            "clearBiometric" -> {
+                Biometric.clear(core.biometricFile)
+                result.success(null)
+            }
             "log" -> core.readLog { result.success(it) }
             else -> result.notImplemented()
         }

@@ -68,6 +68,7 @@ class MeshStatus {
     required this.relay,
     required this.isOnline,
     required this.nearby,
+    this.wait = Duration.zero,
   });
 
   final int links;
@@ -81,6 +82,18 @@ class MeshStatus {
 
   /// Contacts connected over Bluetooth right now.
   final List<int> nearby;
+
+  /// Until another PIN can be tried, after too many wrong ones.
+  final Duration wait;
+}
+
+/// Opening with a face or finger instead of typing the PIN.
+class MeshBiometrics {
+  const MeshBiometrics(this.name, {required this.isOn});
+
+  /// What the phone calls it, such as Face ID.
+  final String name;
+  final bool isOn;
 }
 
 sealed class MeshEvent {
@@ -434,6 +447,29 @@ class MeshBle {
     await _command({'cmd': 'unlock', 'pin': pin});
     _unlocked.add(null);
   }
+
+  /// Whether this is the PIN in use. Throws `WrongPin` or `Wait`, as [unlock] does.
+  Future<void> checkPin(String pin) => _command({'cmd': 'check_pin', 'pin': pin});
+
+  /// Null if the phone has no strong face or fingerprint check set up.
+  Future<MeshBiometrics?> biometrics() async {
+    final r = await _invoke<List<Object?>>('biometrics');
+    if (r == null) return null;
+    final name = r[0]! as String;
+    return MeshBiometrics(name.isEmpty ? 'Face or fingerprint' : name, isOn: r[1]! as bool);
+  }
+
+  /// Asks for a face or finger, and from then on gives it this PIN. Call
+  /// [checkPin] first. Throws `Cancelled`, `TooMany` or `Failed`.
+  Future<void> saveBiometric(String pin, {required String title, required String cancel}) =>
+      _invoke<void>('saveBiometric', [title, cancel, pin]);
+
+  /// The PIN, for [unlock]. Throws as [saveBiometric], or `Changed` if a face
+  /// or finger was added to the phone, which turns this off.
+  Future<String> biometricPin({required String title, required String cancel}) async =>
+      (await _invoke<String>('biometricPin', [title, cancel]))!;
+
+  Future<void> clearBiometric() => _invoke<void>('clearBiometric');
 
   /// The app's own chat history, kept behind the PIN. At most about 4 MB.
   Future<String> loadChats() async => (await _command({'cmd': 'load_chats'}))['chats'] as String;

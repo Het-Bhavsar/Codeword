@@ -131,6 +131,8 @@ public final class MeshCore: NSObject, MeshRadioListener {
       // This one may be missing. It holds other people's messages.
       saved = [state, vault, (try? Data(contentsOf: stored("bulk"))) ?? Data()]
     }
+    // The Keychain outlives a deleted app, and the old PIN is no use here.
+    if !isSetUp { Biometric.clear() }
     guard let key = storageKey() else { return "KeyUnavailable" }
     // Never replace a file that cannot be read: it holds the only keys.
     node = Node(key: key, files: saved, name: name) { UInt64(Date().timeIntervalSince1970) }
@@ -186,6 +188,7 @@ public final class MeshCore: NSObject, MeshRadioListener {
   /// cannot be read.
   private func wipe() {
     SecItemDelete(Self.keyItem as CFDictionary)
+    Biometric.clear()
     let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
     for f in files ?? [] { try? FileManager.default.removeItem(at: f) }
     waiting.removeAll { if case .reply = $0 { return false } else { return true } }

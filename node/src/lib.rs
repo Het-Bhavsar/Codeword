@@ -13,7 +13,8 @@ mod commands;
 mod ffi;
 mod net;
 pub mod pipe;
-pub mod seal;
+pub mod recovery;
+mod seal;
 
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
 use mesh_core::{Body, Engine, Event, Net, Reach, attachment::Attachment, crypto::Key, vault::Vault};
@@ -39,6 +40,8 @@ pub enum Action {
     Save(Vec<u8>),
     SaveVault(Vec<u8>),
     SaveBulk(Vec<u8>),
+    /// The encrypted backup. Unlike the others, this may leave the phone.
+    SaveRecovery(Vec<u8>),
     /// Keep a received file, sealed. Give it back to `open_file` to read it.
     SaveFile { file: u64, sealed: Vec<u8> },
     Write { link: u64, chunk: Vec<u8> },
@@ -64,7 +67,7 @@ struct Line {
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     engine: Vec<u8>,
-    inbox_public: Key,
+    inbox_public: Vec<u8>,
     /// Each event sealed, so they stay closed until the PIN is entered.
     inbox: Vec<(u64, Vec<u8>)>,
     next_event: u64,
@@ -73,6 +76,8 @@ struct State {
     try_again_at: u64,
     pin_changed_at: u64,
     relay: Option<String>,
+    /// Opens the backup. Made from the 24 words, which are not kept.
+    recovery: Option<Key>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -109,6 +114,9 @@ pub struct Node {
     saved_revision: u64,
     saved_at: u64,
     saved_bulk: Vec<Vec<u8>>,
+    saved_backup: Key,
+    /// Shown, but not yet confirmed as written down.
+    new_recovery: Option<Key>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -137,12 +145,32 @@ fn file_id(a: &Attachment) -> String {
 
 impl Node {
     pub fn create(name: &str, key: Key) -> Self {
+        Self::fresh(Engine::new(name), key)
+    }
+
+    /// A new phone with an old account. Each contact is told, and the old
+    /// phone is cut off as they hear. Make a new recovery key straight after:
+    /// this one can open only what the contacts have not yet heard about.
+    pub fn recover(words: &str, file: &[u8], key: Key, now: u64) -> Option<Self> {
+        let backup = recovery::open(&recovery::read_words(words)?, file)?;
+        let (engine, lost) = Engine::from_backup(&backup, now).ok()?;
+        let mut n = Self::fresh(engine, key);
+        for name in lost {
+            let id = n.state.next_event;
+            n.state.next_event += 1;
+            let v = json!({"id": id, "type": "lost_contact", "name": name});
+            n.state.inbox.extend(seal::seal(&n.state.inbox_public, v.to_string().as_bytes()).map(|s| (id, s)));
+        }
+        Some(n)
+    }
+
+    fn fresh(engine: Engine, key: Key) -> Self {
         let inbox = seal::new_secret();
         let opened = Opened { inbox, decoy: false, chats: String::new() };
         let plain = postcard::to_stdvec(&opened).expect("serializable");
         let vault = Vault::create(&key, "", &plain).expect("small");
         let state = State { inbox_public: seal::public(&inbox), next_event: 1, ..State::default() };
-        let mut n = Self::with(Engine::new(name), key, state, vault);
+        let mut n = Self::with(engine, key, state, vault);
         n.unlocked = Some((String::new(), opened));
         n.vault_changed = true;
         n
@@ -188,6 +216,8 @@ impl Node {
             saved_revision: u64::MAX,
             saved_at: 0,
             saved_bulk: vec![],
+            saved_backup: Key::default(),
+            new_recovery: None,
         }
     }
 
@@ -209,6 +239,13 @@ impl Node {
         self.state.engine = self.engine.export(&self.key);
         out.push(Action::Save(lock(&self.key, &self.state)));
         self.state.engine.clear();
+        if let Some(k) = &self.state.recovery {
+            let mark = self.engine.backup_mark();
+            if mark != self.saved_backup {
+                self.saved_backup = mark;
+                out.push(Action::SaveRecovery(recovery::seal(k, &self.engine.backup())));
+            }
+        }
         self.saved_revision = self.engine.revision();
         self.saved_at = now;
         out
@@ -352,7 +389,7 @@ impl Node {
             if keep {
                 self.state.next_event += 1;
                 must_save = true;
-                let to = self.state.inbox_public;
+                let to = self.state.inbox_public.clone();
                 if let Some(sealed) = file.and_then(|d| seal::seal(&to, &d)) {
                     v["stored"] = json!(id);
                     files.push(Action::SaveFile { file: id, sealed });
@@ -432,6 +469,7 @@ impl Node {
             Event::Delivered { contact, id } => json!({"type": "delivered", "contact": contact, "msg": hex(&id)}),
             Event::Expired { contact, id } => json!({"type": "expired", "contact": contact, "msg": hex(&id)}),
             Event::Nearby { contact } => json!({"type": "nearby", "contact": contact, "name": self.name_of(contact)}),
+            Event::Restored { contact } => json!({"type": "restored", "contact": contact, "name": self.name_of(contact)}),
             Event::Unreadable { contact } => json!({"type": "unreadable", "contact": contact}),
             Event::GroupChanged { group } => json!({"type": "group", "group": hex(&group)}),
             Event::FileReady { file, data, warnings } => {

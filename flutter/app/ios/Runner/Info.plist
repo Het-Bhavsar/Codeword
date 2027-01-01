@@ -66,6 +66,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Opens the app with your face instead of your PIN, if you turn it on.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Finds nearby phones to send messages without internet.</string>
 	<key>UIBackgroundModes</key>

@@ -71,6 +71,13 @@ impl PairKeys {
         Some(if me < them { Self { send: low, recv: high } } else { Self { send: high, recv: low } })
     }
 
+    /// For a chat restored from a backup. The spare's secret already crossed a
+    /// post-quantum channel, and the next key change adds a fresh one.
+    pub fn from_spare(secret: &Key, restored: bool) -> Self {
+        let (a, b) = (mac(secret, &[b"spare from restored"]), mac(secret, &[b"spare to restored"]));
+        if restored { Self { send: a, recv: b } } else { Self { send: b, recv: a } }
+    }
+
     /// Next keys = HKDF(these keys, ML-KEM secret). Both inputs matter, so the
     /// result is never weaker than the keys it replaces.
     fn next(&self, secret: &Key, ek: &[u8], ct: &[u8], low_sends: bool) -> Self {
@@ -110,24 +117,31 @@ pub fn pq_name(ek: &[u8]) -> [u8; 16] {
     Sha512::digest(ek)[..16].try_into().unwrap()
 }
 
-/// The answering side. Returns the ciphertext to send and the next keys.
-pub fn pq_answer(now: &PairKeys, ek: &[u8]) -> Option<(Vec<u8>, PairKeys)> {
+/// Makes a secret that only the holder of the seed behind `ek` can get back.
+pub fn pq_lock(ek: &[u8]) -> Option<(Vec<u8>, Key)> {
     let key = mlkem1024::MlKem1024PublicKey::try_from(ek).ok()?;
     if !mlkem1024::validate_public_key(&key) {
         return None;
     }
     let (ct, secret) = mlkem1024::encapsulate(&key, random());
-    let ct = ct.as_slice().to_vec();
+    Some((ct.as_slice().to_vec(), secret))
+}
+
+pub fn pq_unlock(seed: &PqSeed, ct: &[u8]) -> Option<Key> {
+    let sealed = mlkem1024::MlKem1024Ciphertext::try_from(ct).ok()?;
+    Some(mlkem1024::decapsulate(mlkem1024::generate_key_pair(*seed).private_key(), &sealed))
+}
+
+/// The answering side. Returns the ciphertext to send and the next keys.
+pub fn pq_answer(now: &PairKeys, ek: &[u8]) -> Option<(Vec<u8>, PairKeys)> {
+    let (ct, secret) = pq_lock(ek)?;
     let keys = now.next(&secret, ek, &ct, false);
     Some((ct, keys))
 }
 
 /// The offering side.
 pub fn pq_finish(now: &PairKeys, seed: &PqSeed, ct: &[u8]) -> Option<PairKeys> {
-    let pair = mlkem1024::generate_key_pair(*seed);
-    let sealed = mlkem1024::MlKem1024Ciphertext::try_from(ct).ok()?;
-    let secret = mlkem1024::decapsulate(pair.private_key(), &sealed);
-    Some(now.next(&secret, pair.pk(), ct, true))
+    Some(now.next(&pq_unlock(seed, ct)?, &pq_public(seed), ct, true))
 }
 
 /// Lets the recipient spot its own packet. It depends on the random packet id,

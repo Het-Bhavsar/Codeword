@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)
 src=$root/flutter/mesh_ble/ios/mesh_ble/Sources/mesh_ble
 out=$(mktemp -d)
-for m in CoreBluetooth Network Security UserNotifications Flutter UIKit; do
+for m in CoreBluetooth Network Security LocalAuthentication UserNotifications Flutter UIKit; do
   swiftc -emit-module -parse-as-library -module-name $m $m.swift -o "$out/$m.swiftmodule"
 done
 swiftc -typecheck -swift-version 5 -I "$out" -I "$root/node/include" "$src"/*.swift

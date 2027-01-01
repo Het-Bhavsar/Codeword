@@ -1757,6 +1757,7 @@ dependencies = [
 name = "mesh-node"
 version = "0.1.0"
 dependencies = [
+ "bip39",
  "chacha20poly1305 0.10.1",
  "jni",
  "mesh-core",

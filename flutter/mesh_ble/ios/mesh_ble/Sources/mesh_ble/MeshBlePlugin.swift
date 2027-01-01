@@ -50,6 +50,24 @@ public class MeshBlePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     case "deleteFile":
       core.deleteFile((call.arguments as? NSNumber)?.int64Value ?? 0)
       result(nil)
+    case "biometrics": result(Biometric.state())
+    case "saveBiometric", "biometricPin":
+      let a = call.arguments as? [String] ?? []
+      let answer = { (pin: String?, problem: String?) in
+        DispatchQueue.main.async {
+          result(problem.map { FlutterError(code: $0, message: nil, details: nil) } ?? pin)
+        }
+      }
+      if call.method == "saveBiometric", a.count == 3 {
+        Biometric.save(pin: a[2], title: a[0], cancel: a[1]) { answer(nil, $0) }
+      } else if call.method == "biometricPin", a.count == 2 {
+        Biometric.read(title: a[0], cancel: a[1], done: answer)
+      } else {
+        answer(nil, "BadArguments")
+      }
+    case "clearBiometric":
+      Biometric.clear()
+      result(nil)
     case "log": core.readLog { result($0) }
     default: result(FlutterMethodNotImplemented)
     }

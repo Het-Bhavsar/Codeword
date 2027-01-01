@@ -40,6 +40,7 @@ const SATELLITE_POLL_SECS: u64 = 60;
 const SATELLITE_MAX_PACKET: usize = 768;
 const INVITE_SECS: u64 = 72 * 3600;
 const MAX_SESSIONS: usize = 4;
+const MAX_GIVEN: usize = 8;
 const PIECES_IN_FLIGHT: usize = 4;
 const PIECE_TIMEOUT_SECS: u64 = 10;
 const CARD_PREFIX: &str = "mesh1:";
@@ -64,6 +65,16 @@ pub enum Body {
     PqKey { epoch: u32, key: Vec<u8> },
     PqAnswer { epoch: u32, key_name: [u8; 16], ciphertext: Vec<u8> },
     PqDone,
+    /// Lets the receiver start this chat again from a backup, once.
+    Spare(Spare),
+}
+
+/// A way back into a chat after losing the phone. Backups hold these instead of
+/// the live keys, which must never be used twice and would open old messages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spare {
+    one_time: [u8; 32],
+    secret: Key,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,6 +106,9 @@ pub enum Event {
     Expired { contact: ContactId, id: MsgId },
     GroupChanged { group: GroupId },
     FileReady { file: Attachment, data: Vec<u8>, warnings: Vec<Finding> },
+    /// This contact restored their account on another phone. The old phone is
+    /// cut off. It may not be them, so the app must say so.
+    Restored { contact: ContactId },
     /// Arrived from this contact but could not be decrypted.
     Unreadable { contact: ContactId },
     /// A contact's phone is connected over Bluetooth.
@@ -165,6 +179,15 @@ struct Contact {
     sessions: Vec<Session>,
     presence: Option<Key>,
     last_near: u64,
+    /// From this contact, for this phone's backup.
+    spare: Option<Spare>,
+    /// The secrets of spares given to this contact, newest last. Older ones
+    /// stay until the newest is known to have arrived.
+    given: Vec<Key>,
+    /// The message that carried the newest one. `None` if one is owed.
+    spare_sent: Option<MsgId>,
+    /// Restored from a backup, and nothing heard from them since.
+    restored: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -288,10 +311,15 @@ impl Engine {
 
     // ---- Contacts ----
 
-    fn card(&mut self, reply_to: Option<[u8; 16]>) -> (Card, String) {
+    fn new_one_time(&mut self) -> [u8; 32] {
         self.account.generate_one_time_keys(1);
-        let one_time = self.account.one_time_keys().values().next().expect("just made").to_bytes();
+        let key = self.account.one_time_keys().values().next().expect("just made").to_bytes();
         self.account.mark_keys_as_published();
+        key
+    }
+
+    fn card(&mut self, reply_to: Option<[u8; 16]>) -> (Card, String) {
+        let one_time = self.new_one_time();
         let card = Card {
             invite: OsRng.r#gen(),
             reply_to,
@@ -366,6 +394,10 @@ impl Engine {
                 sessions: vec![session],
                 presence: None,
                 last_near: 0,
+                spare: None,
+                given: vec![],
+                spare_sent: None,
+                restored: false,
             },
         );
         self.queue(id, letter(Body::Presence { key: self.presence }, None, None, now), now)?;
@@ -696,7 +728,7 @@ impl Engine {
         let Some((contact, epoch, token, kind, body)) = self.contacts.iter().find_map(|(c, k)| {
             k.epochs.iter().find_map(|e| p.open(&e.keys).map(|(t, kind, b)| (*c, e.n, t, kind, b)))
         }) else {
-            return vec![];
+            return self.open_restored(&p, now);
         };
         let Some(l) = self.decrypt(contact, kind, &body).and_then(|p| postcard::from_bytes::<Letter>(&p).ok()) else {
             return vec![Event::Unreadable { contact }];
@@ -705,6 +737,7 @@ impl Engine {
         let release_at = Some(now + OsRng.gen_range(1..=4));
         self.opened.insert(id, Opened { token, expiry_hour: p.expiry_hour(), release_at });
         self.saw_epoch(contact, epoch, now);
+        self.contacts.get_mut(&contact).unwrap().restored = false;
         match l.body {
             Body::Presence { key } => {
                 self.contacts.get_mut(&contact).unwrap().presence = Some(key);
@@ -719,6 +752,10 @@ impl Engine {
                 return vec![];
             }
             Body::PqDone => return vec![],
+            Body::Spare(s) => {
+                self.contacts.get_mut(&contact).unwrap().spare = Some(s);
+                return vec![];
+            }
             _ => {}
         }
         let events = match l.group {
@@ -810,6 +847,167 @@ impl Engine {
         }
     }
 
+    // ---- Restoring from a backup ----
+
+    /// Waits for the first post-quantum key change, so that recording this
+    /// packet is no use to a future quantum computer.
+    fn give_spares(&mut self, now: u64) {
+        let due: Vec<ContactId> =
+            self.contacts.iter().filter(|(_, c)| c.sending > 0 && c.spare_sent.is_none()).map(|(id, _)| *id).collect();
+        for id in due {
+            self.give_spare(id, now);
+        }
+    }
+
+    fn give_spare(&mut self, contact: ContactId, now: u64) {
+        let (one_time, secret) = (self.new_one_time(), random_key());
+        let l = letter(Body::Spare(Spare { one_time, secret }), None, None, now);
+        let c = self.contacts.get_mut(&contact).unwrap();
+        c.given.push(secret);
+        if c.given.len() > MAX_GIVEN {
+            c.given.remove(0);
+        }
+        c.spare_sent = Some(l.id);
+        if let Ok(out) = self.queue(contact, l, now) {
+            self.unsent.extend(out);
+        }
+    }
+
+    /// The first packet from a contact who restored their backup.
+    fn open_restored(&mut self, p: &Packet, now: u64) -> Vec<Event> {
+        let Some((contact, keys, token, kind, body)) = self.contacts.iter().find_map(|(c, k)| {
+            k.given.iter().find_map(|s| {
+                let keys = PairKeys::from_spare(s, false);
+                p.open(&keys).map(|(t, kind, b)| (*c, keys, t, kind, b))
+            })
+        }) else {
+            return vec![];
+        };
+        let Ok(OlmMessage::PreKey(first)) = OlmMessage::from_parts(kind, &body) else { return vec![] };
+        let identity = self.contacts[&contact].identity;
+        // Both restored at once. Each would switch to the other's keys and
+        // never meet, so both use those of the lower identity key.
+        if self.contacts[&contact].restored && self.account.curve25519_key().to_bytes() < identity.to_bytes() {
+            return vec![];
+        }
+        // Fails if this spare was already used, which is what makes it single-use.
+        let Ok(new) = self.account.create_inbound_session(SessionConfig::version_1(), identity, &first) else {
+            return vec![];
+        };
+        let Ok(l) = postcard::from_bytes::<Letter>(&new.plaintext) else { return vec![] };
+        let c = self.contacts.get_mut(&contact).unwrap();
+        c.sessions = vec![new.session];
+        c.epochs = vec![Epoch { n: 0, keys, replaced_at: None }];
+        c.sending = 0;
+        c.offer = None;
+        c.last_change = 0;
+        c.spare = None;
+        c.given.clear();
+        c.spare_sent = None;
+        c.restored = false;
+        if let Body::Presence { key } = l.body {
+            c.presence = Some(key);
+        }
+        let release_at = Some(now + OsRng.gen_range(1..=4));
+        self.opened.insert(p.id(), Opened { token, expiry_hour: p.expiry_hour(), release_at });
+        // The new phone cannot read what was sealed for the old one.
+        let mut events = vec![Event::Restored { contact }];
+        self.outbox.retain(|_, o| {
+            if o.contact == contact && !o.silent {
+                events.push(Event::Expired { contact, id: o.msg });
+            }
+            o.contact != contact
+        });
+        // This also gives them our beacon key and, in groups we run, the members.
+        self.queue_auto(contact, Body::Presence { key: self.presence }, now);
+        let mine: Vec<(GroupId, Group)> = self
+            .groups
+            .iter()
+            .filter(|(id, g)| self.is_admin(id) && g.members.contains(identity.as_bytes()))
+            .map(|(id, g)| (*id, g.clone()))
+            .collect();
+        for (id, group) in mine {
+            if let Ok(out) = self.queue(contact, letter(Body::GroupInfo { group }, Some(id), None, now), now) {
+                self.unsent.extend(out);
+            }
+        }
+        events
+    }
+
+    /// The account, contacts and groups, but no messages and no live keys.
+    /// Encrypt it before it is stored anywhere.
+    pub fn backup(&self) -> Vec<u8> {
+        let b = Backup {
+            name: self.name.clone(),
+            account: self.account.pickle(),
+            envelope: *self.envelope.to_bytes(),
+            contacts: self
+                .contacts
+                .iter()
+                .map(|(id, c)| {
+                    (*id, c.name.clone(), c.identity.to_bytes(), c.envelope.to_bytes(), c.spare.clone(), c.given.clone())
+                })
+                .collect(),
+            next_contact: self.next_contact,
+            groups: self.groups.iter().map(|(k, v)| (*k, v.clone())).collect(),
+        };
+        serde_json::to_vec(&b).expect("serializable")
+    }
+
+    /// Also returns the names of contacts who had not yet sent a spare. They
+    /// are left out, and must swap cards again.
+    pub fn from_backup(data: &[u8], now: u64) -> Result<(Self, Vec<String>), Error> {
+        let b: Backup = serde_json::from_slice(data).map_err(|_| Error::BadState)?;
+        let mut e = Self::new(&b.name);
+        e.account = Account::from_pickle(b.account);
+        e.envelope = Curve25519SecretKey::from_slice(&b.envelope);
+        e.next_contact = b.next_contact;
+        e.groups = b.groups.into_iter().collect();
+        let mut lost = vec![];
+        for (id, name, identity, envelope, spare, given) in b.contacts {
+            let identity = Curve25519PublicKey::from_bytes(identity);
+            let Some(session) = spare.as_ref().and_then(|s| {
+                let once = Curve25519PublicKey::from_bytes(s.one_time);
+                e.account.create_outbound_session(SessionConfig::version_1(), identity, once).ok()
+            }) else {
+                lost.push(name);
+                continue;
+            };
+            let keys = PairKeys::from_spare(&spare.expect("just used").secret, true);
+            let c = Contact {
+                name,
+                identity,
+                envelope: Curve25519PublicKey::from_bytes(envelope),
+                epochs: vec![Epoch { n: 0, keys, replaced_at: None }],
+                sending: 0,
+                offer: None,
+                last_change: 0,
+                sessions: vec![session],
+                presence: None,
+                last_near: 0,
+                spare: None,
+                // In case they restore too, before hearing from this phone.
+                given,
+                spare_sent: None,
+                restored: true,
+            };
+            e.contacts.insert(id, c);
+            e.queue_auto(id, Body::Presence { key: e.presence }, now);
+        }
+        Ok((e, lost))
+    }
+
+    /// Changes when a backup made earlier would no longer do.
+    pub fn backup_mark(&self) -> [u8; 32] {
+        let all: Vec<_> = self.contacts.iter().map(|(id, c)| (id, &c.spare, &c.given)).collect();
+        mac(b"backup mark", &[&postcard::to_stdvec(&(all, &self.groups)).expect("serializable")])
+    }
+
+    /// Whether a backup made now would bring this contact back.
+    pub fn is_recoverable(&self, contact: ContactId) -> bool {
+        self.contacts.get(&contact).is_some_and(|c| c.spare.is_some())
+    }
+
     /// How many post-quantum key changes this chat has been through.
     pub fn key_changes(&self, contact: ContactId) -> Option<u32> {
         self.contacts.get(&contact).map(|c| c.sending)
@@ -835,6 +1033,11 @@ impl Engine {
 
     fn delivered(&mut self, token: &Token) -> Option<Event> {
         let p = self.outbox.remove(&id_of(token))?;
+        if let Some(c) = self.contacts.get_mut(&p.contact).filter(|c| c.spare_sent == Some(p.msg)) {
+            // They have the newest spare, so the older ones are no longer needed.
+            let older = c.given.len().saturating_sub(1);
+            c.given.drain(..older);
+        }
         self.revision += 1;
         (!p.silent).then_some(Event::Delivered { contact: p.contact, id: p.msg })
     }
@@ -880,6 +1083,7 @@ impl Engine {
         let online = reach != Reach::Offline;
         let (mut net, mut events) = (vec![], vec![]);
         self.start_key_changes(now);
+        self.give_spares(now);
         let mut out = std::mem::take(&mut self.unsent);
         out.extend(self.greet(now));
         out.extend(self.router.tick(now));
@@ -910,6 +1114,9 @@ impl Engine {
             .collect();
         for id in expired {
             let p = self.outbox.remove(&id).unwrap();
+            if let Some(c) = self.contacts.get_mut(&p.contact).filter(|c| c.spare_sent == Some(p.msg)) {
+                c.spare_sent = None;
+            }
             if !p.silent {
                 events.push(Event::Expired { contact: p.contact, id: p.msg });
             }
@@ -1063,6 +1270,10 @@ impl Engine {
                         last_change: c.last_change,
                         sessions: c.sessions.iter().map(Session::pickle).collect(),
                         presence: c.presence,
+                        spare: c.spare.clone(),
+                        given: c.given.clone(),
+                        spare_sent: c.spare_sent,
+                        restored: c.restored,
                     };
                     (*id, s)
                 })
@@ -1116,6 +1327,10 @@ impl Engine {
                     sessions: c.sessions.into_iter().map(Session::from_pickle).collect(),
                     presence: c.presence,
                     last_near: 0,
+                    spare: c.spare,
+                    given: c.given,
+                    spare_sent: c.spare_sent,
+                    restored: c.restored,
                 },
             );
         }
@@ -1170,6 +1385,26 @@ struct SavedContact {
     last_change: u64,
     sessions: Vec<SessionPickle>,
     presence: Option<Key>,
+    #[serde(default)]
+    spare: Option<Spare>,
+    #[serde(default)]
+    given: Vec<Key>,
+    #[serde(default)]
+    spare_sent: Option<MsgId>,
+    #[serde(default)]
+    restored: bool,
+}
+
+type BackupContact = (ContactId, String, [u8; 32], [u8; 32], Option<Spare>, Vec<Key>);
+
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    name: String,
+    account: AccountPickle,
+    envelope: Key,
+    contacts: Vec<BackupContact>,
+    next_contact: ContactId,
+    groups: Vec<(GroupId, Group)>,
 }
 
 #[derive(Serialize, Deserialize)]

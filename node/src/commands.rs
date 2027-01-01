@@ -1,11 +1,11 @@
 //! What the app's screens can ask for.
 
-use crate::{Action, Node, Opened, file_id, hex, seal};
+use crate::{Action, Node, Opened, file_id, hex, recovery, seal};
 use mesh_core::engine::{GroupId, MAX_BODY};
 use mesh_core::{Body, vault::VaultError};
 use serde_json::{Value, json};
 
-const MIN_PIN: usize = 4;
+const PIN_DIGITS: usize = 6;
 /// After this many wrong PINs in a row, each further try has to wait.
 const FREE_TRIES: u32 = 5;
 const LONGEST_WAIT_SECS: u64 = 3600;
@@ -26,6 +26,10 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 fn group_id(s: &str) -> Result<GroupId, String> {
     unhex(s).ok_or("UnknownGroup".into())
+}
+
+fn is_pin(s: &str) -> bool {
+    s.len() == PIN_DIGITS && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Node {
@@ -89,7 +93,7 @@ impl Node {
             return Some(self.enter_pin(text("pin"), now));
         }
         let (pin, opened) = match cmd {
-            "lock" | "set_pin" | "set_decoy" | "save_chats" | "load_chats" => match self.unlocked.clone() {
+            "lock" | "check_pin" | "set_pin" | "set_decoy" | "save_chats" | "load_chats" => match self.unlocked.clone() {
                 Some(u) => u,
                 None => return Some(Err("Locked".into())),
             },
@@ -102,7 +106,14 @@ impl Node {
                 self.decoy = None;
                 Ok(json!({}))
             }
-            "set_pin" | "set_decoy" if text("pin").chars().count() < MIN_PIN => Err("PinTooShort".into()),
+            // Guessing here must be as slow as at the lock.
+            "check_pin" if now < self.state.try_again_at => Err("Wait".into()),
+            "check_pin" if text("pin") == pin => {
+                self.state.wrong_pins = 0;
+                Ok(json!({}))
+            }
+            "check_pin" => Err(self.wrong_pin(now)),
+            "set_pin" | "set_decoy" if !is_pin(text("pin")) => Err("BadPin".into()),
             "set_pin" if now < self.state.pin_changed_at + PIN_CHANGE_SECS => Err("Wait".into()),
             "set_pin" => {
                 self.state.pin_changed_at = now;
@@ -143,22 +154,27 @@ impl Node {
         })
     }
 
+    fn wrong_pin(&mut self, now: u64) -> String {
+        self.state.wrong_pins = self.state.wrong_pins.saturating_add(1);
+        if let Some(extra) = self.state.wrong_pins.checked_sub(FREE_TRIES) {
+            self.state.try_again_at = now + (30u64 << extra.min(10)).min(LONGEST_WAIT_SECS);
+        }
+        "WrongPin".into()
+    }
+
     fn enter_pin(&mut self, pin: &str, now: u64) -> Result<Value, String> {
         if now < self.state.try_again_at {
             return Err("Wait".into());
         }
         let Some(opened) = self.open_vault(pin) else {
-            self.state.wrong_pins = self.state.wrong_pins.saturating_add(1);
-            if let Some(extra) = self.state.wrong_pins.checked_sub(FREE_TRIES) {
-                self.state.try_again_at = now + (30u64 << extra.min(10)).min(LONGEST_WAIT_SECS);
-            }
-            return Err("WrongPin".into());
+            return Err(self.wrong_pin(now));
         };
         self.state.wrong_pins = 0;
         self.state.try_again_at = 0;
         self.decoy = opened.decoy.then(|| {
             let mut d = Node::create("", self.key);
             d.state.has_pin = true;
+            d.state.recovery = self.state.recovery;
             Box::new(d)
         });
         self.unlocked = Some((pin.into(), opened));
@@ -176,6 +192,8 @@ impl Node {
                 "carrying": self.engine.carrying(),
                 "locked": self.unlocked.is_none(),
                 "has_pin": self.state.has_pin,
+                "has_recovery": self.state.recovery.is_some(),
+                "wait_secs": self.state.try_again_at.saturating_sub(now),
                 "relay": self.state.relay,
                 "online": self.online,
                 "nearby": self.engine.nearby(),
@@ -193,7 +211,8 @@ impl Node {
             "contacts" => self
                 .engine
                 .contacts()
-                .map(|(id, n)| json!({"id": id, "name": n, "safety": self.engine.safety_number(id)}))
+                .map(|(id, n)| json!({"id": id, "name": n, "safety": self.engine.safety_number(id),
+                    "quantum": self.engine.key_changes(id).is_some_and(|n| n > 0), "recoverable": self.engine.is_recoverable(id)}))
                 .collect(),
             "send" | "send_file" | "react" | "edit" | "delete" | "read" => {
                 let to = unhex(text("to"));
@@ -270,6 +289,19 @@ impl Node {
             "ack" => {
                 let up_to = c["up_to"].as_u64().unwrap_or_default();
                 self.state.inbox.retain(|(id, _)| *id > up_to);
+                json!({})
+            }
+            // Shown once. The one before keeps working until this one is kept.
+            "new_recovery" => {
+                let (words, key) = recovery::new_words();
+                self.new_recovery = Some(key);
+                json!({"words": words})
+            }
+            "keep_recovery" => {
+                let same = recovery::read_words(text("words")).filter(|k| self.new_recovery == Some(*k));
+                self.state.recovery = Some(same.ok_or("WrongWords")?);
+                self.new_recovery = None;
+                self.saved_backup = Default::default();
                 json!({})
             }
             "set_relay" => {

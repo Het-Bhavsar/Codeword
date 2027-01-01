@@ -62,6 +62,9 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
 
     val isSetUp: Boolean get() = stored("state").baseFile.exists()
 
+    /** The PIN, locked by face or fingerprint. Goes with everything else in a wipe. */
+    val biometricFile: File get() = File(folder, "biometric")
+
     private fun stored(name: String) = AtomicFile(File(folder, name))
 
     /** [done] gets null if it worked, otherwise what went wrong. */
@@ -199,7 +202,9 @@ internal class MeshCore private constructor(private val context: Context) : Mesh
     /** The hardware key goes first: without it, leftovers on the flash chip cannot be read. */
     private fun wipe() {
         try {
-            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("mesh")
+            val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            keys.deleteEntry("mesh")
+            keys.deleteEntry(Biometric.KEY)
         } catch (_: GeneralSecurityException) {
             // The files still go.
         }

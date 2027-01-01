@@ -4,7 +4,7 @@
 //! `kind u8 | number u64 | length u32 | data`, big-endian. Kinds: 1 save state,
 //! 2 write, 3 close, 4 event, 5 reply, 6 save vault, 7 save bulk, 8 save file,
 //! 9 request (data = `method length u8 | method | url length u16 | url | body`),
-//! 10 wipe, 11 contents of an opened file.
+//! 10 wipe, 11 contents of an opened file, 12 save backup.
 
 use crate::{Action, Node};
 use serde_json::Value;
@@ -30,6 +30,7 @@ fn encode(actions: Vec<Action>) -> Vec<u8> {
                 (9, id, [&head.concat()[..], &body].concat())
             }
             Action::Wipe => (10, 0, vec![]),
+            Action::SaveRecovery(d) => (12, 0, d),
         };
         put(&mut out, kind, link, &data);
     }
@@ -61,6 +62,16 @@ fn open(key: &[u8], files: &[u8], name: &str, now: u64) -> *mut Handle {
         let (vault, bulk) = halves(rest)?;
         Node::restore(state, vault, bulk, key, now)
     });
+    boxed(node)
+}
+
+/// Null if the words or the file are wrong.
+fn recover(key: &[u8], words: &[u8], file: &[u8], now: u64) -> *mut Handle {
+    let Ok(key) = key.try_into() else { return std::ptr::null_mut() };
+    boxed(catch_unwind(|| Node::recover(&String::from_utf8_lossy(words), file, key, now)))
+}
+
+fn boxed(node: std::thread::Result<Option<Node>>) -> *mut Handle {
     match node {
         Ok(Some(n)) => Box::into_raw(Box::new(Handle(Mutex::new(n)))),
         _ => std::ptr::null_mut(),
@@ -140,7 +151,16 @@ pub unsafe extern "C" fn mesh_free(p: *mut u8, len: usize) {
 }
 
 /// # Safety
-/// `h` must come from `mesh_open`, and must not be used again.
+/// Each pointer must be valid for its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_recover(
+    key: *const u8, key_len: usize, words: *const u8, words_len: usize, file: *const u8, file_len: usize, now: u64,
+) -> *mut Handle {
+    unsafe { recover(slice(key, key_len), slice(words, words_len), slice(file, file_len), now) }
+}
+
+/// # Safety
+/// `h` must come from `mesh_open` or `mesh_recover`, and must not be used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mesh_close(h: *mut Handle) {
     drop(unsafe { Box::from_raw(h) });
@@ -152,6 +172,14 @@ pub extern "system" fn Java_dev_meshchat_mesh_1ble_MeshNative_open<'a>(
 ) -> jlong {
     let get = |a: &JByteArray| env.convert_byte_array(a).unwrap_or_default();
     open(&get(&key), &get(&files), &String::from_utf8_lossy(&get(&name)), now as u64) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_meshchat_mesh_1ble_MeshNative_recover<'a>(
+    env: JNIEnv<'a>, _: JClass<'a>, key: JByteArray<'a>, words: JByteArray<'a>, file: JByteArray<'a>, now: jlong,
+) -> jlong {
+    let get = |a: &JByteArray| env.convert_byte_array(a).unwrap_or_default();
+    recover(&get(&key), &get(&words), &get(&file), now as u64) as jlong
 }
 
 #[unsafe(no_mangle)]
