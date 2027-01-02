@@ -9,6 +9,8 @@ use std::time::Duration;
 
 /// How long a signed address works.
 const SECS: u64 = 3600;
+/// For uploads it is shorter, because the room is kept free until then.
+const UPLOAD: u64 = crate::store::UPLOAD_SECS - 300;
 
 pub struct Bucket {
     host: String,
@@ -74,11 +76,25 @@ impl Bucket {
 
     /// Takes exactly `size` bytes, because the length is signed too.
     pub fn upload(&self, name: &str, size: usize, now: u64) -> String {
-        self.sign("PUT", &format!("/f/{name}"), "", Some(size), SECS, now)
+        self.sign("PUT", &format!("/f/{name}"), "", Some(size), UPLOAD, now)
     }
 
     pub fn download(&self, name: &str, now: u64) -> String {
         self.sign("GET", &format!("/f/{name}"), "", None, SECS, now)
+    }
+
+    /// Whether each of these was uploaded. None if the bucket did not say.
+    pub fn look(&self, names: &[String], now: u64) -> Vec<Option<bool>> {
+        let web = agent();
+        let look = |n: &String| match web.head(self.sign("HEAD", &format!("/f/{n}"), "", None, SECS, now)).call() {
+            Ok(_) => Some(true),
+            Err(ureq::Error::StatusCode(404)) => Some(false),
+            Err(e) => {
+                eprintln!("the bucket did not say whether a file is there: {e}");
+                None
+            }
+        };
+        names.iter().map(look).collect()
     }
 
     /// In its own time, on another thread.

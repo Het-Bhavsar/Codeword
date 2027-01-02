@@ -19,7 +19,9 @@
 //! 5. The old phone erases itself.
 //!
 //! Until step 3 either one can stop, and the old phone goes on as before.
-//! From then on each step is tried until it works, also after a restart.
+//! From then on each phone repeats its last word until the other has answered,
+//! also after a restart, because the relay may lose things or be too slow. The
+//! old phone cannot answer after step 5, so the new one repeats "done" for a month.
 
 use crate::{Action, Job, Node, Opened, State, hex, lock, net, seal, unlock};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -43,6 +45,11 @@ const AT_ONCE: usize = 3;
 const OFFER_SECS: u64 = 600;
 /// The phone answers every request. If not, it could not store what came before.
 const STUCK_SECS: u64 = 150;
+/// How soon the last word is said again, and how rarely in the end.
+const AGAIN_SECS: u64 = 60;
+const AGAIN_MAX: u64 = 3600;
+/// How long the new phone keeps telling the old one.
+const TELL_SECS: u64 = 30 * 86400;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Msg {
@@ -100,6 +107,8 @@ pub(crate) enum Kept {
     Has { channel: Channel, account: Vec<u8> },
     /// The new phone, which has not told the old one yet.
     Took { channel: Channel },
+    /// It has, but the old one may not have heard.
+    Telling { channel: Channel, until: u64 },
 }
 
 enum Step {
@@ -141,6 +150,11 @@ pub(crate) struct Mover {
     storing: bool,
     done: u64,
     total: u64,
+    /// The last word, once it was sent, and when to say it again.
+    last: Option<Piece>,
+    repeats: bool,
+    again_at: u64,
+    gap: u64,
 }
 
 pub(crate) enum MoveJob {
@@ -154,21 +168,20 @@ pub(crate) enum MoveJob {
 impl Mover {
     fn new(step: Step, channel: Option<Channel>) -> Self {
         let (out, next) = (VecDeque::new(), (vec![], 0));
-        Self { step, channel, session: OsRng.next_u64(), out, next, there: 0, reading: None, read_at: 0, storing: false, done: 0, total: 0 }
+        Self { step, channel, session: OsRng.next_u64(), out, next, there: 0, reading: None, read_at: 0, storing: false, done: 0, total: 0, last: None, repeats: false, again_at: 0, gap: AGAIN_SECS }
     }
 
     /// Picks up after a restart.
     pub(crate) fn resume(kept: &Kept) -> Self {
         let (channel, again) = match kept {
-            Kept::Gave { channel, go, is_sent } => (channel, (!is_sent).then_some(Msg::Go(*go))),
-            Kept::Has { channel, .. } => (channel, Some(Msg::All)),
-            Kept::Took { channel } => (channel, Some(Msg::Done)),
+            Kept::Gave { channel, go, .. } => (channel, Msg::Go(*go)),
+            Kept::Has { channel, .. } => (channel, Msg::All),
+            Kept::Took { channel } | Kept::Telling { channel, .. } => (channel, Msg::Done),
         };
         let mut m = Self::new(Step::Last, Some(channel.clone()));
-        if let Some(msg) = again {
-            m.channel.as_mut().expect("just set").sent -= 1;
-            m.say(msg);
-        }
+        // The same words under the same number are the same piece.
+        m.channel.as_mut().expect("just set").sent -= 1;
+        m.say(again);
         m
     }
 
@@ -222,7 +235,7 @@ impl Node {
         let Some(m) = &self.mover else { return false };
         match m.step {
             Step::Offers { .. } => false,
-            Step::Last => !matches!(self.state.moving, Some(Kept::Took { .. })),
+            Step::Last => !self.has_taken(),
             _ => true,
         }
     }
@@ -230,6 +243,11 @@ impl Node {
     /// Whether the last save may have failed, so that the next needs all of it.
     pub(crate) fn is_storing(&self) -> bool {
         self.mover.as_ref().is_some_and(|m| m.storing)
+    }
+
+    /// Whether this is the new phone, and only the old one is not done yet.
+    fn has_taken(&self) -> bool {
+        matches!(self.state.moving, Some(Kept::Took { .. } | Kept::Telling { .. }))
     }
 
     fn gave(&self) -> bool {
@@ -263,7 +281,8 @@ impl Node {
                 _ => return Value::Null,
             },
         };
-        let waiting: usize = m.out.iter().map(|p| p.sealed.len()).sum();
+        // Saying it again is no progress.
+        let waiting: usize = if m.repeats { 0 } else { m.out.iter().map(|p| p.sealed.len()).sum() };
         json!({"role": role, "step": step, "done": m.done, "total": m.total, "waiting": waiting, "stuck": m.is_stuck(now)})
     }
 
@@ -320,7 +339,7 @@ impl Node {
     }
 
     fn show_old(&mut self, card: &str, now: u64) -> Result<Value, String> {
-        if self.is_still() || self.state.moving.is_some() {
+        if self.is_still() || self.state.moving.is_some() && !self.has_taken() {
             return Err("Moving".into());
         }
         let relay = self.state.relay.clone().ok_or("NoRelay")?;
@@ -390,9 +409,14 @@ impl Node {
         if matches!(self.mover, Some(Mover { step: Step::Last, .. })) {
             return Err("TooLate".into());
         }
-        self.mover = None;
+        self.drop_offer();
         self.requests.retain(|_, j| !matches!(j, Job::Move(..)));
         Ok(json!({}))
+    }
+
+    /// A phone that came here in an earlier move goes back to telling the one before.
+    fn drop_offer(&mut self) {
+        self.mover = self.state.moving.as_ref().map(Mover::resume);
     }
 
     fn ask_mover(&mut self, method: &'static str, url: String, body: Vec<u8>, job: MoveJob) -> Option<Action> {
@@ -409,13 +433,23 @@ impl Node {
     pub(crate) fn move_on(&mut self, now: u64) -> Vec<Action> {
         let Some(m) = &mut self.mover else { return vec![] };
         if matches!(m.step, Step::Offers { until } if now > until) {
-            self.mover = None;
+            self.drop_offer();
             return vec![];
+        }
+        let is_last = matches!(m.step, Step::Last);
+        if is_last && matches!(self.state.moving, Some(Kept::Telling { until, .. }) if now > until) {
+            (self.mover, self.state.moving) = (None, None);
+            return self.save(now);
+        }
+        if is_last && m.out.is_empty() && now >= m.again_at && let Some(p) = m.last.take() {
+            m.out.push_back(Piece { asked: None, not_before: 0, ..p });
+            m.repeats = true;
         }
         let Some(c) = m.channel.as_ref().filter(|_| !m.storing) else { return vec![] };
         let mut asks = vec![];
         let busy = m.out.iter().filter(|p| p.asked.is_some()).count();
-        let last = m.there.saturating_add(WINDOW);
+        // The last word must not wait for anything.
+        let last = if is_last { u32::MAX } else { m.there.saturating_add(WINDOW) };
         let can = |p: &&mut Piece| p.asked.is_none() && now >= p.not_before && p.n < last;
         for p in m.out.iter_mut().filter(can).take(AT_ONCE.saturating_sub(busy)) {
             p.asked = Some(now);
@@ -423,7 +457,7 @@ impl Node {
             asks.push(("POST", format!("/u/{}", hex(&p.id)), body, MoveJob::Ask(p.n)));
         }
         // After its last word, the new phone expects no more.
-        let listens = !matches!(self.state.moving, Some(Kept::Took { .. }));
+        let listens = !(is_last && matches!(self.state.moving, Some(Kept::Took { .. } | Kept::Telling { .. })));
         if listens && m.reading.is_none() && now >= m.read_at {
             m.reading = Some(now);
             asks.push(("GET", format!("/l/{}", hex(&c.file(!c.is_old, c.got, PIECE).id())), vec![], MoveJob::Look));
@@ -445,7 +479,12 @@ impl Node {
                         return self.ask_mover("PUT", url, data, MoveJob::Put(n)).into_iter().collect();
                     }
                     (MoveJob::Put(_), Some(_)) => {
-                        m.done += m.out.remove(i).expect("found").bytes;
+                        let p = m.out.remove(i).expect("found");
+                        m.done += p.bytes;
+                        if matches!(m.step, Step::Last) && m.out.is_empty() {
+                            (m.last, m.again_at) = (Some(Piece { bytes: 0, ..p }), now + m.gap);
+                            m.gap = (m.gap * 2).min(AGAIN_MAX);
+                        }
                         actions.extend(self.on_sent(now));
                     }
                     _ => (m.out[i].asked, m.out[i].not_before) = (None, now + 3),
@@ -492,15 +531,12 @@ impl Node {
 
     /// A piece is at the relay.
     fn on_sent(&mut self, now: u64) -> Vec<Action> {
-        if self.mover.as_ref().is_none_or(|m| !m.out.is_empty()) {
+        if !matches!(&self.mover, Some(Mover { step: Step::Last, out, .. }) if out.is_empty()) {
             return vec![];
         }
         match &mut self.state.moving {
-            Some(Kept::Gave { is_sent, .. }) => *is_sent = true,
-            Some(Kept::Took { .. }) => {
-                self.state.moving = None;
-                self.mover = None;
-            }
+            Some(Kept::Gave { is_sent, .. }) if !*is_sent => *is_sent = true,
+            Some(Kept::Took { channel }) => self.state.moving = Some(Kept::Telling { channel: channel.clone(), until: now + TELL_SECS }),
             _ => return vec![],
         }
         self.save(now)

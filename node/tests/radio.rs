@@ -38,6 +38,8 @@ struct Phone {
 }
 
 struct Air {
+    /// This phone hears nothing any more once a move is at its last step.
+    deaf: Option<usize>,
     now: u64,
     phones: Vec<Phone>,
     /// (phone, link) to (other phone, other link)
@@ -74,7 +76,7 @@ impl Air {
                 Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![], backup: vec![], wiped: false }
             })
             .collect();
-        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0, tor: false, radio: vec![], written: vec![], fault: None, done: [0; 4], lies: 0.0 }
+        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, deaf: None, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0, tor: false, radio: vec![], written: vec![], fault: None, done: [0; 4], lies: 0.0 }
     }
 
     fn cmd(&mut self, i: usize, c: Value) -> Value {
@@ -152,7 +154,8 @@ impl Air {
                     assert_eq!(tor, self.tor);
                     self.wire.extend([url.as_bytes(), &body].concat());
                     self.requests += 1;
-                    let mut answer = http(method, &url, &body);
+                    let is_deaf = self.deaf == Some(i) && url.contains("/l/") && self.is_at_the_end(i);
+                    let mut answer = if is_deaf { None } else { http(method, &url, &body) };
                     if let Some(b) = answer.as_mut().filter(|b| method == "GET" && !b.is_empty() && self.lies > 0.0 && self.rng.gen_bool(self.lies)) {
                         let at = self.rng.gen_range(0..b.len());
                         b[at] ^= 1 << self.rng.gen_range(0..8);
@@ -211,8 +214,8 @@ impl Air {
     fn start_relay(&mut self) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.local_addr().unwrap());
-        let clock = self.clock.clone();
-        std::thread::spawn(move || mesh_relay::serve(server, Default::default(), move || clock.load(Ordering::SeqCst), mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
+        let (clock, sweep) = (self.clock.clone(), std::time::Duration::from_millis(50));
+        std::thread::spawn(move || mesh_relay::serve(server, Default::default(), move || clock.load(Ordering::SeqCst), mesh_relay::Options { hold: std::time::Duration::ZERO, sweep, ..Default::default() }));
         for i in 0..self.phones.len() {
             self.phones[i].online = true;
             self.cmd(i, json!({"cmd": "set_relay", "url": format!("{url}/")}));
@@ -1372,4 +1375,129 @@ fn the_decoy_cannot_give_the_real_account_away() {
     // It looks as it always does, and then nothing comes of it.
     air.cmd(2, json!({"cmd": "move_scan", "card": r["ok"]["card"]}));
     assert_eq!(air.moving(0)["step"], "shows");
+}
+
+// ---- Moving, with a relay that loses things at the worst moment ----
+
+impl Air {
+    fn is_at_the_end(&mut self, i: usize) -> bool {
+        let p = &mut self.phones[i];
+        p.node.command(&json!({"cmd": "move_status"}), self.now).iter().any(|a| matches!(a, Action::Reply(v) if ["last", "sent"].iter().any(|s| v["ok"]["moving"]["step"] == *s)))
+    }
+
+    /// The last thing that was uploaded disappears.
+    fn lose_last_piece(&mut self) {
+        let at = self.wire.windows(3).rposition(|w| w == b"/u/").unwrap() + 3;
+        let id: Vec<u8> = (0..16).map(|i| u8::from_str_radix(std::str::from_utf8(&self.wire[at + i * 2..at + i * 2 + 2]).unwrap(), 16).unwrap()).collect();
+        http("POST", &format!("{}/d", self.relay.as_ref().unwrap()), &id).unwrap();
+    }
+
+    /// Everything is over, except that phone `deaf` has not heard the last word.
+    fn until_the_end(&mut self, deaf: usize, size: usize) {
+        self.cmd(2, json!({"cmd": "set_relay", "url": ""}));
+        self.file(1, json!({"cmd": "send_file", "contact": 1, "name": "a", "mime": "x/y", "caption": ""}), &vec![7; 1000]);
+        self.wait(60);
+        self.deaf = Some(deaf);
+        self.scan_both(0, 2);
+        self.wait(10);
+        assert!(self.cmd(0, json!({"cmd": "move_begin", "bytes": size}))["ok"].is_object());
+        for n in 0..size.div_ceil(8 << 20) {
+            assert!(self.file(0, json!({"cmd": "move_file", "number": 1000 + n}), &vec![n as u8; 8 << 20])["ok"].is_object());
+        }
+        assert!(self.cmd(0, json!({"cmd": "move_finish"}))["ok"].is_object());
+        self.wait(120);
+        assert_eq!(self.moving(0)["step"], "sent", "{}", self.moving(2));
+    }
+
+    fn both_restart(&mut self) {
+        for i in [0, 2] {
+            self.restart(i);
+            self.cmd(i, json!({"cmd": "unlock", "pin": PIN}));
+        }
+    }
+
+    fn has_moved(&mut self, ben: u64, what: &str) {
+        assert!(self.phones[0].wiped, "{what}: {}", self.moving(0));
+        assert!(self.is_someone(2), "{what}: {}", self.moving(2));
+        self.cmd(1, json!({"cmd": "send", "contact": 1, "text": "are you there?"}));
+        self.cmd(2, json!({"cmd": "send", "contact": ben, "text": "I am"}));
+        self.wait(120);
+        assert!(self.texts(2).contains(&"are you there?".into()) && self.texts(1).contains(&"I am".into()), "{what}");
+    }
+}
+
+#[test]
+fn a_move_survives_losing_its_last_words() {
+    // Who misses the last word, whether both restart, and how much there is to move.
+    let cases = [(2, false, 0), (2, true, 0), (2, true, 72 << 20), (0, false, 0), (0, true, 0), (0, true, 72 << 20)].map(|(deaf, restarts, size)| {
+        std::thread::spawn(move || {
+            let what = format!("phone {deaf} misses it, restart {restarts}, {size} bytes");
+            let (mut air, ben) = Air::with_a_life(&["Asha", "Ben", "New"]);
+            air.until_the_end(deaf, size);
+            air.lose_last_piece();
+            air.deaf = None;
+            if restarts {
+                air.both_restart();
+            }
+            air.wait(1200);
+            air.has_moved(ben, &what);
+        })
+    });
+    cases.into_iter().for_each(|c| c.join().unwrap());
+}
+
+#[test]
+fn a_move_waits_for_a_phone_that_is_off_for_days() {
+    for deaf in [2, 0] {
+        let (mut air, ben) = Air::with_a_life(&["Asha", "Ben", "New"]);
+        air.until_the_end(deaf, 0);
+        // The other one stays on. This one comes back after the relay forgot everything of then.
+        for _ in 0..8 {
+            air.now += 12 * 3600;
+            air.clock.store(air.now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            air.wait(30);
+        }
+        air.deaf = None;
+        air.restart(deaf);
+        air.wait(600);
+        air.has_moved(ben, &format!("phone {deaf} was off"));
+    }
+}
+
+#[test]
+fn a_phone_can_move_on_while_it_still_tells_the_one_before() {
+    let (mut air, _) = Air::with_a_life(&["Asha", "Ben", "New", "Newer"]);
+    air.until_the_end(0, 0);
+    assert!(air.is_someone(2));
+    // Called off first: it goes back to telling.
+    let card = air.cmd(3, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+    assert!(air.cmd(2, json!({"cmd": "move_out", "pin": PIN, "card": card}))["ok"].is_object());
+    assert!(air.cmd(2, json!({"cmd": "move_cancel"}))["ok"].is_object());
+    air.scan_both(2, 3);
+    air.wait(20);
+    assert_eq!(air.moving(2)["step"], "ready");
+    assert!(air.give_all(2));
+    air.wait(300);
+    assert!(air.phones[2].wiped && air.is_someone(3));
+    air.deaf = None;
+    air.wait(300);
+    assert!(air.phones[0].wiped, "it heard from the one in the middle before");
+}
+
+#[test]
+fn a_new_phone_stops_telling_after_a_month() {
+    let (mut air, ben) = Air::with_a_life(&["Asha", "Ben", "New"]);
+    air.until_the_end(0, 0);
+    air.deaf = None;
+    air.wait(60);
+    air.now += 31 * 86400;
+    air.clock.store(air.now, Ordering::SeqCst);
+    air.wait(60);
+    let before = air.wire.windows(3).filter(|w| w == b"/u/").count();
+    air.wait(7200);
+    assert_eq!(air.wire.windows(3).filter(|w| w == b"/u/").count(), before);
+    air.restart(2);
+    air.cmd(2, json!({"cmd": "unlock", "pin": PIN}));
+    air.has_moved(ben, "a month later");
 }

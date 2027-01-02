@@ -3,7 +3,7 @@
 //! everyone it was for has it, and both after 72 hours at the latest. It has no
 //! accounts, logs nothing about anyone and cannot tell who a mailbox belongs
 //! to. Callers' addresses are held in memory for up to an hour, only to slow
-//! down floods.
+//! down floods, and so is how much each of them puts into the bucket.
 //!
 //! PUT  /m/{mailbox}   store a packet      GET /m/{mailbox}  list its packets
 //! POST /m             list the packets of several mailboxes
@@ -40,6 +40,7 @@ use mesh_core::attachment::MAX_SEALED;
 use mesh_core::engine::MAX_ASK;
 use mesh_core::packet::SIZES;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,8 @@ const WAITS_PER_ADDRESS: usize = 5000;
 const BYTES_PER_ADDRESS: usize = 256 << 20;
 /// A caller who sends slowly on purpose is cut off.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How many files to look for in the bucket at once.
+const LOOKS: usize = 300;
 
 /// Outgoing traffic costs money, so there is only so much a day. A restart
 /// starts the day again.
@@ -143,13 +146,15 @@ pub struct Options {
     pub budget: Budget,
     pub hold: Duration,
     pub bucket: Option<Bucket>,
+    /// How often to tidy up.
+    pub sweep: Duration,
     /// For waking closed phones.
     pub apple: Option<Arc<push::Apple>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, apple: None }
+        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, sweep: Duration::from_secs(30), apple: None }
     }
 }
 
@@ -159,23 +164,32 @@ struct Relay<C> {
     waits: Mutex<HashMap<String, usize>>,
     clock: C,
     options: Options,
+    /// Makes callers' addresses unrecognisable in the store.
+    salt: RandomState,
 }
 
 /// Runs until the process ends.
 pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Send + Sync + 'static, options: Options) {
-    let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), clock, options });
+    let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), clock, options, salt: RandomState::new() });
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("cannot start threads");
     runtime.block_on(async move {
         listener.set_nonblocking(true).expect("a fresh socket");
         let listener = tokio::net::TcpListener::from_std(listener).expect("a listening socket");
         let r = relay.clone();
         tokio::spawn(async move {
+            let mut cleaned = (r.clock)();
             loop {
-                tokio::time::sleep(Duration::from_secs(600)).await;
+                tokio::time::sleep(r.options.sweep).await;
                 let now = (r.clock)();
+                r.look_in_bucket(now).await;
+                if now < cleaned + 600 {
+                    continue;
+                }
+                cleaned = now;
                 {
                     let mut s = r.store.lock().unwrap();
                     s.clean(now);
+                    s.forget_callers(now);
                     r.empty_bucket(&mut s, now);
                 }
                 r.guard.lock().unwrap().clean(now);
@@ -205,7 +219,7 @@ pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -
     });
 }
 
-impl<C: Fn() -> u64> Relay<C> {
+impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
     async fn answer(&self, req: Request<Incoming>, from: String) -> Response<Full<Bytes>> {
         let now = (self.clock)();
         let who = self.options.header.as_ref().and_then(|h| req.headers().get(h)).and_then(|v| v.to_str().ok());
@@ -284,11 +298,8 @@ impl<C: Fn() -> u64> Relay<C> {
                 let (id, size) = (unhex(name)?, u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize);
                 let &[left] = body.get(4..)? else { return None };
                 let Some(b) = &self.options.bucket else { return Some((200, format!("/f/{name}?for={left}").into_bytes())) };
-                // The bucket has its own limit, and moving to a new phone takes many files.
-                if !self.guard.lock().unwrap().allows(who, size / 8, now) {
-                    return Some((429, vec![]));
-                }
-                Some(if s.expect_file(id, size, left, now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
+                // The store limits how much room each caller takes.
+                Some(if s.expect_file(id, size, left, self.salt.hash_one(who), now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
             }
             (&Method::GET, "l") => Some(match (s.is_in_bucket(&unhex(name)?), &self.options.bucket) {
                 (Some(true), Some(b)) => (200, b.download(name, now).into_bytes()),
@@ -311,6 +322,22 @@ impl<C: Fn() -> u64> Relay<C> {
             }
             _ => None,
         }
+    }
+
+    /// Gives up files that were promised and never uploaded.
+    async fn look_in_bucket(self: &Arc<Self>, now: u64) {
+        let ids = self.store.lock().unwrap().to_look(now, LOOKS);
+        if ids.is_empty() || self.options.bucket.is_none() {
+            return;
+        }
+        let (r, names) = (self.clone(), ids.iter().map(|i| hex(i)).collect::<Vec<_>>());
+        let look = move || r.options.bucket.as_ref().map(|b| b.look(&names, now)).unwrap_or_default();
+        let Ok(found) = tokio::task::spawn_blocking(look).await else { return };
+        let mut s = self.store.lock().unwrap();
+        for (id, f) in ids.iter().zip(found) {
+            s.looked(id, f, now);
+        }
+        self.empty_bucket(&mut s, now);
     }
 
     fn empty_bucket(&self, s: &mut Store, now: u64) {

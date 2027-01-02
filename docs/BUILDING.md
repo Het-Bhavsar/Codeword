@@ -46,7 +46,9 @@ Licence: Apache-2.0.
 2. Everything goes through the relay in pieces. Each piece has its own key and its own random-looking place, so the relay cannot tell that pieces belong together by their names. It does see addresses, sizes and times.
 3. The new phone has to confirm that it stored everything. Only then does the old one write down that it gives the account away, and sends the last key. From there the old phone never sends as this account again, and erases itself when the new one answers.
 
-Until step 3 either side can cancel and nothing is lost. After a crash or a lost connection at any step, exactly one phone can use the account; `a_move_cut_off_anywhere_never_loses_or_doubles_the_account` in `node/tests/radio.rs` tries every step. An offer runs out after ten minutes.
+From then on each phone repeats its last word, first after a minute and later every hour, until it hears the answer. That covers a relay that loses something, a phone that is off for days, and restarts. The old phone cannot answer once it is erased, so the new one repeats "done" for a month.
+
+Until step 3 either side can cancel and nothing is lost. After it, only the new phone can use the account, and it can once the last key reaches it. If the old phone is erased or broken before that, the account is gone, except for what the recovery key brings back. The tests in `node/tests/radio.rs` stop either phone at every step, and make the relay lose the last words. An offer runs out after ten minutes.
 
 The PIN, groups, username, files, pinned chats and waiting messages move. The decoy PIN, Face ID or fingerprint, and the language for voice notes do not.
 
