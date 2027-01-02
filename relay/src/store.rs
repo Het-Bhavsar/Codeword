@@ -36,6 +36,12 @@ const LOOK_SECS: u64 = 60;
 const BUCKET_PER_CALLER: usize = 256 << 20;
 /// Nobody can promise more than this part of the bucket without uploading it.
 const UNSEEN_PART: usize = 8;
+/// Nor have more than this part of it waiting for others to fetch,
+const STORED_PART: usize = 4;
+/// nor more than this part of the packets, and of what closed phones wait for.
+const MEMORY_PART: usize = 8;
+/// How many files one caller can promise at once.
+const MAX_PROMISES: usize = 1000;
 const CALLER_SECS: u64 = 3600;
 const LIFETIME: u64 = LIFETIME_HOURS as u64 * 3600;
 /// The log is written afresh once it is this much bigger than what it describes.
@@ -46,6 +52,34 @@ struct Mail {
     raw: Vec<u8>,
     at: u64,
     seq: u64,
+    by: Option<u64>,
+}
+
+/// What one caller takes. Callers are numbers that mean nothing outside this
+/// process, and are never on disk.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct Takes {
+    /// Bytes in the bucket, those of the last hour, and those only promised.
+    stored: usize,
+    recent: usize,
+    unseen: usize,
+    /// How many files are only promised.
+    promises: usize,
+    /// Bytes of packets, and of files that are not in the bucket.
+    memory: usize,
+    /// Mailboxes that closed phones wait for.
+    names: usize,
+}
+
+type Callers = HashMap<u64, Takes>;
+
+fn count(callers: &mut Callers, who: Option<u64>, change: impl FnOnce(&mut Takes)) {
+    let Some(who) = who else { return };
+    let t = callers.entry(who).or_default();
+    change(t);
+    if *t == Takes::default() {
+        callers.remove(&who);
+    }
 }
 
 enum Place {
@@ -62,8 +96,10 @@ struct StoredFile {
     left: u8,
     /// Only promised so far: when to look for it in the bucket.
     look: Option<u64>,
-    /// Who takes this room, for about an hour and never on disk.
+    /// Who takes this room. Unknown after a restart.
     by: Option<u64>,
+    /// Whether it counts for the last hour.
+    is_recent: bool,
     /// The address for uploading it works until then.
     open_until: u64,
     /// Everyone has it. It only takes room until that address runs out.
@@ -79,16 +115,6 @@ impl StoredFile {
             Place::Bucket => 1,
         };
         Some([&id[..], &(self.size as u32).to_be_bytes(), &[self.left, place]].concat())
-    }
-}
-
-/// This file no longer counts for its caller.
-fn give_back(takes: &mut HashMap<u64, (usize, usize)>, f: &mut StoredFile) {
-    let Some(who) = f.by.take() else { return };
-    let Some(t) = takes.get_mut(&who) else { return };
-    *t = (t.0 - f.size, t.1 - if f.look.is_some() { f.size } else { 0 });
-    if t.0 == 0 {
-        takes.remove(&who);
     }
 }
 
@@ -116,8 +142,7 @@ pub struct Store {
     gone: Vec<Name>,
     /// To delete from the bucket once more, and when.
     again: VecDeque<(u64, Name)>,
-    /// For each caller, the room it takes, and how much of it is only promised.
-    takes: HashMap<u64, (usize, usize)>,
+    takes: Callers,
     /// Goes up with each packet, also across restarts.
     seq: u64,
     disk: Option<Disk>,
@@ -139,6 +164,7 @@ struct Push {
     names: Vec<Name>,
     at: u64,
     last: u64,
+    by: Option<u64>,
 }
 
 impl Default for Store {
@@ -187,7 +213,7 @@ impl Store {
         // A crash can leave half an entry at the end.
         while let Some((op, at, data, more)) = entry(rest) {
             match op {
-                b'P' if data.len() > 16 => s.insert(data[..16].try_into().expect("16 bytes"), data[16..].to_vec(), at),
+                b'P' if data.len() > 16 => s.insert(data[..16].try_into().expect("16 bytes"), data[16..].to_vec(), None, at),
                 b'R' => {
                     if let Ok(token) = data.try_into() {
                         s.take(&id_of(&token));
@@ -203,12 +229,12 @@ impl Store {
                     } else if matches!(place, Place::Bucket) || dir.join("files").join(hex(&id)).exists() {
                         // Whether it was ever uploaded is not in the log.
                         let look = matches!(place, Place::Bucket).then_some(now);
-                        s.add_file(id, StoredFile { place, size, at, left: data[20], look, by: None, open_until: 0, is_over: false });
+                        s.add_file(id, StoredFile { place, size, at, left: data[20], look, by: None, is_recent: false, open_until: 0, is_over: false });
                     }
                 }
                 b'T' => {
                     if let Some((token, names)) = read_push(data) {
-                        s.set_push(token, names, at);
+                        s.set_push(token, names, None, at);
                     }
                 }
                 b'D' => {
@@ -274,16 +300,27 @@ impl Store {
     }
 
     pub fn put(&mut self, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
+        self.put_from(None, mailbox, raw, now)
+    }
+
+    /// Whether this caller may take so much more memory.
+    fn has_room(&self, who: Option<u64>, size: usize) -> bool {
+        let taken = who.and_then(|w| self.takes.get(&w)).map_or(0, |t| t.memory);
+        self.bytes + size <= self.max_bytes && (who.is_none() || taken + size <= self.max_bytes / MEMORY_PART)
+    }
+
+    /// `who` is any number for the caller.
+    pub fn put_from(&mut self, who: Option<u64>, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
         let Some(id) = Packet::parse(&raw, now).map(|p| p.id()) else { return false };
         if self.tokens.contains_key(&id) || self.holds(&mailbox, &id) {
             return true;
         }
         let used = self.mail.get(&mailbox).map_or(0, BTreeMap::len);
-        if used >= MAX_PER_MAILBOX || self.bytes + raw.len() > self.max_bytes {
+        if used >= MAX_PER_MAILBOX || !self.has_room(who, raw.len()) {
             return false;
         }
         self.note(b'P', now, &[&mailbox, &raw]);
-        self.insert(mailbox, raw, now);
+        self.insert(mailbox, raw, who, now);
         self.wake(&mailbox);
         true
     }
@@ -297,12 +334,13 @@ impl Store {
         raw.get(6..22).and_then(|i| i.try_into().ok()).is_some_and(|id: PacketId| self.holds(mailbox, &id) || self.tokens.contains_key(&id))
     }
 
-    fn insert(&mut self, mailbox: Name, raw: Vec<u8>, at: u64) {
+    fn insert(&mut self, mailbox: Name, raw: Vec<u8>, by: Option<u64>, at: u64) {
         let id: PacketId = raw[6..22].try_into().expect("checked before it was stored");
         self.seq += 1;
         self.bytes += raw.len();
+        count(&mut self.takes, by, |t| t.memory += raw.len());
         self.at.entry(id).or_default().push(mailbox);
-        self.mail.entry(mailbox).or_default().insert(id, Mail { raw, at, seq: self.seq });
+        self.mail.entry(mailbox).or_default().insert(id, Mail { raw, at, seq: self.seq, by });
     }
 
     pub fn list(&self, mailbox: &Name) -> Vec<&[u8]> {
@@ -329,7 +367,9 @@ impl Store {
 
     fn take_from(&mut self, mailbox: &Name, id: &PacketId) {
         let packets = self.mail.get_mut(mailbox).expect("indexed");
-        self.bytes -= packets.remove(id).expect("indexed").raw.len();
+        let m = packets.remove(id).expect("indexed");
+        self.bytes -= m.raw.len();
+        count(&mut self.takes, m.by, |t| t.memory -= m.raw.len());
         if packets.is_empty() {
             self.mail.remove(mailbox);
         }
@@ -355,7 +395,11 @@ impl Store {
 
     /// `left` phones will fetch it. After the last one it is deleted.
     pub fn put_file(&mut self, id: Name, data: Vec<u8>, left: u8, now: u64) -> bool {
-        if !is_file_size(data.len()) || self.bytes + data.len() > self.max_bytes || self.files.contains_key(&id) {
+        self.put_file_from(None, id, data, left, now)
+    }
+
+    pub fn put_file_from(&mut self, who: Option<u64>, id: Name, data: Vec<u8>, left: u8, now: u64) -> bool {
+        if !is_file_size(data.len()) || !self.has_room(who, data.len()) || self.files.contains_key(&id) {
             return false;
         }
         let size = data.len();
@@ -363,7 +407,7 @@ impl Store {
             Some(d) if std::fs::write(d.dir.join("files").join(hex(&id)), &data).is_ok() => Place::Disk,
             _ => Place::Memory(data),
         };
-        self.add_file(id, StoredFile { place, size, at: now, left, look: None, by: None, open_until: 0, is_over: false });
+        self.add_file(id, StoredFile { place, size, at: now, left, look: None, by: who, is_recent: false, open_until: 0, is_over: false });
         self.note_file(&id);
         true
     }
@@ -373,36 +417,53 @@ impl Store {
     /// number for the caller.
     pub fn expect_file(&mut self, id: Name, size: usize, left: u8, who: u64, now: u64) -> bool {
         if let Some(f) = self.files.get_mut(&id) {
-            if f.size != size || !matches!(f.place, Place::Bucket) {
+            // Nothing stays longer because someone asks again.
+            let until = now + ADDRESS_SECS;
+            if f.size != size || !matches!(f.place, Place::Bucket) || until > f.at + LIFETIME {
                 return false;
             }
-            f.open_until = now + ADDRESS_SECS;
+            f.open_until = until;
             if std::mem::take(&mut f.is_over) {
-                (f.at, f.left) = (now, left);
+                f.left = left;
                 self.note_file(&id);
             }
             return true;
         }
-        let (all, unseen) = self.takes.get(&who).copied().unwrap_or_default();
-        let is_greedy = all + size > BUCKET_PER_CALLER || unseen + size > self.max_bucket / UNSEEN_PART;
+        let t = self.takes.get(&who).copied().unwrap_or_default();
+        let is_greedy = t.recent + size > BUCKET_PER_CALLER
+            || t.unseen + size > self.max_bucket / UNSEEN_PART
+            || t.stored + size > self.max_bucket / STORED_PART
+            || t.promises >= MAX_PROMISES;
         if !is_file_size(size) || is_greedy || self.in_bucket + size > self.max_bucket {
             return false;
         }
-        let t = self.takes.entry(who).or_default();
-        *t = (t.0 + size, t.1 + size);
-        self.add_file(id, StoredFile { place: Place::Bucket, size, at: now, left, look: Some(now + LOOK_SECS), by: Some(who), open_until: now + ADDRESS_SECS, is_over: false });
+        self.add_file(id, StoredFile { place: Place::Bucket, size, at: now, left, look: Some(now + LOOK_SECS), by: Some(who), is_recent: true, open_until: now + ADDRESS_SECS, is_over: false });
         self.note_file(&id);
         true
     }
 
     fn add_file(&mut self, id: Name, f: StoredFile) {
-        *(if matches!(f.place, Place::Bucket) { &mut self.in_bucket } else { &mut self.bytes }) += f.size;
+        let in_bucket = matches!(f.place, Place::Bucket);
+        *(if in_bucket { &mut self.in_bucket } else { &mut self.bytes }) += f.size;
+        count(&mut self.takes, f.by, |t| {
+            if in_bucket {
+                t.stored += f.size;
+                t.recent += if f.is_recent { f.size } else { 0 };
+                t.unseen += if f.look.is_some() { f.size } else { 0 };
+                t.promises += usize::from(f.look.is_some());
+            } else {
+                t.memory += f.size;
+            }
+        });
         self.files.insert(id, f);
     }
 
-    /// Promised files to look for in the bucket now.
+    /// Promised files to look for in the bucket now, the longest due first.
     pub fn to_look(&self, now: u64, max: usize) -> Vec<Name> {
-        self.files.iter().filter(|(_, f)| !f.is_over && f.look.is_some_and(|t| t <= now)).take(max).map(|(id, _)| *id).collect()
+        let due = self.files.iter().filter(|(_, f)| !f.is_over).filter_map(|(id, f)| Some((f.look.filter(|t| *t <= now)?, *id)));
+        let mut due: Vec<_> = due.collect();
+        due.sort_unstable();
+        due.into_iter().take(max).map(|(_, id)| id).collect()
     }
 
     /// What was found there. None if the bucket did not answer.
@@ -411,22 +472,25 @@ impl Store {
         match found {
             Some(true) => {
                 f.look = None;
-                if let Some(t) = f.by.and_then(|w| self.takes.get_mut(&w)) {
-                    t.1 -= f.size;
-                }
+                count(&mut self.takes, f.by, |t| {
+                    t.unseen -= f.size;
+                    t.promises -= 1;
+                });
             }
             Some(false) if f.open_until + UPLOAD_SECS <= now => {
                 self.forget_file(id, now);
                 self.note(b'D', now, &[id]);
             }
-            _ => f.look = Some(now + LOOK_SECS),
+            // Less and less often, or promises that are never kept take all the time.
+            _ => f.look = Some(now + (now - f.at).clamp(LOOK_SECS, UPLOAD_SECS)),
         }
     }
 
-    /// Forgets who uploaded what, unless it may still be on its way.
+    /// What is older than an hour counts only as stored, unless it may still be on its way.
     pub fn forget_callers(&mut self, now: u64) {
-        for f in self.files.values_mut().filter(|f| f.at + CALLER_SECS <= now && f.open_until <= now && f.look.is_none()) {
-            give_back(&mut self.takes, f);
+        for f in self.files.values_mut().filter(|f| f.is_recent && f.at + CALLER_SECS <= now && f.open_until <= now && f.look.is_none()) {
+            f.is_recent = false;
+            count(&mut self.takes, f.by, |t| t.recent -= f.size);
         }
     }
 
@@ -467,9 +531,10 @@ impl Store {
         }
     }
 
-    /// Lets go of files that are over, once nobody can upload them again.
+    /// Lets go of files that are over, once nobody can upload them again, and of old ones.
     pub fn close(&mut self, now: u64) {
-        let over: Vec<Name> = self.files.iter().filter(|(_, f)| f.is_over && f.open_until <= now).map(|(id, _)| *id).collect();
+        let over = self.files.iter().filter(|(_, f)| f.is_over && f.open_until <= now || f.at + LIFETIME <= now);
+        let over: Vec<Name> = over.map(|(id, _)| *id).collect();
         for id in over {
             self.forget_file(&id, now);
         }
@@ -482,9 +547,19 @@ impl Store {
     }
 
     fn forget_file(&mut self, id: &Name, now: u64) {
-        let Some(mut f) = self.files.remove(id) else { return };
-        give_back(&mut self.takes, &mut f);
-        *(if matches!(f.place, Place::Bucket) { &mut self.in_bucket } else { &mut self.bytes }) -= f.size;
+        let Some(f) = self.files.remove(id) else { return };
+        let in_bucket = matches!(f.place, Place::Bucket);
+        *(if in_bucket { &mut self.in_bucket } else { &mut self.bytes }) -= f.size;
+        count(&mut self.takes, f.by, |t| {
+            if in_bucket {
+                t.stored -= f.size;
+                t.recent -= if f.is_recent { f.size } else { 0 };
+                t.unseen -= if f.look.is_some() { f.size } else { 0 };
+                t.promises -= usize::from(f.look.is_some());
+            } else {
+                t.memory -= f.size;
+            }
+        });
         match (f.place, &self.disk) {
             (Place::Disk, Some(d)) => drop(std::fs::remove_file(d.dir.join("files").join(hex(id)))),
             (Place::Bucket, _) => {
@@ -566,20 +641,28 @@ impl Store {
     /// From now on, wakes the phone with this token for these mailboxes only.
     /// For none at all, it forgets the token.
     pub fn push(&mut self, token: &[u8], names: &[Name], now: u64) -> bool {
-        let old = self.push_of.get(token).map_or(0, |n| self.pushes[n].names.len());
-        if self.push_names.len() - old + names.len() > MAX_PUSH_NAMES {
+        self.push_from(None, token, names, now)
+    }
+
+    pub fn push_from(&mut self, who: Option<u64>, token: &[u8], names: &[Name], now: u64) -> bool {
+        let old = self.push_of.get(token).map(|n| &self.pushes[n]);
+        let of = |who: u64| self.takes.get(&who).map_or(0, |t| t.names) - old.filter(|p| p.by == Some(who)).map_or(0, |p| p.names.len());
+        if self.push_names.len() - old.map_or(0, |p| p.names.len()) + names.len() > MAX_PUSH_NAMES
+            || who.is_some_and(|w| of(w) + names.len() > MAX_PUSH_NAMES / MEMORY_PART)
+        {
             return false;
         }
-        self.set_push(token, names, now);
+        self.set_push(token, names, who, now);
         self.note(b'T', now, &[&[token.len() as u8], token, names.as_flattened()]);
         true
     }
 
-    fn set_push(&mut self, token: &[u8], names: &[Name], at: u64) {
+    fn set_push(&mut self, token: &[u8], names: &[Name], by: Option<u64>, at: u64) {
         let mut last = 0;
         if let Some(n) = self.push_of.remove(token) {
             let old = self.pushes.remove(&n).expect("indexed");
             last = old.last;
+            count(&mut self.takes, old.by, |t| t.names -= old.names.len());
             for m in old.names {
                 self.push_names.remove(&(m, n));
             }
@@ -589,7 +672,8 @@ impl Store {
             self.next_push += 1;
             self.push_names.extend(names.iter().map(|m| (*m, n)));
             self.push_of.insert(token.into(), n);
-            self.pushes.insert(n, Push { token: token.into(), names: names.into(), at, last });
+            self.pushes.insert(n, Push { token: token.into(), names: names.into(), at, last, by });
+            count(&mut self.takes, by, |t| t.names += names.len());
         }
     }
 
@@ -610,7 +694,7 @@ impl Store {
     pub fn clean(&mut self, now: u64) {
         let old: Vec<Vec<u8>> = self.pushes.values().filter(|p| p.at + PUSH_LIFETIME <= now).map(|p| p.token.clone()).collect();
         for t in old {
-            self.set_push(&t, &[], now);
+            self.set_push(&t, &[], None, now);
         }
         let old: Vec<(Name, PacketId)> = self
             .mail
@@ -626,10 +710,7 @@ impl Store {
             }
         }
         self.tokens.retain(|_, (_, t)| *t + LIFETIME > now);
-        let old: Vec<Name> = self.files.iter().filter(|(_, f)| f.at + LIFETIME <= now && f.open_until <= now).map(|(id, _)| *id).collect();
-        for id in old {
-            self.forget_file(&id, now);
-        }
+        self.close(now);
         let live: u64 = self.mail.values().flat_map(BTreeMap::values).map(|m| m.raw.len() as u64 + 29).sum();
         let live = live + self.pushes.values().map(|p| (p.names.len() * 16 + p.token.len() + 14) as u64).sum::<u64>();
         if self.disk.as_ref().is_some_and(|d| d.written > live + SLACK)
@@ -800,6 +881,7 @@ mod tests {
             }
         }
         assert_eq!((s.in_bucket, s.files.len(), s.takes.len()), (MAX_SEALED, 1, 1));
+        assert_eq!((s.takes[&8].unseen, s.takes[&8].promises), (0, 0));
         // A bucket that does not answer deletes nothing.
         assert!(s.expect_file(id(5), MAX_SEALED, 1, 7, NOW));
         s.looked(&id(5), None, NOW + 2 * UPLOAD_SECS);
@@ -817,7 +899,11 @@ mod tests {
         }
         assert!(held <= BUCKET_PER_CALLER && held > BUCKET_PER_CALLER / 2);
         s.forget_callers(NOW + CALLER_SECS);
-        assert!(s.takes.is_empty());
+        assert_eq!(s.takes[&9], Takes { stored: held, ..Default::default() });
+        for i in 10..2000 {
+            s.done(&id(i), NOW + CALLER_SECS);
+        }
+        assert_eq!(s.takes.len(), 1);
         for i in 3000..4000 {
             let now = NOW + CALLER_SECS + u64::from(i) * 8;
             s.close(now);
@@ -825,7 +911,7 @@ mod tests {
             s.done(&id(i), now + 1);
         }
         s.close(NOW + 99_999);
-        assert!(s.takes.is_empty());
+        assert_eq!((s.takes.len(), s.takes[&8].stored), (1, MAX_SEALED));
     }
 
     #[test]
@@ -863,15 +949,105 @@ mod tests {
             assert!(s.expect_file(id(5000), MAX_SEALED, 1, 9, now));
             s.looked(&id(5000), Some(false), now);
             s.forget_callers(now);
-            assert_eq!(s.takes[&9], (MAX_SEALED, MAX_SEALED));
+            let all = MAX_SEALED;
+            assert_eq!(s.takes[&9], Takes { stored: all, recent: all, unseen: all, promises: 1, ..Default::default() });
         }
-        // Nor does its age, while an address for it works.
-        let late = NOW + 2 * CALLER_SECS + LIFETIME;
-        assert!(s.expect_file(id(5000), MAX_SEALED, 1, 9, late));
-        s.clean(late + 1);
-        assert!(s.is_in_bucket(&id(5000)).is_some());
-        s.clean(late + ADDRESS_SECS);
-        assert!(s.is_in_bucket(&id(5000)).is_none());
+        // Nor does it keep the file any longer, also if everyone had it in between.
+        let end = NOW + 2 * CALLER_SECS + LIFETIME;
+        for t in (9 * CALLER_SECS..2 * LIFETIME).step_by(100) {
+            let now = NOW + 2 * CALLER_SECS + t;
+            if now >= end {
+                break;
+            }
+            assert_eq!(s.expect_file(id(5000), MAX_SEALED, 1, 9, now), now + ADDRESS_SECS <= end);
+            s.done(&id(5000), now);
+            s.close(now);
+        }
+        s.close(end);
+        assert!(s.files.is_empty() && s.takes.is_empty() && s.in_bucket == 0);
+    }
+
+    /// As the relay does it every 30 seconds.
+    fn sweep(s: &mut Store, now: u64, is_there: impl Fn(&Name) -> bool) -> Vec<Name> {
+        let all = s.to_look(now, 300);
+        for id in &all {
+            s.looked(id, Some(is_there(id)), now);
+        }
+        s.close(now);
+        if now % 600 == 0 {
+            s.clean(now);
+            s.forget_callers(now);
+        }
+        all
+    }
+
+    #[test]
+    fn one_patient_caller_cannot_fill_the_relay() {
+        let id = |n: u32| -> Name { [&n.to_be_bytes()[..], &[0; 12]].concat().try_into().unwrap() };
+        let mut s = Store::new(1 << 20);
+        s.max_bucket = 1 << 30;
+        let (mut n, mut raw) = (0, packet(5));
+        for t in (0..10 * 86400).step_by(30) {
+            let now = NOW + t;
+            while s.expect_file(id(n), MAX_SEALED, 1, 7, now) {
+                n += 1;
+            }
+            if t % 90 == 0 {
+                for i in 0..n {
+                    s.expect_file(id(i), MAX_SEALED, 1, 7, now);
+                }
+            }
+            sweep(&mut s, now, |_| true);
+            assert!(s.in_bucket <= s.max_bucket / STORED_PART);
+            assert!(s.files.values().all(|f| f.at + LIFETIME > now), "nothing stays longer");
+        }
+        // The same with packets.
+        let mut n = 0u32;
+        loop {
+            raw[30..34].copy_from_slice(&n.to_be_bytes());
+            raw[6..10].copy_from_slice(&n.to_be_bytes());
+            if !s.put_from(Some(7), id(n), raw.clone(), NOW) {
+                break;
+            }
+            n += 1;
+        }
+        assert_eq!(s.bytes, s.max_bytes / MEMORY_PART / 192 * 192);
+        raw[6] = 99;
+        assert!(s.put_from(Some(8), id(n), raw, NOW), "others can still write");
+        // And with closed phones.
+        let names: Vec<Name> = (0..MAX_PUSH_NAMES as u32 / 80).map(id).collect();
+        let more = (0..99).filter(|t| s.push_from(Some(7), &[*t; 32], &names, NOW)).count();
+        assert_eq!(more, 10);
+        assert!(s.push_from(Some(7), &[0; 32], &names, NOW), "instead of its own");
+        assert!(s.push_from(Some(8), &[200; 32], &names, NOW));
+        s.clean(NOW + 20 * 86400);
+        assert!(s.takes.is_empty() && s.bytes == 0);
+    }
+
+    #[test]
+    fn promises_do_not_hide_what_others_upload() {
+        let id = |n: u32| -> Name { [&n.to_be_bytes()[..], &[0; 12]].concat().try_into().unwrap() };
+        let mut s = Store::new(MAX_BYTES);
+        s.max_bucket = 1 << 30;
+        let mut n = 0;
+        for who in 0..4 {
+            while s.expect_file(id(n), PIECE + 16, 1, who, NOW) {
+                n += 1;
+            }
+        }
+        assert_eq!(n as usize, 4 * MAX_PROMISES);
+        let real = |i: &Name| i[0] == 9;
+        for i in 0..20 {
+            assert!(s.expect_file(id((9 << 24) + i), PIECE + 16, 1, 100 + u64::from(i), NOW));
+        }
+        let mut seen = 0;
+        for t in (30..1200).step_by(30) {
+            for i in 0..n {
+                s.expect_file(id(i), PIECE + 16, 1, 0, NOW + t);
+            }
+            seen += sweep(&mut s, NOW + t, real).iter().filter(|i| real(i)).count();
+        }
+        assert_eq!(seen, 20);
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! everyone it was for has it, and both after 72 hours at the latest. It has no
 //! accounts, logs nothing about anyone and cannot tell who a mailbox belongs
 //! to. Callers' addresses are held in memory for up to an hour, only to slow
-//! down floods, and so is how much each of them puts into the bucket.
+//! down floods. So that nobody can fill it up, it also holds in memory how much
+//! of what is waiting came from the same caller, under a number made up anew at
+//! each start.
 //!
 //! PUT  /m/{mailbox}   store a packet      GET /m/{mailbox}  list its packets
 //! POST /m             list the packets of several mailboxes
@@ -271,6 +273,8 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         if (&method, kind) == (&Method::POST, "w") {
             return self.wait(&body, who).await;
         }
+        // The store limits how much room each caller takes.
+        let by = self.salt.hash_one(who);
         let mut s = self.store.lock().unwrap();
         let stored = |ok| Some((if ok { 200 } else { 403 }, vec![]));
         match (&method, kind) {
@@ -278,7 +282,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
             (&Method::PUT, "m") => {
                 let mailbox = unhex(name)?;
                 let is_new = !s.knows(&mailbox, &body);
-                let ok = s.put(mailbox, body.to_vec(), now);
+                let ok = s.put_from(Some(by), mailbox, body.to_vec(), now);
                 if ok && is_new && url.query() == Some("alert") && let Some(a) = &self.options.apple {
                     for token in s.to_wake(&mailbox, now) {
                         self.options.budget.count(push::COST);
@@ -299,7 +303,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
                 if self.options.apple.is_none() {
                     return Some((404, vec![]));
                 }
-                stored(names.len() <= MAX_WAIT_NAMES && s.push(token, names, now))
+                stored(names.len() <= MAX_WAIT_NAMES && s.push_from(Some(by), token, names, now))
             }
             (&Method::GET, "m") => Some((200, framed(s.list(&unhex(name)?)))),
             (&Method::POST, "m") if body.len() % 16 == 0 && body.len() <= 16 * MAX_ASK => {
@@ -314,8 +318,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
                 let (id, size) = (unhex(name)?, u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize);
                 let &[left] = body.get(4..)? else { return None };
                 let Some(b) = &self.options.bucket else { return Some((200, format!("/f/{name}?for={left}").into_bytes())) };
-                // The store limits how much room each caller takes.
-                Some(if s.expect_file(id, size, left, self.salt.hash_one(who), now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
+                Some(if s.expect_file(id, size, left, by, now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
             }
             (&Method::GET, "l") => Some(match (s.is_in_bucket(&unhex(name)?), &self.options.bucket) {
                 (Some(true), Some(b)) => (200, b.download(name, now).into_bytes()),
@@ -326,7 +329,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
                 let left = url.query().and_then(|q| q.strip_prefix("for=")).map_or(Some(0), |n| n.parse().ok())?;
                 // Said twice if the first answer got lost.
                 let id = unhex(name)?;
-                stored(s.is_in_bucket(&id) == Some(false) || s.put_file(id, body.to_vec(), left, now))
+                stored(s.is_in_bucket(&id) == Some(false) || s.put_file_from(Some(by), id, body.to_vec(), left, now))
             }
             (&Method::GET, "f") => Some(s.file(&unhex(name)?).map_or((404, vec![]), |d| (200, d))),
             (&Method::POST, "d") if body.len() % 16 == 0 => {
