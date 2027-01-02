@@ -154,9 +154,11 @@ fn strangers_meet_by_name_then_chat_and_share_a_photo() {
     for (from, to, who, text) in [(&asha, &ben, to_ben, "hello over the relay"), (&ben, &asha, to_asha, "and back again")] {
         let t = Instant::now();
         let id = from.cmd(json!({"cmd": "send", "contact": who, "text": text}))["msg"].clone();
+        let sent = from.until("tick", |e| e["type"] == "sent" && e["msg"] == id).0;
         let at = to.until("text", |e| e["text"] == text).0;
         let got = from.until("receipt", |e| e["type"] == "delivered" && e["msg"] == id).0;
-        println!("text there after {:?}, receipt after {:?}", at - t, got - t);
+        println!("one tick after {:?}, text there after {:?}, two ticks after {:?}", sent - t, at - t, got - t);
+        assert_eq!(from.0.seen.lock().unwrap().events.iter().filter(|e| e.1["type"] == "sent" && e.1["msg"] == id).count(), 1);
     }
     let t = Instant::now();
     asha.cmd_with(json!({"cmd": "send_file", "contact": to_ben, "name": "chat.png", "mime": "image/png", "caption": "a photo"}), &big);

@@ -589,6 +589,7 @@ impl Node {
                 }
                 v
             }
+            Event::Sent { contact, id } => json!({"type": "sent", "contact": contact, "msg": hex(&id)}),
             Event::Delivered { contact, id } => json!({"type": "delivered", "contact": contact, "msg": hex(&id)}),
             Event::Expired { contact, id } => json!({"type": "expired", "contact": contact, "msg": hex(&id)}),
             Event::Nearby { contact } => json!({"type": "nearby", "contact": contact, "name": self.name_of(contact)}),

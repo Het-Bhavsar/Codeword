@@ -15,7 +15,8 @@ import 'people.dart';
 import 'phone.dart';
 import 'store.dart';
 
-/// A clock until it gets there, two ticks once it has, an eye once read.
+/// A clock at first, one tick once the relay has it, two once their phone
+/// does, and an eye once read.
 class Ticks extends StatelessWidget {
   const Ticks(this.state, {super.key, required this.color, required this.failed});
 
@@ -26,6 +27,7 @@ class Ticks extends StatelessWidget {
   Widget build(BuildContext context) {
     final (icon, size, label) = switch (state) {
       MsgState.waiting => (Icons.schedule, 15.0, 'Waiting to be delivered'),
+      MsgState.sent => (Icons.done, 16.0, 'Sent'),
       MsgState.delivered => (Icons.done_all, 17.0, 'Delivered'),
       MsgState.read => (Icons.visibility, 16.0, 'Read'),
       MsgState.failed => (Icons.error_outline, 17.0, 'Not delivered'),
@@ -561,6 +563,7 @@ class _ChatPageState extends State<ChatPage> {
 /// Where one's newest message is, in a word.
 String _stateText(ChatStore s, Chat c, Msg m) => switch (s.stateOf(c, m)) {
   MsgState.read => 'Read',
+  MsgState.sent => 'Sent',
   MsgState.delivered => 'Delivered',
   MsgState.failed => 'Not delivered',
   MsgState.waiting =>
@@ -581,8 +584,9 @@ String _pathOf(ChatStore s, Chat c, Msg m) {
   }
   final state = s.stateOf(c, m);
   if (state == MsgState.failed) return 'It did not get there in time. Send it again.';
-  if (state == MsgState.waiting) {
+  if (state == MsgState.waiting || state == MsgState.sent) {
     final have = c.isGroup && m.delivered.isNotEmpty ? '${m.delivered.length} of ${s.groups[c.group]?.members.length} have it. ' : '';
+    if (state == MsgState.sent) return '${have}It is sealed and waiting at the relay, which can\'t read it. It gets there when their phone is online.';
     return '${have}It goes when they come into Bluetooth range, or over the internet when that works.';
   }
   final word = state == MsgState.read ? 'Read' : 'Delivered';

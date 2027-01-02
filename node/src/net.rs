@@ -317,10 +317,12 @@ impl Node {
         let (mut out, mut events) = (vec![], vec![]);
         match job {
             Net::Post { id, .. } => {
-                self.engine.on_posted(id);
+                events.extend(self.engine.on_posted(id));
                 // Once all are there, ask at once to hear when they arrive.
                 if !self.requests.values().any(|j| matches!(j, Job::Net(Net::Post { .. }))) {
-                    return self.exchange(now);
+                    let mut actions = self.finish(out, events, now);
+                    actions.extend(self.exchange(now));
+                    return actions;
                 }
             }
             Net::Fetch { .. } => {

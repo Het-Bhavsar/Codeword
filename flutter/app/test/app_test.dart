@@ -355,9 +355,15 @@ void main() {
     await tester.pumpAndSettle();
     await type(tester, 'hello');
     expect(ticks(tester).state, MsgState.waiting);
+    p.event({'type': 'sent', 'contact': 1, 'msg': 'm1'});
+    await tester.pumpAndSettle();
+    expect(ticks(tester).state, MsgState.sent);
     p.event({'type': 'delivered', 'contact': 1, 'msg': 'm1'});
     await tester.pumpAndSettle();
     expect(ticks(tester).state, MsgState.delivered);
+    p.event({'type': 'sent', 'contact': 1, 'msg': 'm1'});
+    await tester.pumpAndSettle();
+    expect(ticks(tester).state, MsgState.delivered, reason: 'never back to one tick');
     p.event({'type': 'read', 'contact': 1, 'msg': 'x', 'to': 'm1'});
     await tester.pumpAndSettle();
     expect(ticks(tester).state, MsgState.read);
@@ -438,6 +444,9 @@ void main() {
     p.event({'type': 'delivered', 'contact': 1, 'msg': 'm1'});
     await tester.pumpAndSettle();
     expect(ticks(tester).state, MsgState.waiting);
+    p.event({'type': 'sent', 'contact': 2, 'msg': 'm1'});
+    await tester.pumpAndSettle();
+    expect(ticks(tester).state, MsgState.sent, reason: 'one has it, and the relay holds the other one');
     p.event({'type': 'delivered', 'contact': 2, 'msg': 'm1'});
     await tester.pumpAndSettle();
     expect(ticks(tester).state, MsgState.delivered);

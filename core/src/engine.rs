@@ -143,6 +143,8 @@ pub struct Letter {
 pub enum Event {
     /// Every message is scanned. No warnings does not mean safe.
     Message { contact: ContactId, letter: Letter, warnings: Vec<Finding> },
+    /// The relay has it, and the other phone may not yet.
+    Sent { contact: ContactId, id: MsgId },
     Delivered { contact: ContactId, id: MsgId },
     /// Not delivered within 72 hours.
     Expired { contact: ContactId, id: MsgId },
@@ -1447,10 +1449,13 @@ impl Engine {
         build(c.send_keys(), 0, &m.to_parts().1, 0).is_some_and(|(_, raw)| raw.len() <= satellite::MAX_PACKET)
     }
 
-    pub fn on_posted(&mut self, id: PacketId) {
-        if let Some(p) = self.outbox.get_mut(&id) {
-            p.posted = true;
-        }
+    /// Says so once for each text or file, and not for reactions and the like.
+    pub fn on_posted(&mut self, id: PacketId) -> Option<Event> {
+        let p = self.outbox.get_mut(&id)?;
+        let first = !std::mem::replace(&mut p.posted, true);
+        let (contact, id, loud) = (p.contact, p.msg, p.weight == Weight::Loud);
+        let contact = self.who(contact);
+        (first && loud && contact != ME).then_some(Event::Sent { contact, id })
     }
 
     /// Tries again much sooner than if the relay had lost it.

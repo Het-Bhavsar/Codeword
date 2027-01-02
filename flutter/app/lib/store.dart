@@ -11,7 +11,7 @@ import 'look.dart' show hasTor, homeNames, homeRelay, namesOffIn;
 import 'media.dart' show voiceOf;
 import 'phone.dart';
 
-enum MsgState { waiting, delivered, read, failed }
+enum MsgState { waiting, sent, delivered, read, failed }
 
 class Attachment {
   Attachment(this.id, this.name, this.mime, this.size, this.stored);
@@ -58,6 +58,7 @@ class Msg {
   bool deleted = false;
 
   // For one's own messages.
+  Set<int> sent = {};
   Set<int> delivered = {};
   bool read = false;
   bool failed = false;
@@ -83,6 +84,7 @@ class Msg {
     if (reactions.isNotEmpty) 'react': {for (final r in reactions.entries) '${r.key}': r.value},
     if (edited) 'edited': true,
     if (deleted) 'deleted': true,
+    if (sent.isNotEmpty) 'sent': sent.toList(),
     if (delivered.isNotEmpty) 'got': delivered.toList(),
     if (read) 'read': true,
     if (failed) 'failed': true,
@@ -106,6 +108,7 @@ class Msg {
       ..reactions = {for (final r in ((j['react'] as Map<String, dynamic>?) ?? {}).entries) int.parse(r.key): r.value as String}
       ..edited = j['edited'] == true
       ..deleted = j['deleted'] == true
+      ..sent = {...?(j['sent'] as List?)?.cast<int>()}
       ..delivered = {...?(j['got'] as List?)?.cast<int>()}
       ..read = j['read'] == true
       ..failed = j['failed'] == true
@@ -605,7 +608,9 @@ class ChatStore extends ChangeNotifier {
     if (m.failed) return MsgState.failed;
     if (m.read) return MsgState.read;
     final all = c.isGroup ? groups[c.group]?.members ?? [] : [c.contact!];
-    return all.isNotEmpty && m.delivered.containsAll(all) ? MsgState.delivered : MsgState.waiting;
+    if (all.isEmpty) return MsgState.waiting;
+    if (m.delivered.containsAll(all)) return MsgState.delivered;
+    return all.every((c) => m.sent.contains(c) || m.delivered.contains(c)) ? MsgState.sent : MsgState.waiting;
   }
 
   // Starting and locking.
@@ -1341,6 +1346,7 @@ class ChatStore extends ChangeNotifier {
         for (final x in [..._early]) {
           final about = switch (x) {
             MeshChange() => x.messageId,
+            MeshSent() => x.messageId,
             MeshDelivered() => x.messageId,
             _ => '',
           };
@@ -1383,6 +1389,12 @@ class ChatStore extends ChangeNotifier {
             m.warnings.addAll(e.warnings);
             if (isWritingAll && !m.isMine && voiceOf(m.file) != null) writeOut(m).ignore();
           }
+        }
+      case MeshSent():
+        if (_mine(e.messageId) case final m?) {
+          m.sent.add(e.contact);
+        } else if (e.contact != tool) {
+          _wait(e);
         }
       case MeshDelivered():
         if (_told[e.contact]?.$2.remove(e.messageId) ?? false) return;

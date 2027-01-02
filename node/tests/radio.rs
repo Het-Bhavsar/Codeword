@@ -1387,7 +1387,9 @@ impl Air {
 
     /// The last thing that was uploaded disappears.
     fn lose_last_piece(&mut self) {
-        let at = self.wire.windows(3).rposition(|w| w == b"/u/").unwrap() + 3;
+        // Sealed bytes can look like the start of one by chance.
+        let is_one = |w: &[u8]| w.starts_with(b"/u/") && w[3..].iter().all(u8::is_ascii_hexdigit);
+        let at = self.wire.windows(35).rposition(is_one).unwrap() + 3;
         let id: Vec<u8> = (0..16).map(|i| u8::from_str_radix(std::str::from_utf8(&self.wire[at + i * 2..at + i * 2 + 2]).unwrap(), 16).unwrap()).collect();
         http("POST", &format!("{}/d", self.relay.as_ref().unwrap()), &id).unwrap();
     }

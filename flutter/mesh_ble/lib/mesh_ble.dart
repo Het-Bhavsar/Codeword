@@ -228,6 +228,7 @@ sealed class MeshEvent {
       'history' => MeshHistory(id, e['file'] as String),
       'group' => MeshGroupChanged(id, e['group'] as String),
       'locked_message' => MeshLockedMessage(id),
+      'sent' => MeshSent(id, contact, message),
       'delivered' => MeshDelivered(id, contact, message, via),
       'expired' => MeshExpired(id, contact, message),
       'unreadable' => MeshUnreadable(id, contact),
@@ -436,6 +437,13 @@ class MeshHelp {
 /// Something arrived while locked. It comes in full after [MeshBle.unlock].
 class MeshLockedMessage extends MeshEvent {
   const MeshLockedMessage(super.id);
+}
+
+/// The relay has this message, and the other phone may not yet.
+class MeshSent extends MeshEvent {
+  const MeshSent(super.id, this.contact, this.messageId);
+  final int contact;
+  final String messageId;
 }
 
 class MeshDelivered extends MeshEvent {
