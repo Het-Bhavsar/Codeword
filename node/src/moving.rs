@@ -207,6 +207,17 @@ impl Mover {
         c.sent += 1;
     }
 
+    /// Pieces can arrive out of order. Only the newest is the last word.
+    fn keep_last(&mut self, p: Piece, now: u64) {
+        if self.last.as_ref().is_none_or(|l| l.n < p.n) {
+            self.last = Some(Piece { bytes: 0, ..p });
+        }
+        if self.out.is_empty() {
+            self.again_at = now + self.gap;
+            self.gap = (self.gap * 2).min(AGAIN_MAX);
+        }
+    }
+
     fn is_stuck(&self, now: u64) -> bool {
         self.out.iter().filter_map(|p| p.asked).chain(self.reading).any(|at| now > at + STUCK_SECS)
     }
@@ -481,9 +492,8 @@ impl Node {
                     (MoveJob::Put(_), Some(_)) => {
                         let p = m.out.remove(i).expect("found");
                         m.done += p.bytes;
-                        if matches!(m.step, Step::Last) && m.out.is_empty() {
-                            (m.last, m.again_at) = (Some(Piece { bytes: 0, ..p }), now + m.gap);
-                            m.gap = (m.gap * 2).min(AGAIN_MAX);
+                        if matches!(m.step, Step::Last) {
+                            m.keep_last(p, now);
                         }
                         actions.extend(self.on_sent(now));
                     }
@@ -642,5 +652,32 @@ impl Node {
         actions.extend(self.save(now));
         actions.push(told("arrived"));
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_word_is_the_newest_in_whatever_order_they_arrive() {
+        for done_first in [true, false] {
+            let channel = Channel::new("http://relay", false, false, &[1; 32], &[2; 32], &[3; 32], &[4; 32]);
+            let mut m = Mover::new(Step::Last, Some(channel));
+            let sent = |m: &mut Mover, n: u32| {
+                let p = m.out.remove(m.out.iter().position(|p| p.n == n).unwrap()).unwrap();
+                m.keep_last(p, 1000);
+            };
+            m.say(Msg::All);
+            sent(&mut m, 0);
+            // It is being said again when the next word comes.
+            m.out.extend(m.last.take());
+            m.say(Msg::Done);
+            for n in if done_first { [1, 0] } else { [0, 1] } {
+                assert!(m.again_at == 1000 + AGAIN_SECS, "not before all are sent");
+                sent(&mut m, n);
+            }
+            assert_eq!((m.last.as_ref().unwrap().n, m.again_at), (1, 1000 + 2 * AGAIN_SECS));
+        }
     }
 }

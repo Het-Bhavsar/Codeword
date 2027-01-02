@@ -200,8 +200,8 @@ fn store(book: &Mutex<Book>, file: &Path) {
 fn caller(req: &Request, header: Option<&str>) -> String {
     let told = header.and_then(|h| req.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(h)));
     match told {
-        Some(h) => h.value.as_str().chars().take(64).collect(),
-        None => req.remote_addr().map_or_else(String::new, |a| a.ip().to_string()),
+        Some(h) => mesh_relay::caller(h.value.as_str()),
+        None => req.remote_addr().map_or_else(String::new, |a| mesh_relay::caller(&a.ip().to_string())),
     }
 }
 

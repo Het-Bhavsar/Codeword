@@ -9,8 +9,6 @@ use std::time::Duration;
 
 /// How long a signed address works.
 const SECS: u64 = 3600;
-/// For uploads it is shorter, because the room is kept free until then.
-const UPLOAD: u64 = crate::store::UPLOAD_SECS - 300;
 
 pub struct Bucket {
     host: String,
@@ -76,7 +74,7 @@ impl Bucket {
 
     /// Takes exactly `size` bytes, because the length is signed too.
     pub fn upload(&self, name: &str, size: usize, now: u64) -> String {
-        self.sign("PUT", &format!("/f/{name}"), "", Some(size), UPLOAD, now)
+        self.sign("PUT", &format!("/f/{name}"), "", Some(size), crate::store::ADDRESS_SECS, now)
     }
 
     pub fn download(&self, name: &str, now: u64) -> String {

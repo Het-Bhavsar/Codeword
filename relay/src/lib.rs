@@ -19,7 +19,8 @@
 //! PUT /m/{mailbox}?alert is for a packet that a person should hear about.
 //! Without it, closed phones are left alone.
 //!
-//! Files go to a bucket, with addresses that work for an hour. Without a
+//! Files go to a bucket, with addresses that the relay
+//! signs. Those for uploading work for two minutes, the others for an hour. Without a
 //! bucket they come here: PUT /f/{id}?for=2 and GET /f/{id}.
 //!
 //! A wait is phone(8) since(8) count(2), then that many mailboxes, then the
@@ -41,7 +42,7 @@ use mesh_core::engine::MAX_ASK;
 use mesh_core::packet::SIZES;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -168,6 +169,16 @@ struct Relay<C> {
     salt: RandomState,
 }
 
+/// Who an address stands for. One home or server has a whole block of IPv6
+/// addresses, and can use a new one for each request.
+pub fn caller(address: &str) -> String {
+    match address.trim().parse::<IpAddr>().map(|a| a.to_canonical()) {
+        Ok(IpAddr::V6(a)) => a.segments()[..4].iter().map(|s| format!("{s:x}:")).collect(),
+        Ok(a) => a.to_string(),
+        Err(_) => address.chars().take(64).collect(),
+    }
+}
+
 /// Runs until the process ends.
 pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Send + Sync + 'static, options: Options) {
     let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), clock, options, salt: RandomState::new() });
@@ -182,6 +193,11 @@ pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -
                 tokio::time::sleep(r.options.sweep).await;
                 let now = (r.clock)();
                 r.look_in_bucket(now).await;
+                {
+                    let mut s = r.store.lock().unwrap();
+                    s.close(now);
+                    r.empty_bucket(&mut s, now);
+                }
                 if now < cleaned + 600 {
                     continue;
                 }
@@ -223,7 +239,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
     async fn answer(&self, req: Request<Incoming>, from: String) -> Response<Full<Bytes>> {
         let now = (self.clock)();
         let who = self.options.header.as_ref().and_then(|h| req.headers().get(h)).and_then(|v| v.to_str().ok());
-        let who = who.map_or(from, |w| w.chars().take(64).collect());
+        let who = caller(who.unwrap_or(&from));
         let (code, body) = if self.options.budget.is_spent(now) {
             tokio::time::sleep(REFUSED_WAIT).await;
             (503, vec![])
@@ -421,6 +437,15 @@ fn framed(packets: Vec<&[u8]>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_of_addresses_is_one_caller() {
+        assert_eq!(caller("2001:db8:1:2::1"), caller("2001:DB8:1:2:ffff:1:2:3"));
+        assert_ne!(caller("2001:db8:1:2::1"), caller("2001:db8:1:3::1"));
+        assert_eq!(caller("::ffff:1.2.3.4"), caller(" 1.2.3.4"));
+        assert_ne!(caller("1.2.3.4"), caller("1.2.3.5"));
+        assert_eq!(caller(&"é".repeat(99)).chars().count(), 64);
+    }
 
     #[test]
     fn a_flood_is_slowed_and_others_are_not() {

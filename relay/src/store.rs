@@ -6,7 +6,7 @@ use mesh_core::attachment::{MAX_SEALED, PIECE};
 use mesh_core::crypto::{PacketId, Token, id_of};
 use mesh_core::packet::{LIFETIME_HOURS, Packet};
 use mesh_core::satellite;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,9 +22,14 @@ const PUSH_LIFETIME: u64 = 14 * 86400;
 const MAX_PUSH_NAMES: usize = 500_000;
 /// The notice says the same each time, so one is enough for a burst.
 const PUSH_GAP: u64 = 3;
-/// A phone has this long to put a promised file into the bucket. Longer than
-/// the address for it works.
-pub const UPLOAD_SECS: u64 = 900;
+/// A phone has this long to start putting a file into the bucket. Until then
+/// its room stays taken, even if the phone says that the file arrived.
+pub const ADDRESS_SECS: u64 = 120;
+/// How much longer a slow upload may take.
+const UPLOAD_SECS: u64 = 900;
+/// Something uploaded very slowly can turn up after its file was deleted. So it
+/// is deleted once more, this long after.
+const AGAIN_SECS: u64 = 3600;
 /// How soon to look whether it did.
 const LOOK_SECS: u64 = 60;
 /// How much room one caller can take in an hour. What arrived no longer counts.
@@ -57,8 +62,12 @@ struct StoredFile {
     left: u8,
     /// Only promised so far: when to look for it in the bucket.
     look: Option<u64>,
-    /// Who takes this room, for an hour at most and never on disk.
+    /// Who takes this room, for about an hour and never on disk.
     by: Option<u64>,
+    /// The address for uploading it works until then.
+    open_until: u64,
+    /// Everyone has it. It only takes room until that address runs out.
+    is_over: bool,
 }
 
 impl StoredFile {
@@ -105,6 +114,8 @@ pub struct Store {
     pub max_bucket: usize,
     in_bucket: usize,
     gone: Vec<Name>,
+    /// To delete from the bucket once more, and when.
+    again: VecDeque<(u64, Name)>,
     /// For each caller, the room it takes, and how much of it is only promised.
     takes: HashMap<u64, (usize, usize)>,
     /// Goes up with each packet, also across restarts.
@@ -149,6 +160,7 @@ impl Store {
             max_bucket: MAX_BYTES,
             in_bucket: 0,
             gone: vec![],
+            again: VecDeque::new(),
             takes: HashMap::new(),
             seq: 0,
             disk: None,
@@ -191,7 +203,7 @@ impl Store {
                     } else if matches!(place, Place::Bucket) || dir.join("files").join(hex(&id)).exists() {
                         // Whether it was ever uploaded is not in the log.
                         let look = matches!(place, Place::Bucket).then_some(now);
-                        s.add_file(id, StoredFile { place, size, at, left: data[20], look, by: None });
+                        s.add_file(id, StoredFile { place, size, at, left: data[20], look, by: None, open_until: 0, is_over: false });
                     }
                 }
                 b'T' => {
@@ -201,7 +213,7 @@ impl Store {
                 }
                 b'D' => {
                     if let Ok(id) = data.try_into() {
-                        s.forget_file(&id);
+                        s.forget_file(&id, at);
                     }
                 }
                 _ => {}
@@ -351,7 +363,7 @@ impl Store {
             Some(d) if std::fs::write(d.dir.join("files").join(hex(&id)), &data).is_ok() => Place::Disk,
             _ => Place::Memory(data),
         };
-        self.add_file(id, StoredFile { place, size, at: now, left, look: None, by: None });
+        self.add_file(id, StoredFile { place, size, at: now, left, look: None, by: None, open_until: 0, is_over: false });
         self.note_file(&id);
         true
     }
@@ -360,8 +372,16 @@ impl Store {
     /// again for the same file, whose answer may have got lost. `who` is any
     /// number for the caller.
     pub fn expect_file(&mut self, id: Name, size: usize, left: u8, who: u64, now: u64) -> bool {
-        if let Some(f) = self.files.get(&id) {
-            return f.size == size && matches!(f.place, Place::Bucket);
+        if let Some(f) = self.files.get_mut(&id) {
+            if f.size != size || !matches!(f.place, Place::Bucket) {
+                return false;
+            }
+            f.open_until = now + ADDRESS_SECS;
+            if std::mem::take(&mut f.is_over) {
+                (f.at, f.left) = (now, left);
+                self.note_file(&id);
+            }
+            return true;
         }
         let (all, unseen) = self.takes.get(&who).copied().unwrap_or_default();
         let is_greedy = all + size > BUCKET_PER_CALLER || unseen + size > self.max_bucket / UNSEEN_PART;
@@ -370,7 +390,7 @@ impl Store {
         }
         let t = self.takes.entry(who).or_default();
         *t = (t.0 + size, t.1 + size);
-        self.add_file(id, StoredFile { place: Place::Bucket, size, at: now, left, look: Some(now + LOOK_SECS), by: Some(who) });
+        self.add_file(id, StoredFile { place: Place::Bucket, size, at: now, left, look: Some(now + LOOK_SECS), by: Some(who), open_until: now + ADDRESS_SECS, is_over: false });
         self.note_file(&id);
         true
     }
@@ -382,7 +402,7 @@ impl Store {
 
     /// Promised files to look for in the bucket now.
     pub fn to_look(&self, now: u64, max: usize) -> Vec<Name> {
-        self.files.iter().filter(|(_, f)| f.look.is_some_and(|t| t <= now)).take(max).map(|(id, _)| *id).collect()
+        self.files.iter().filter(|(_, f)| !f.is_over && f.look.is_some_and(|t| t <= now)).take(max).map(|(id, _)| *id).collect()
     }
 
     /// What was found there. None if the bucket did not answer.
@@ -395,17 +415,17 @@ impl Store {
                     t.1 -= f.size;
                 }
             }
-            Some(false) if f.at + UPLOAD_SECS <= now => {
-                self.forget_file(id);
+            Some(false) if f.open_until + UPLOAD_SECS <= now => {
+                self.forget_file(id, now);
                 self.note(b'D', now, &[id]);
             }
             _ => f.look = Some(now + LOOK_SECS),
         }
     }
 
-    /// Forgets who uploaded what.
+    /// Forgets who uploaded what, unless it may still be on its way.
     pub fn forget_callers(&mut self, now: u64) {
-        for f in self.files.values_mut().filter(|f| f.at + CALLER_SECS <= now) {
+        for f in self.files.values_mut().filter(|f| f.at + CALLER_SECS <= now && f.open_until <= now && f.look.is_none()) {
             give_back(&mut self.takes, f);
         }
     }
@@ -428,7 +448,7 @@ impl Store {
 
     /// Whether it is in the bucket. None if there is no such file.
     pub fn is_in_bucket(&self, id: &Name) -> Option<bool> {
-        self.files.get(id).map(|f| matches!(f.place, Place::Bucket))
+        self.files.get(id).filter(|f| !f.is_over).map(|f| matches!(f.place, Place::Bucket))
     }
 
     /// A phone has the whole file. The names cannot be guessed, so only those
@@ -437,20 +457,42 @@ impl Store {
         let Some(f) = self.files.get_mut(id).filter(|f| f.left > 0) else { return };
         f.left -= 1;
         if f.left == 0 {
-            self.forget_file(id);
+            f.is_over = f.open_until > now;
+            if !f.is_over {
+                self.forget_file(id, now);
+            }
             self.note(b'D', now, &[id]);
         } else {
             self.note_file(id);
         }
     }
 
-    fn forget_file(&mut self, id: &Name) {
+    /// Lets go of files that are over, once nobody can upload them again.
+    pub fn close(&mut self, now: u64) {
+        let over: Vec<Name> = self.files.iter().filter(|(_, f)| f.is_over && f.open_until <= now).map(|(id, _)| *id).collect();
+        for id in over {
+            self.forget_file(&id, now);
+        }
+        while self.again.front().is_some_and(|(t, _)| *t <= now) {
+            let (_, id) = self.again.pop_front().expect("just seen");
+            if !self.files.contains_key(&id) {
+                self.gone.push(id);
+            }
+        }
+    }
+
+    fn forget_file(&mut self, id: &Name, now: u64) {
         let Some(mut f) = self.files.remove(id) else { return };
         give_back(&mut self.takes, &mut f);
         *(if matches!(f.place, Place::Bucket) { &mut self.in_bucket } else { &mut self.bytes }) -= f.size;
         match (f.place, &self.disk) {
             (Place::Disk, Some(d)) => drop(std::fs::remove_file(d.dir.join("files").join(hex(id)))),
-            (Place::Bucket, _) => self.gone.push(*id),
+            (Place::Bucket, _) => {
+                self.gone.push(*id);
+                if f.open_until + AGAIN_SECS > now {
+                    self.again.push_back((now + AGAIN_SECS, *id));
+                }
+            }
             _ => {}
         }
     }
@@ -584,9 +626,9 @@ impl Store {
             }
         }
         self.tokens.retain(|_, (_, t)| *t + LIFETIME > now);
-        let old: Vec<Name> = self.files.iter().filter(|(_, b)| b.at + LIFETIME <= now).map(|(id, _)| *id).collect();
+        let old: Vec<Name> = self.files.iter().filter(|(_, f)| f.at + LIFETIME <= now && f.open_until <= now).map(|(id, _)| *id).collect();
         for id in old {
-            self.forget_file(&id);
+            self.forget_file(&id, now);
         }
         let live: u64 = self.mail.values().flat_map(BTreeMap::values).map(|m| m.raw.len() as u64 + 29).sum();
         let live = live + self.pushes.values().map(|p| (p.names.len() * 16 + p.token.len() + 14) as u64).sum::<u64>();
@@ -752,7 +794,7 @@ mod tests {
         assert!(s.expect_file(id(1_000_000), MAX_SEALED, 1, 8, NOW), "others can still send");
         // That other file did arrive.
         assert!(s.to_look(NOW + LOOK_SECS - 1, 99).is_empty());
-        for look in [LOOK_SECS, UPLOAD_SECS] {
+        for look in [LOOK_SECS, ADDRESS_SECS + UPLOAD_SECS] {
             for i in s.to_look(NOW + look, 9999) {
                 s.looked(&i, Some(i == id(1_000_000)), NOW + look);
             }
@@ -762,7 +804,7 @@ mod tests {
         assert!(s.expect_file(id(5), MAX_SEALED, 1, 7, NOW));
         s.looked(&id(5), None, NOW + 2 * UPLOAD_SECS);
         assert!(s.is_in_bucket(&id(5)).is_some());
-        s.done(&id(5), NOW);
+        s.done(&id(5), NOW + 2 * UPLOAD_SECS);
 
         // Real uploads are limited by the hour, but not those that were fetched.
         let mut held = 0;
@@ -777,9 +819,74 @@ mod tests {
         s.forget_callers(NOW + CALLER_SECS);
         assert!(s.takes.is_empty());
         for i in 3000..4000 {
-            assert!(s.expect_file(id(i), MAX_SEALED, 1, 9, NOW), "a long move goes on");
-            s.done(&id(i), NOW);
+            let now = NOW + CALLER_SECS + u64::from(i) * 8;
+            s.close(now);
+            assert!(s.expect_file(id(i), 64 * (PIECE + 16), 1, 9, now), "a long move goes on");
+            s.done(&id(i), now + 1);
         }
+        s.close(NOW + 99_999);
         assert!(s.takes.is_empty());
+    }
+
+    #[test]
+    fn a_file_takes_room_as_long_as_it_can_still_be_uploaded() {
+        let id = |n: u32| -> Name { [&n.to_be_bytes()[..], &[0; 12]].concat().try_into().unwrap() };
+        let mut s = Store::new(MAX_BYTES);
+        s.max_bucket = 1 << 30;
+        // Promised, and at once said to have arrived.
+        let mut n = 0;
+        while s.expect_file(id(n), MAX_SEALED, 1, 7, NOW) {
+            s.done(&id(n), NOW);
+            n += 1;
+        }
+        assert!((n as usize) * MAX_SEALED <= BUCKET_PER_CALLER && s.in_bucket == n as usize * MAX_SEALED);
+        assert!(s.is_in_bucket(&id(0)).is_none() && s.take_gone().is_empty() && s.to_look(NOW + 99, 99).is_empty());
+        // A new address for the first one keeps it longer, and it counts once.
+        assert!(s.expect_file(id(0), MAX_SEALED, 1, 7, NOW + 100));
+        assert!(s.is_in_bucket(&id(0)).is_some());
+        s.done(&id(0), NOW + 101);
+        s.close(NOW + ADDRESS_SECS - 1);
+        assert_eq!(s.files.len(), n as usize);
+        s.close(NOW + ADDRESS_SECS);
+        assert_eq!((s.files.len(), s.take_gone().len(), s.in_bucket), (1, n as usize - 1, MAX_SEALED));
+        s.close(NOW + 100 + ADDRESS_SECS);
+        assert_eq!((s.files.len(), s.take_gone(), s.in_bucket, s.takes.len()), (0, vec![id(0)], 0, 0));
+        // What was uploaded very slowly is deleted too, unless the name is in use again.
+        assert!(s.expect_file(id(1), MAX_SEALED, 1, 7, NOW + AGAIN_SECS));
+        s.close(NOW + 100 + ADDRESS_SECS + AGAIN_SECS);
+        let again = s.take_gone();
+        assert!(again.len() == n as usize - 1 && !again.contains(&id(1)));
+
+        // Asking again and again for a file that never comes does not hide it.
+        for t in (0..9 * CALLER_SECS).step_by(100) {
+            let now = NOW + 2 * CALLER_SECS + t;
+            assert!(s.expect_file(id(5000), MAX_SEALED, 1, 9, now));
+            s.looked(&id(5000), Some(false), now);
+            s.forget_callers(now);
+            assert_eq!(s.takes[&9], (MAX_SEALED, MAX_SEALED));
+        }
+        // Nor does its age, while an address for it works.
+        let late = NOW + 2 * CALLER_SECS + LIFETIME;
+        assert!(s.expect_file(id(5000), MAX_SEALED, 1, 9, late));
+        s.clean(late + 1);
+        assert!(s.is_in_bucket(&id(5000)).is_some());
+        s.clean(late + ADDRESS_SECS);
+        assert!(s.is_in_bucket(&id(5000)).is_none());
+    }
+
+    #[test]
+    fn a_restart_forgets_what_was_over_and_keeps_what_was_sent_again() {
+        let dir = std::env::temp_dir().join(format!("relay-over-{}", std::process::id()));
+        let mut s = Store::open(&dir, MAX_BYTES, NOW).unwrap();
+        for i in [1, 2] {
+            assert!(s.expect_file([i; 16], PIECE + 16, 1, 7, NOW));
+            s.done(&[i; 16], NOW + 1);
+        }
+        assert!(s.expect_file([2; 16], PIECE + 16, 1, 7, NOW + 2));
+        let mut s = Store::open(&dir, MAX_BYTES, NOW + 3).unwrap();
+        assert!(s.is_in_bucket(&[1; 16]).is_none() && s.is_in_bucket(&[2; 16]) == Some(true));
+        assert_eq!(s.in_bucket, PIECE + 16);
+        assert!(s.take_gone().contains(&[1; 16]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
