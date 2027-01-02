@@ -1453,6 +1453,13 @@ impl Engine {
         }
     }
 
+    /// Tries again much sooner than if the relay had lost it.
+    pub fn on_post_failed(&mut self, id: PacketId, now: u64) {
+        if let Some(p) = self.outbox.get_mut(&id) {
+            p.post_at = p.post_at.min(now + INTERNET_DELAY_SECS);
+        }
+    }
+
     pub fn upload_data(&self, id: &BlobId) -> Option<&Vec<u8>> {
         self.uploads.get(id).map(|u| &u.data)
     }

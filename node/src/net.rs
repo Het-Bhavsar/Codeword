@@ -207,15 +207,17 @@ impl Node {
         if is_newest {
             self.wait.fails = 0;
             self.wait.since = u64::from_be_bytes(*since);
-            if is_empty && now < self.wait.asked_at + 60 {
+            // An older one is still out, so that one reached the relay last and ended this one.
+            let was_overtaken = self.requests.values().any(|j| matches!(j, Job::Wait));
+            if !is_empty {
+                // A message about a photo has come, so fetch the photo now. This
+                // also asks for what is next.
+                actions.extend(self.exchange(now));
+            } else if now < self.wait.asked_at + 60 && !was_overtaken {
                 // Something on the way does not let the relay hold on to it.
                 self.wait.not_before = now + NET_EVERY_SECS;
             } else {
                 actions.extend(self.ask_for_news(now));
-            }
-            if !is_empty {
-                // A message about a photo has come, so fetch the photo now.
-                actions.extend(self.exchange(now));
             }
         }
         actions
@@ -307,13 +309,20 @@ impl Node {
             match job {
                 Net::Upload { id, .. } => self.engine.on_upload_failed(&id, now),
                 Net::Download { id } => self.engine.on_download_failed(&id, now),
+                Net::Post { id, .. } => self.engine.on_post_failed(id, now),
                 _ => {}
             }
             return vec![];
         };
         let (mut out, mut events) = (vec![], vec![]);
         match job {
-            Net::Post { id, .. } => self.engine.on_posted(id),
+            Net::Post { id, .. } => {
+                self.engine.on_posted(id);
+                // Once all are there, ask at once to hear when they arrive.
+                if !self.requests.values().any(|j| matches!(j, Job::Net(Net::Post { .. }))) {
+                    return self.exchange(now);
+                }
+            }
             Net::Fetch { .. } => {
                 let mut rest = body;
                 while let Some((n, more)) = rest.split_first_chunk::<2>() {
@@ -333,5 +342,25 @@ impl Node {
             Net::Release { .. } => {}
         }
         self.finish_via(out, events, now, Some("internet"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_that_was_overtaken_is_asked_again_at_once() {
+        for other in [true, false] {
+            let mut n = Node::create("Asha", [1; 32]);
+            n.state.relay = Some("http://relay".into());
+            (n.wait.mailboxes, n.wait.request, n.wait.asked_at) = (vec![[1; 16]], Some(900), 1000);
+            if other {
+                n.requests.insert(899, Job::Wait);
+            }
+            let asked = n.on_news(900, Some(&[0; 8]), 1001);
+            assert_eq!(asked.iter().filter(|a| matches!(a, Action::Http { url, .. } if url.ends_with("/w"))).count(), usize::from(other));
+            assert_eq!(n.wait.not_before, if other { 0 } else { 1001 + NET_EVERY_SECS });
+        }
     }
 }
