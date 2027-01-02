@@ -6,7 +6,8 @@
 use crate::crypto::{PacketId, PairKeys, Token, address_tag, id_of, open, seal};
 use rand::{Rng, RngCore, rngs::OsRng};
 
-pub const VERSION: u8 = 1;
+/// 2 covers the version and the expiry with the seal.
+pub const VERSION: u8 = 2;
 const HEADER: usize = 30;
 const SEAL_OVERHEAD: usize = 16;
 /// token(16) olm_type(1) length(2)
@@ -48,12 +49,18 @@ impl<'a> Packet<'a> {
         if self.tag() != address_tag(&keys.recv, &id) {
             return None;
         }
-        let inner = open(&keys.recv, &id, &self.0[HEADER..])?;
+        let inner = open(&keys.recv, &id, &fixed(self.expiry_hour()), &self.0[HEADER..])?;
         let token: Token = inner.get(..16)?.try_into().ok()?;
         let len = u16::from_be_bytes(inner.get(17..19)?.try_into().ok()?) as usize;
         let body = inner.get(INNER_HEADER..INNER_HEADER + len)?.to_vec();
         (id_of(&token) == id).then_some((token, inner[16] as usize, body))
     }
+}
+
+/// The part of the header that nobody may change on the way. Hops count down.
+fn fixed(expiry_hour: u32) -> [u8; 5] {
+    let [a, b, c, d] = expiry_hour.to_be_bytes();
+    [VERSION, a, b, c, d]
 }
 
 /// Wraps a ratchet message. `None` means it is too long for one packet.
@@ -72,9 +79,10 @@ pub fn build(keys: &PairKeys, kind: usize, body: &[u8], now: u64) -> Option<(Tok
     let mut raw = Vec::with_capacity(size);
     // A random starting hop count hides who sent a packet first.
     raw.extend([VERSION, OsRng.gen_range(7..=10)]);
-    raw.extend((hour(now) + LIFETIME_HOURS).to_be_bytes());
+    let expiry_hour = hour(now) + LIFETIME_HOURS;
+    raw.extend(expiry_hour.to_be_bytes());
     raw.extend(id);
     raw.extend(address_tag(&keys.send, &id));
-    raw.extend(seal(&keys.send, &id, &inner));
+    raw.extend(seal(&keys.send, &id, &fixed(expiry_hour), &inner));
     Some((token, raw))
 }

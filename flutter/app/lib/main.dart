@@ -8,6 +8,7 @@ import 'devices.dart';
 import 'help.dart';
 import 'home.dart';
 import 'look.dart';
+import 'move.dart';
 import 'setup.dart';
 import 'start.dart';
 import 'store.dart';
@@ -112,6 +113,9 @@ class _MeshAppState extends State<MeshApp> with WidgetsBindingObserver {
         Stage.loading => LoadingPage(store),
         Stage.welcome => WelcomePage(store),
         Stage.linking => NewDevicePage(store),
+        Stage.arriving => NewPhonePage(store),
+        Stage.arrived => ArrivedPage(store),
+        Stage.leaving => OldPhonePage(store),
         Stage.setup => SetupPage(store),
         Stage.locked => LockPage(store),
         Stage.ready => HomePage(store),

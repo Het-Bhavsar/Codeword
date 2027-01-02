@@ -7,6 +7,7 @@ import 'devices.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
+import 'move.dart';
 import 'route.dart';
 import 'setup.dart';
 import 'store.dart';
@@ -38,6 +39,7 @@ class LoadingPage extends StatelessWidget {
 String explain(String code) => switch (code) {
   'NoPermission' => 'Bluetooth is not allowed. Turn it on for $appName in your phone’s settings.',
   'Unlinked' => 'This device was taken off the account, and everything on it is erased.',
+  'Moved' => 'Everything is on your new phone now, and erased here.',
   'Damaged' => 'The saved data could not be read.',
   _ => 'Could not start ($code).',
 };
@@ -133,6 +135,13 @@ class _WelcomePageState extends State<WelcomePage> {
                   style: TextStyle(color: problem == null ? Look.of(context).faint : Look.of(context).warn, fontSize: 15, height: 1.35),
                 ),
                 const SizedBox(height: 14),
+                TextButton(
+                  onPressed: _busy ? null : () => startMove(context, widget.store),
+                  child: Text(
+                    'Move from my old phone',
+                    style: TextStyle(color: Look.of(context).text, fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                ),
                 TextButton(
                   onPressed: _busy ? null : () => nameDevice(context, widget.store),
                   child: Text(

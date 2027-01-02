@@ -78,13 +78,7 @@ pub fn read(message: &str) -> Option<Incoming> {
     let content = e.get("content")?.as_str()?;
     match e.get("kind")?.as_u64()? as u16 {
         PACKET_KIND => B64.decode(content).ok().map(Incoming::Packet),
-        RELEASE_KIND if content.len() == 32 && content.is_ascii() => {
-            let mut t = Token::default();
-            for (i, b) in t.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&content[2 * i..2 * i + 2], 16).ok()?;
-            }
-            Some(Incoming::Release(t))
-        }
+        RELEASE_KIND => crate::hex::read(content).map(Incoming::Release),
         _ => None,
     }
 }

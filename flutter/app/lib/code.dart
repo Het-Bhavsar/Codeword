@@ -209,9 +209,9 @@ class CodeStage extends StatelessWidget {
     required this.onRefused,
     required this.title,
     required this.note,
-    required this.icon,
-    required this.button,
-    required this.onButton,
+    this.icon,
+    this.button,
+    this.onButton,
     this.error,
     this.middle,
     this.onBack,
@@ -219,9 +219,11 @@ class CodeStage extends StatelessWidget {
   final String? code, error;
   final bool isScanning;
   final void Function(String piece) onSeen;
-  final VoidCallback onRefused, onButton;
-  final String title, note, button;
-  final IconData icon;
+  final VoidCallback onRefused;
+  final VoidCallback? onButton;
+  final String title, note;
+  final String? button;
+  final IconData? icon;
 
   /// Instead of a code or the camera.
   final Widget? middle;
@@ -244,59 +246,68 @@ class CodeStage extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(
-              child: Center(
-                child: SingleChildScrollView(
-                  child: Column(
-                    children: [
-                      SizedBox.square(
-                        dimension: 322,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            if (middle != null)
-                              middle!
-                            else if (isScanning)
-                              InShape(
-                                const Petal(12, .035),
-                                child: SizedBox.square(dimension: 318, child: Phone.on.scanner(onSeen, onRefused)),
-                              )
-                            else if (code != null)
-                              PopIn(
-                                key: ValueKey(code),
-                                scale: .2,
-                                turn: -.5,
-                                curve: bouncy,
-                                child: ClipRRect(borderRadius: BorderRadius.circular(30), child: MovingCode(code!)),
+              child: LayoutBuilder(
+                builder: (context, room) => Center(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      children: [
+                        // On a small phone the code gives way to the words.
+                        SizedBox.square(
+                          dimension: (room.maxHeight - MediaQuery.textScalerOf(context).scale(142)).clamp(210, 322),
+                          child: FittedBox(
+                            child: SizedBox.square(
+                              dimension: 322,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  if (middle != null)
+                                    middle!
+                                  else if (isScanning)
+                                    InShape(
+                                      const Petal(12, .035),
+                                      child: SizedBox.square(dimension: 318, child: Phone.on.scanner(onSeen, onRefused)),
+                                    )
+                                  else if (code != null)
+                                    PopIn(
+                                      key: ValueKey(code),
+                                      scale: .2,
+                                      turn: -.5,
+                                      curve: bouncy,
+                                      child: ClipRRect(borderRadius: BorderRadius.circular(30), child: MovingCode(code!)),
+                                    ),
+                                  if (isScanning && middle == null)
+                                    const IgnorePointer(child: Morph(Petal(12, .035), color: sun, size: 322, stroke: 7)),
+                                ],
                               ),
-                            if (isScanning && middle == null)
-                              const IgnorePointer(child: Morph(Petal(12, .035), color: sun, size: 322, stroke: 7)),
-                          ],
+                            ),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 24),
-                      Text(
-                        title,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: Colors.white, fontSize: 28, height: 1.15, fontWeight: FontWeight.w800),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        error ?? note,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: error == null ? const Color(0xFFC9D6D0) : sun, fontSize: 17, height: 1.35),
-                      ),
-                    ],
+                        const SizedBox(height: 24),
+                        Text(
+                          title,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white, fontSize: 28, height: 1.15, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          error ?? note,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: error == null ? const Color(0xFFC9D6D0) : sun, fontSize: 17, height: 1.35),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
             const SizedBox(height: 12),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(backgroundColor: sun, foregroundColor: ink),
-              onPressed: onButton,
-              icon: Icon(icon),
-              label: Text(button),
-            ),
+            if (button != null)
+              FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: sun, foregroundColor: ink),
+                onPressed: onButton,
+                icon: Icon(icon),
+                label: Text(button!),
+              ),
           ],
         ),
       ),

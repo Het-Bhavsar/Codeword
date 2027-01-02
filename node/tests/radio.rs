@@ -57,6 +57,11 @@ struct Air {
     radio: Vec<u8>,
     /// Everything any phone ever wrote to its storage.
     written: Vec<u8>,
+    /// This phone's app dies, or its storage fills up, at its action of this number.
+    fault: Option<(usize, usize, bool)>,
+    done: [usize; 4],
+    /// Chance that the relay changes what it gives back.
+    lies: f64,
 }
 
 impl Air {
@@ -69,12 +74,13 @@ impl Air {
                 Phone { node: Node::create(n, key), key, disk: Default::default(), files: BTreeMap::new(), online: false, events: vec![], backup: vec![], wiped: false }
             })
             .collect();
-        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0, tor: false, radio: vec![], written: vec![] }
+        Self { now: T, phones, wires: BTreeMap::new(), next: 1, rng: StdRng::seed_from_u64(7), loss: 0.0, relay: None, wire: vec![], clock: Arc::new(T.into()), requests: 0, tor: false, radio: vec![], written: vec![], fault: None, done: [0; 4], lies: 0.0 }
     }
 
     fn cmd(&mut self, i: usize, c: Value) -> Value {
         let a = self.phones[i].node.command(&c, self.now);
-        self.run(i, a).expect("one reply")
+        let may_die = self.fault.is_some();
+        self.run(i, a).or_else(|| may_die.then(|| json!({"error": "Died"}))).expect("one reply")
     }
 
     fn befriend(&mut self, a: usize, b: usize) -> u64 {
@@ -114,6 +120,20 @@ impl Air {
             if self.phones[i].wiped && !matches!(a, Action::Event(_) | Action::Reply(_)) {
                 continue;
             }
+            self.done[i] += 1;
+            if let Some((who, at, dies)) = self.fault
+                && who == i
+                && !self.phones[i].wiped
+                && self.done[i] >= at
+                && (dies || matches!(a, Action::Save(_) | Action::SaveVault(_) | Action::SaveFile { .. }))
+            {
+                self.fault = None;
+                queue.retain(|(j, _)| *j != i);
+                if dies {
+                    self.restart(i);
+                }
+                continue;
+            }
             if let Action::Save(d) | Action::SaveVault(d) | Action::SaveRecovery(d) | Action::SaveBulk(d) | Action::SaveFile { sealed: d, .. } = &a {
                 self.written.extend(d);
             }
@@ -132,7 +152,11 @@ impl Air {
                     assert_eq!(tor, self.tor);
                     self.wire.extend([url.as_bytes(), &body].concat());
                     self.requests += 1;
-                    let answer = http(method, &url, &body);
+                    let mut answer = http(method, &url, &body);
+                    if let Some(b) = answer.as_mut().filter(|b| method == "GET" && !b.is_empty() && self.lies > 0.0 && self.rng.gen_bool(self.lies)) {
+                        let at = self.rng.gen_range(0..b.len());
+                        b[at] ^= 1 << self.rng.gen_range(0..8);
+                    }
                     self.wire.extend(answer.iter().flatten());
                     let more = self.phones[i].node.on_http(id, answer.as_deref(), self.now);
                     queue.extend(more.into_iter().map(|a| (i, a)));
@@ -1078,4 +1102,274 @@ fn nothing_readable_leaves_or_is_stored() {
             }
         }
     }
+}
+
+// ---- Moving to a new phone ----
+
+const PIN: &str = "246810";
+
+impl Air {
+    fn file(&mut self, i: usize, c: Value, file: &[u8]) -> Value {
+        let a = self.phones[i].node.command_with(&c, file, self.now);
+        let may_die = self.fault.is_some();
+        self.run(i, a).or_else(|| may_die.then(|| json!({"error": "Died"}))).expect("one reply")
+    }
+
+    /// What the two people with the phones do: each scans the other.
+    fn scan_both(&mut self, old: usize, new: usize) {
+        let card = self.cmd(new, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+        let card = self.cmd(old, json!({"cmd": "move_out", "pin": PIN, "card": card}))["ok"]["card"].clone();
+        let r = self.cmd(new, json!({"cmd": "move_scan", "card": card}));
+        assert!(r["ok"].is_object(), "{r}");
+    }
+
+    fn moving(&mut self, i: usize) -> Value {
+        if self.phones[i].wiped {
+            return json!("wiped");
+        }
+        self.cmd(i, json!({"cmd": "move_status"}))["ok"]["moving"].clone()
+    }
+
+    /// What the old phone's screen does once the new one is there.
+    fn give_all(&mut self, i: usize) -> bool {
+        let files: Vec<(u64, Vec<u8>)> = {
+            let p = &self.phones[i];
+            p.files.iter().filter_map(|(n, s)| Some((*n, p.node.open_file(s)?))).collect()
+        };
+        let r = self.cmd(i, json!({"cmd": "move_begin", "bytes": files.iter().map(|f| f.1.len()).sum::<usize>()}));
+        r["ok"].is_object()
+            && files.iter().all(|(n, d)| self.file(i, json!({"cmd": "move_file", "number": n}), d)["ok"].is_object())
+            && self.cmd(i, json!({"cmd": "move_finish"}))["ok"].is_object()
+    }
+
+    /// Two friends, where the first one has a PIN, a chat, a file and a group.
+    fn with_a_life(names: &[&str]) -> (Self, u64) {
+        let mut air = Air::new(names);
+        let ben = air.befriend(0, 1);
+        air.start_relay();
+        air.cmd(0, json!({"cmd": "set_pin", "pin": PIN}));
+        air.cmd(1, json!({"cmd": "set_pin", "pin": "135790"}));
+        air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "hello"}));
+        air.wait(60);
+        air.cmd(0, json!({"cmd": "create_group", "name": "Trip", "members": [ben]}));
+        air.cmd(0, json!({"cmd": "save_chats", "chats": "all-my-chats"}));
+        (air, ben)
+    }
+
+    fn is_someone(&mut self, i: usize) -> bool {
+        !self.phones[i].wiped
+            && self.moving(i).is_null()
+            && self.cmd(i, json!({"cmd": "contacts"}))["ok"].as_array().is_some_and(|c| !c.is_empty())
+    }
+}
+
+#[test]
+fn everything_moves_to_a_new_phone_and_the_old_one_is_erased() {
+    let (mut air, ben) = Air::with_a_life(&["NameAsha", "NameBen", "New"]);
+    air.cmd(2, json!({"cmd": "set_relay", "url": ""}));
+    let photo = b"photo-of-ben ".repeat(400_000);
+    let c = json!({"cmd": "send_file", "contact": 1, "name": "a.jpg", "mime": "image/jpeg", "caption": ""});
+    air.file(1, c, &photo);
+    air.wait(60);
+    let small = air.file(0, json!({"cmd": "send_file", "contact": ben, "name": "b", "mime": "x/y", "caption": ""}), b"small-file")["ok"]["stored"].as_u64();
+    air.wait(60);
+    let words = air.new_recovery(0);
+    let safety = air.cmd(0, json!({"cmd": "contacts"}))["ok"].clone();
+    // On its way out, with a file not uploaded yet, when the move begins.
+    air.phones[0].online = false;
+    air.wait(5);
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "said before moving"}));
+    air.file(0, json!({"cmd": "send_file", "contact": ben, "name": "c", "mime": "x/y", "caption": "late"}), b"late-file");
+    air.phones[0].online = true;
+    air.wire.clear();
+    air.written.clear();
+
+    let card = air.cmd(2, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+    for (pin, card, why) in [("111111", &card, "WrongPin"), (PIN, &json!("move1:abc"), "BadCard"), (PIN, &json!("mesh1:abc"), "BadCard")] {
+        assert_eq!(air.cmd(0, json!({"cmd": "move_out", "pin": pin, "card": card}))["error"], why);
+    }
+    assert_eq!(air.cmd(1, json!({"cmd": "move_in"}))["error"], "NotNew");
+    air.scan_both(0, 2);
+    air.wait(10);
+    assert_eq!(air.moving(0)["step"], "ready");
+    // From now on the old phone holds still, and Ben's words wait for the new one.
+    assert_eq!(air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "x"}))["error"], "Moving");
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "said while moving"}));
+    air.dial(0, 1, 182);
+    assert_eq!(air.links(0), 0);
+    assert!(air.give_all(0));
+    air.wait(60);
+    assert!(air.phones[0].wiped && air.phones[0].files.is_empty());
+    assert!(air.phones[0].events.iter().any(|e| e["what"] == "gone") && air.phones[2].events.iter().any(|e| e["what"] == "arrived"));
+
+    // The same person in every way, also after a restart.
+    for _ in 0..2 {
+        assert_eq!(air.cmd(2, json!({"cmd": "contacts"}))["ok"], safety);
+        assert_eq!(air.cmd(2, json!({"cmd": "groups"}))["ok"][0]["name"], "Trip");
+        assert_eq!(air.cmd(2, json!({"cmd": "load_chats"}))["ok"]["chats"], "all-my-chats");
+        let status = air.cmd(2, json!({"cmd": "status"}))["ok"].clone();
+        assert_eq!((&status["name"], &status["has_pin"], &status["has_recovery"], &status["moving"]), (&json!("NameAsha"), &json!(true), &json!(true), &Value::Null));
+        air.wait(5);
+        air.restart(2);
+        assert_eq!(air.cmd(2, json!({"cmd": "load_chats"}))["error"], "Locked");
+        assert_eq!(air.cmd(2, json!({"cmd": "unlock", "pin": "111111"}))["error"], "WrongPin");
+        assert!(air.cmd(2, json!({"cmd": "unlock", "pin": PIN}))["ok"].is_object());
+    }
+    let p = &air.phones[2];
+    assert!(p.files.values().any(|f| p.node.open_file(f).unwrap() == photo));
+    assert_eq!(p.node.open_file(&p.files[&small.unwrap()]).unwrap(), b"small-file");
+    air.wait(120);
+    assert!(air.texts(2).contains(&"said while moving".into()));
+    assert!(air.texts(1).contains(&"said before moving".into()) && air.texts(1).contains(&"late".into()));
+    air.cmd(1, json!({"cmd": "unlock", "pin": "135790"}));
+    assert!(air.phones[1].files.values().any(|f| air.phones[1].node.open_file(f).unwrap() == b"late-file"));
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "still you?"}));
+    air.cmd(2, json!({"cmd": "send", "contact": ben, "text": "still me"}));
+    air.wait(60);
+    assert!(air.texts(2).contains(&"still you?".into()) && air.texts(1).contains(&"still me".into()));
+    assert!(!air.has_event(1, "restored") && !air.has_event(1, "unreadable"), "Ben notices nothing");
+
+    for s in ["photo-of-ben", "small-file", "late-file", "all-my-chats", "NameAsha", "NameBen", "Trip", PIN] {
+        assert!(!has(&air.wire, s) && !has(&air.written, s), "{s} can be read");
+    }
+    // The recovery key still works for the moved account.
+    let backup = air.phones[2].backup.clone();
+    assert!(!backup.is_empty() && air.recover(0, &words, &backup));
+}
+
+/// At every single step, either phone dies or runs out of room. Afterwards
+/// exactly one of them has the account, and it works.
+#[test]
+fn a_move_cut_off_anywhere_never_loses_or_doubles_the_account() {
+    let cases = [(true, 0), (true, 2), (false, 0), (false, 2)].map(|(dies, who)| {
+        std::thread::spawn(move || {
+            let mut ends = [0, 0];
+            for at in 1.. {
+                let (mut air, ben) = Air::with_a_life(&["Asha", "Ben", "New"]);
+                air.file(1, json!({"cmd": "send_file", "contact": 1, "name": "a", "mime": "x/y", "caption": ""}), b"a file");
+                air.wait(60);
+                air.scan_both(0, 2);
+                air.fault = Some((who, air.done[who] + at, dies));
+                for round in 0..24 {
+                    if air.moving(0)["step"] == "ready" && air.cmd(0, json!({"cmd": "status"}))["ok"]["locked"] == false {
+                        air.give_all(0);
+                    }
+                    air.wait(5);
+                    // As the app says when nothing moves any more.
+                    if round == 12 && !dies && air.fault.is_none() {
+                        for i in [0, 2] {
+                            if !air.phones[i].wiped {
+                                air.restart(i);
+                            }
+                        }
+                    }
+                }
+                let what = format!("phone {who}, dies {dies}, action {at}");
+                if air.fault.is_some() {
+                    break;
+                }
+                for (i, pin) in [(0, PIN), (2, PIN)] {
+                    if !air.phones[i].wiped {
+                        air.cmd(i, json!({"cmd": "unlock", "pin": pin}));
+                    }
+                }
+                if !air.phones[0].wiped && air.moving(0)["step"] != "shows" && !air.moving(0).is_null() {
+                    // The new phone started over, so the person calls it off here.
+                    let r = air.cmd(0, json!({"cmd": "move_cancel"}));
+                    assert!(r["ok"].is_object(), "{what}: {r} {}", air.moving(2));
+                }
+                air.cmd_if_there(0, json!({"cmd": "move_cancel"}));
+                let have = [air.is_someone(0), air.is_someone(2)];
+                assert!(have[0] != have[1], "{what}: {have:?} {} {}", air.moving(0), air.moving(2));
+                let i = if have[0] { 0 } else { 2 };
+                ends[i / 2] += 1;
+                air.wait(300);
+                air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "are you there?"}));
+                air.cmd(i, json!({"cmd": "send", "contact": ben, "text": "I am"}));
+                air.wait(60);
+                assert!(air.texts(i).contains(&"are you there?".into()) && air.texts(1).contains(&"I am".into()), "{what}");
+                let p = &air.phones[i];
+                assert!(p.files.values().any(|f| p.node.open_file(f).is_some_and(|f| f == b"a file")), "{what}");
+            }
+            ends
+        })
+    });
+    let all: Vec<[i32; 2]> = cases.into_iter().map(|c| c.join().unwrap()).collect();
+    let ends = all.iter().fold([0, 0], |a, e| [a[0] + e[0], a[1] + e[1]]);
+    println!("{all:?}");
+    assert!(ends[0] > 10 && ends[1] > 10, "{ends:?}");
+}
+
+impl Air {
+    fn cmd_if_there(&mut self, i: usize, c: Value) {
+        if !self.phones[i].wiped {
+            self.cmd(i, c);
+        }
+    }
+}
+
+#[test]
+fn nobody_else_can_take_part_in_a_move() {
+    let (mut air, _) = Air::with_a_life(&["Asha", "Ben", "New", "Thief"]);
+    // The thief photographs the old phone's screen and is first.
+    let thief = air.cmd(3, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+    let card = air.cmd(2, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+    let answer = air.cmd(0, json!({"cmd": "move_out", "pin": PIN, "card": card}))["ok"]["card"].clone();
+    air.cmd(3, json!({"cmd": "move_scan", "card": answer}));
+    air.wait(60);
+    assert_eq!(air.moving(0)["step"], "shows", "the thief's phone is not the one that was scanned");
+    // And the relay changes some of what passes through.
+    air.lies = 0.3;
+    air.cmd(2, json!({"cmd": "move_scan", "card": answer}));
+    while air.moving(0)["step"] != "ready" {
+        air.wait(5);
+    }
+    assert!(air.give_all(0));
+    air.wait(900);
+    air.lies = 0.0;
+    air.wait(60);
+    assert!(air.phones[0].wiped && air.is_someone(2) && !air.is_someone(3));
+    assert_eq!(air.cmd(2, json!({"cmd": "load_chats"}))["ok"]["chats"], "all-my-chats");
+
+    // The old phone was shown the thief's code, and the thief never saw the answer.
+    let card = air.cmd(1, json!({"cmd": "move_out", "pin": "135790", "card": thief}));
+    assert!(card["ok"].is_object());
+    air.wait(700);
+    assert!(air.moving(1).is_null() && air.is_someone(1), "the offer runs out by itself");
+    air.cmd(1, json!({"cmd": "send", "contact": 1, "text": "nothing happened"}));
+    air.wait(60);
+    assert!(air.texts(2).contains(&"nothing happened".into()));
+}
+
+#[test]
+fn a_move_called_off_changes_nothing() {
+    let (mut air, ben) = Air::with_a_life(&["Asha", "Ben", "New"]);
+    air.scan_both(0, 2);
+    air.wait(10);
+    air.cmd(0, json!({"cmd": "move_begin", "bytes": 0}));
+    assert!(air.cmd(0, json!({"cmd": "move_cancel"}))["ok"].is_object());
+    air.cmd(0, json!({"cmd": "send", "contact": ben, "text": "I stay"}));
+    air.wait(120);
+    assert!(air.texts(1).contains(&"I stay".into()) && !air.is_someone(2));
+    // The new phone starts afresh, and then it works.
+    air.scan_both(0, 2);
+    air.wait(10);
+    assert!(air.give_all(0));
+    air.wait(60);
+    assert!(air.phones[0].wiped && air.is_someone(2));
+}
+
+#[test]
+fn the_decoy_cannot_give_the_real_account_away() {
+    let (mut air, _) = Air::with_a_life(&["Asha", "Ben", "New"]);
+    air.cmd(0, json!({"cmd": "set_decoy", "pin": "999000"}));
+    air.cmd(0, json!({"cmd": "lock"}));
+    air.cmd(0, json!({"cmd": "unlock", "pin": "999000"}));
+    air.cmd(0, json!({"cmd": "set_relay", "url": "http://127.0.0.1:9"}));
+    let card = air.cmd(2, json!({"cmd": "move_in"}))["ok"]["card"].clone();
+    assert_eq!(air.cmd(0, json!({"cmd": "move_out", "pin": PIN, "card": card}))["error"], "WrongPin");
+    let r = air.cmd(0, json!({"cmd": "move_out", "pin": "999000", "card": card}));
+    // It looks as it always does, and then nothing comes of it.
+    air.cmd(2, json!({"cmd": "move_scan", "card": r["ok"]["card"]}));
+    assert_eq!(air.moving(0)["step"], "shows");
 }

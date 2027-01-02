@@ -91,7 +91,9 @@ class _MenuState extends State<_Menu> {
     final room = bottom - top - reactions - 2 * gap;
     final list = math.min(r.items.length * line, room - 60);
     final message = math.min(r.place.height, room - list);
-    final y = r.place.top.clamp(top + reactions + gap, bottom - list - gap - message);
+    // The two limits can be equal but for rounding.
+    final highest = top + reactions + gap;
+    final y = r.place.top.clamp(highest, math.max(highest, bottom - list - gap - message));
     final side = r.isMine ? Alignment.centerRight : Alignment.centerLeft;
     final calm = isCalm(context);
 

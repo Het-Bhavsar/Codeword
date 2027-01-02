@@ -56,7 +56,7 @@ fun main(args: Array<String>) {
     val send = """{"cmd":"send_file","contact":1,"name":"a.bin","mime":"x/y","caption":""}"""
     check("\"file\":\"" in run(0, phones[0].command(send, ByteArray(50_000) { 7 })))
     run(0, phones[0].tick(true))
-    check(asked.any { it.startsWith("PUT https://relay.example/b/") }) { asked }
+    check(asked.any { it.startsWith("POST https://relay.example/u/") }) { asked }
     check(phones[0].answered(999, null).isEmpty() && phones[0].openFile(byteArrayOf(1, 2)) == null)
     check(phones[0].command("""{"cmd":"wipe"}""").first() is Action.Wipe)
     phones[0].close()

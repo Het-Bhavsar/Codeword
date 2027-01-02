@@ -98,6 +98,11 @@ class MeshBlePlugin :
             }
             // The app keeps running here, so nobody has to wake it.
             "wakes" -> result.success(null)
+            "stayAwake" -> {
+                val flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                activity?.activity?.window?.run { if (call.arguments == true) addFlags(flag) else clearFlags(flag) }
+                result.success(null)
+            }
             "biometrics" -> result.success(
                 if (Biometric.available(context)) listOf("", core.biometricFile.exists()) else null
             )

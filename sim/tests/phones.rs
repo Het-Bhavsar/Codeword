@@ -361,17 +361,18 @@ fn junk_from_other_phones_never_crashes_or_fills_memory() {
             r.on_frame(1, f, START);
         }
     }
+    r.tick(START + 10);
     for i in 0..500u32 {
         let mut p = vec![0u8; 192];
         rng.fill_bytes(&mut p);
-        p[0] = 1;
+        p[0] = mesh_core::packet::VERSION;
         p[1] = 7;
         p[2..6].copy_from_slice(&((START / 3600) as u32 + 24).to_be_bytes());
         p[6..10].copy_from_slice(&i.to_be_bytes());
         let id = Packet::parse(&p, START).unwrap().id();
         r.on_frame(1, Frame::Data(p.clone()), START);
         assert!(!r.carries(&id), "unrequested packets are dropped");
-        r.on_frame(1, Frame::Offer(vec![id[..8].try_into().unwrap()]), START);
+        r.on_frame(1, Frame::Offer(vec![mesh_core::router::short(&p)]), START);
         r.on_frame(1, Frame::Data(p), START);
     }
     assert!(r.carrying() > 0 && r.carrying() * 192 <= 20_000);
@@ -588,4 +589,99 @@ fn stealing_a_phones_keys_later_does_not_open_older_packets() {
     assert!(Packet::parse(&new, START).unwrap().open(&other).is_none());
     assert!(pq_answer(&b0, &ek[1..]).is_none());
     assert!(pq_answer(&b0, &vec![0xff; ek.len()]).is_none(), "malformed keys are refused");
+}
+
+#[test]
+fn a_waiting_group_message_from_someone_removed_does_no_harm() {
+    for removed in [false, true] {
+    let (mut w, id) = trio();
+    let now = w.now;
+    w.place(2, 10_000.0);
+    w.run(30);
+    let (g, out) = w.phones[2].engine.create_group("Trek", &[id[2][0], id[2][1]], now).unwrap();
+    w.deliver(2, out);
+    // Ben writes to a group that Asha has not heard of yet.
+    let out = w.phones[1].engine.send_as_group_member_for_tests(id[1][0], g, text("early"), now);
+    w.deliver(1, out);
+    w.run(5);
+    if removed {
+        w.phones[0].engine.remove(id[0][1], now).unwrap();
+    }
+    w.place(2, 10.0);
+    w.run(60);
+    assert_eq!(w.phones[0].engine.groups().len(), 1);
+    assert_eq!(w.texts(0).len(), !removed as usize);
+    }
+}
+
+fn a_packet() -> Vec<u8> {
+    let mut a = Engine::new("A");
+    let mut b = Engine::new("B");
+    let (_, reply) = b.accept(&a.invite(START).unwrap(), START).unwrap();
+    let c = a.finish(&reply, START).unwrap();
+    a.send(c, text("hi"), None, START).unwrap();
+    a.tick(START + 60, Reach::Internet).1.into_iter().find_map(|n| if let Net::Post { raw, .. } = n { Some(raw) } else { None }).unwrap()
+}
+
+#[test]
+fn a_forged_copy_cannot_keep_the_real_packet_out() {
+    use mesh_core::router::short;
+    let (real, mut fake) = (a_packet(), vec![]);
+    fake.clone_from(&real);
+    *fake.last_mut().unwrap() ^= 1;
+    let id = Packet::parse(&real, START).unwrap().id();
+    assert_eq!(id, Packet::parse(&fake, START).unwrap().id());
+    let mut r = Router::new(Config::default());
+    r.link_up(1);
+    r.link_up(2);
+    r.on_frame(1, Frame::Offer(vec![short(&fake)]), START);
+    assert!(r.on_frame(1, Frame::Data(fake.clone()), START).1.is_some());
+    let (out, _, _) = r.on_frame(2, Frame::Offer(vec![short(&real)]), START);
+    assert_eq!(out, [(2, Frame::Want(vec![short(&real)]))]);
+    let (_, packet, _) = r.on_frame(2, Frame::Data(real.clone()), START);
+    assert_eq!((packet.unwrap()[2..].to_vec(), r.carrying()), (real[2..].to_vec(), 2));
+    let mut fewer_hops = real.clone();
+    fewer_hops[1] -= 1;
+    assert_eq!(short(&fewer_hops), short(&real), "the same packet by another way is not new");
+}
+
+#[test]
+fn one_neighbour_cannot_fill_the_memory_or_drain_the_radio() {
+    let mut r = Router::new(Config::default());
+    r.link_up(1);
+    let (mut asked, mut n) = (0, 0u64);
+    for minute in 0..3 {
+        for _ in 0..2_000 {
+            let ids = (0..500).map(|i| (n + i).to_be_bytes()).collect();
+            n += 500;
+            for (_, f) in r.on_frame(1, Frame::Offer(ids), START + minute).0 {
+                if let Frame::Want(v) = f {
+                    asked += v.len();
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 5_000);
+    assert!(r.remembered() <= 30_000, "{}", r.remembered());
+
+    let raw = a_packet();
+    let s = mesh_core::router::short(&raw);
+    r.insert(raw.clone(), true, START);
+    let later = START + 120;
+    let sent: usize = (0..200).map(|_| r.on_frame(1, Frame::Want(vec![s; 500]), later).0.len() * raw.len()).sum();
+    assert!(sent > 0 && sent <= 1 << 20, "{sent}");
+}
+
+#[test]
+fn nobody_can_change_the_header_and_replay() {
+    use mesh_core::crypto::PairKeys;
+    let (a, b) = (PairKeys { send: [1; 32], recv: [2; 32] }, PairKeys { send: [2; 32], recv: [1; 32] });
+    let (_, raw) = mesh_core::packet::build(&a, 1, b"once", START).unwrap();
+    assert!(Packet::parse(&raw, START).unwrap().open(&b).is_some());
+    let mut later = raw.clone();
+    later[5] += 1;
+    assert!(Packet::parse(&later, START).unwrap().open(&b).is_none(), "a longer life would outlast the memory of having read it");
+    let mut hop = raw;
+    hop[1] -= 1;
+    assert!(Packet::parse(&hop, START).unwrap().open(&b).is_some());
 }

@@ -37,3 +37,19 @@ with SHA-512, and ChaCha20-Poly1305. Bluetooth links use Noise NN. The envelope 
 this project's own design and need an outside audit.
 
 Licence: Apache-2.0.
+
+## Moving to a new phone
+
+`node/src/moving.rs`. Both phones need internet, and each scans a code from the other's screen.
+
+1. The new phone shows its public key. The old one checks the PIN, scans it, and shows its own key, 32 random bytes and the relay's address. The new phone scans that. Both derive the keys from the key exchange and the random bytes, so someone at the relay, or with a picture of only the first code, has nothing to open it with. Someone who photographs the second code still lacks the new phone's private key.
+2. Everything goes through the relay in pieces. Each piece has its own key and its own random-looking place, so the relay cannot tell that pieces belong together by their names. It does see addresses, sizes and times.
+3. The new phone has to confirm that it stored everything. Only then does the old one write down that it gives the account away, and sends the last key. From there the old phone never sends as this account again, and erases itself when the new one answers.
+
+Until step 3 either side can cancel and nothing is lost. After a crash or a lost connection at any step, exactly one phone can use the account; `a_move_cut_off_anywhere_never_loses_or_doubles_the_account` in `node/tests/radio.rs` tries every step. An offer runs out after ten minutes.
+
+The PIN, groups, username, files, pinned chats and waiting messages move. The decoy PIN, Face ID or fingerprint, and the language for voice notes do not.
+
+## Versions
+
+Packets carry a version, and both phones need the same one. Version 2 also locks the version and expiry inside the packet's seal. It does not talk to version 1.

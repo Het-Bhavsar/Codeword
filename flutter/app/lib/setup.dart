@@ -97,8 +97,8 @@ Widget _quiet(BuildContext context, String text) => Text(
 );
 
 /// A picture, a title, some text, and buttons at the bottom.
-class _Say extends StatelessWidget {
-  const _Say({required this.picture, required this.title, required this.text, required this.buttons});
+class Say extends StatelessWidget {
+  const Say({super.key, required this.picture, required this.title, required this.text, required this.buttons});
   final Widget picture;
   final String title, text;
   final List<Widget> buttons;
@@ -153,7 +153,7 @@ class _FaceStep extends StatelessWidget {
         : b.name == 'Touch ID'
         ? 'your finger'
         : 'your face or finger';
-    return _Say(
+    return Say(
       picture: Morph(
         const Petal(6, .1),
         color: hues[2],
@@ -251,7 +251,7 @@ class _RecoveryKeyState extends State<RecoveryKey> {
     final l = Look.of(context);
     switch (_part) {
       case _Part.why:
-        return _Say(
+        return Say(
           picture: Morph(
             const Petal(8, .07),
             color: hues[1],
@@ -404,7 +404,7 @@ class _RecoveryKeyState extends State<RecoveryKey> {
           ),
         );
       case _Part.file:
-        return _Say(
+        return Say(
           picture: Morph(
             const Petal(5, .12),
             color: hues[0],

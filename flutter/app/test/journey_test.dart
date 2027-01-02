@@ -37,7 +37,7 @@ void main() {
       p.cmd('name_server', {'url': w.names});
       p.online = false;
     }
-    final phone = RealPhone(tester, asha);
+    var phone = RealPhone(tester, asha);
 
     void passed(String what) => debugPrint('PASSED  $what');
     Future<void> until(String what, bool Function() ok) => w.until(tester, what, ok);
@@ -261,15 +261,96 @@ void main() {
     w.part();
     passed('a call for help nearby appears and ends');
 
+    // ---- To a new phone, with everything ----
+    Future<void> show(String code) async {
+      for (final piece in cutCode(code)) {
+        phone.camera!(piece);
+        await tester.pump();
+      }
+      await moment();
+    }
+
+    final next = w.phone('');
+    final movedAt = w.seen.length;
+    await tip('Settings');
+    await tester.scrollUntilVisible(find.text('Move to a new phone'), 300, scrollable: find.byType(Scrollable).first);
+    await tap('Move to a new phone');
+    await tap('Start');
+    for (final d in '482913'.split('')) {
+      await tester.tap(find.text(d));
+      await tester.pump();
+    }
+    await moment();
+    await show(next.cmd('move_in')['card'] as String);
+    expect(find.text('Now scan this with the new phone'), findsOneWidget);
+    next.cmd('move_scan', {'card': tester.widget<MovingCode>(find.byType(MovingCode)).code});
+    ben.cmd('send', {'contact': toAsha, 'text': 'sent in the middle'});
+    await until('the old phone is empty', () => s.stage == Stage.welcome);
+    expect(sees('Everything is on your new phone now'), true);
+    expect(asha.disk, isEmpty);
+    expect(w.seen.length - movedAt, greaterThan(plan.length), reason: 'the file went along');
+    await end(tester, s);
+    passed('move: the old phone hands everything over and erases itself');
+
+    next.stop();
+    phone = RealPhone(tester, next);
+    s = await launch();
+    await pin(tester, '482913');
+    expect(order().first, last);
+    await until('what came in the middle', () => s.chats.any((c) => c.messages.any((m) => m.text == 'sent in the middle')));
+    final file0 = s.chats.expand((c) => c.messages).firstWhere((m) => m.file?.name == 'plan.pdf');
+    expect(next.openFile(file0.file!.stored!), plan);
+    await tap('Ben Roy');
+    expect(sees('home now') && sees('the sea') && sees('are you asleep?'), true);
+    await type(tester, 'from the new phone');
+    await until('text from the new phone', () => ben.texts.contains('from the new phone'));
+    await back();
+    passed('move: chats, files, pins and the PIN are on the new phone, and nobody had to add it');
+
+    // And on, with the screens on the new side this time.
+    await end(tester, s);
+    next.screens = null;
+    final me = w.phone('');
+    me.stop();
+    me.disk.clear();
+    phone = RealPhone(tester, me);
+    s = await launch();
+    await tester.ensureVisible(find.text('Move from my old phone'));
+    await tester.tap(find.text('Move from my old phone'));
+    await moment();
+    final card = next.cmd('move_out', {'pin': '482913', 'card': tester.widget<MovingCode>(find.byType(MovingCode)).code})['card'] as String;
+    await tester.tap(find.text('Scan my old phone'));
+    await moment();
+    await show(card);
+    expect(find.text('Your chats are coming'), findsOneWidget);
+    String? step() => (next.cmd('status')['moving'] as Map<String, dynamic>?)?['step'] as String?;
+    for (var i = 0; i < 100 && step() != 'ready'; i++) {
+      await w.step(tester, i);
+    }
+    final files = {for (final k in next.disk.keys.where((k) => k.startsWith('file_'))) int.parse(k.substring(5)): k};
+    next.cmd('move_begin', {'bytes': 1000});
+    for (final n in files.keys) {
+      next.sendFile(jsonEncode({'cmd': 'move_file', 'number': n}), next.openFile(n)!);
+    }
+    next.cmd('move_finish');
+    await until('everything is here', () => s.stage == Stage.arrived);
+    await until('the old phone is empty too', () => next.disk.isEmpty);
+    await tap('Open my chats');
+    expect(order().first, last);
+    await tap('Ben Roy');
+    expect(sees('from the new phone'), true);
+    await back();
+    passed('move: the new phone takes everything over, with the screens on that side');
+
     // ---- Everything lost, and back on a new phone ----
-    final file = asha.backup!;
+    final file = me.backup!;
     await tip('Settings');
     await tester.scrollUntilVisible(find.text('Delete everything'), 300, scrollable: find.byType(Scrollable).first);
     await tap('Delete everything');
     await tap('Delete');
-    expect(asha.disk, isEmpty);
+    expect(me.disk, isEmpty);
     await end(tester, s);
-    asha.backup = file;
+    me.backup = file;
     s = await launch();
     await tap(tester.widget<Text>(find.textContaining('Your old account was found')).data!);
     await tester.enterText(find.byType(TextField).last, words.join(' '));

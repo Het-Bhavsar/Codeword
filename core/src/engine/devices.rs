@@ -139,6 +139,7 @@ impl Engine {
     pub(super) fn drop_endpoint(&mut self, id: ContactId) {
         self.contacts.remove(&id);
         self.outbox.retain(|_, p| p.contact != id);
+        self.early.retain(|(c, _)| *c != id);
         for c in self.contacts.values_mut() {
             c.met.retain(|m| *m != id);
         }

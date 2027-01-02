@@ -5,9 +5,13 @@
 //! that lack the packet ask for it. Phones also carry packets and offer them to
 //! people they meet later. Once the recipient reveals a packet's token, every
 //! phone that hears it drops its copy.
+//!
+//! The short id covers the whole packet. So a changed copy that reuses a real
+//! packet's id is just another packet, and cannot keep the real one out.
 
 use crate::crypto::{PacketId, Token, id_of};
 use crate::packet::{Packet, hour};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type LinkId = u64;
@@ -18,6 +22,10 @@ const ASK_AGAIN_SECS: u64 = 8;
 const MAX_REMEMBERED: usize = 20_000;
 /// Keeps one frame under Noise's 65,535-byte limit.
 const MAX_IDS_PER_FRAME: usize = 500;
+/// More than `max_bytes` of the smallest packets. What a neighbour offers
+/// beyond this is ignored.
+const MAX_OFFERS_PER_LINK: usize = 25_000;
+const MAX_WANTED_PER_LINK: usize = 5_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Frame {
@@ -43,6 +51,16 @@ impl Frame {
         }
     }
 
+    /// As sent, without the kind.
+    fn len(&self) -> usize {
+        match self {
+            Frame::Offer(v) | Frame::Want(v) => v.len() * 8,
+            Frame::Release(v) => v.len() * 16,
+            Frame::Data(b) | Frame::Help(b) => b.len(),
+            Frame::Hello(b) => b.len(),
+        }
+    }
+
     pub fn decode(raw: &[u8]) -> Option<Self> {
         fn items<const N: usize>(b: &[u8]) -> Option<Vec<[u8; N]>> {
             let ok = b.len().is_multiple_of(N) && b.len() / N <= MAX_IDS_PER_FRAME;
@@ -65,6 +83,7 @@ pub type Out = Vec<(LinkId, Frame)>;
 
 struct Carried {
     raw: Vec<u8>,
+    id: PacketId,
     expiry_hour: u32,
     /// How many neighbours were seen holding it. Common packets go first when
     /// space runs out.
@@ -78,11 +97,20 @@ struct Peer {
     has: HashSet<Short>,
     window: u64,
     received: usize,
+    sent: usize,
+}
+
+impl Peer {
+    fn start_minute(&mut self, now: u64) {
+        if self.window != now / 60 {
+            (self.window, self.received, self.sent) = (now / 60, 0, 0);
+        }
+    }
 }
 
 pub struct Config {
     pub max_bytes: usize,
-    /// Most packet bytes accepted from one neighbour per minute.
+    /// Most bytes accepted from one neighbour per minute, and given to it.
     pub max_link_bytes_per_min: usize,
 }
 
@@ -95,16 +123,28 @@ impl Default for Config {
 pub struct Router {
     config: Config,
     carried: BTreeMap<Short, Carried>,
+    /// What is in `carried` and `dropped`, by packet id. Nearly always one each.
+    copies_of: HashMap<PacketId, Vec<Short>>,
     bytes: usize,
     links: BTreeMap<LinkId, Peer>,
     wanted: HashMap<Short, (LinkId, u64)>,
     released: HashMap<Short, (Token, u32)>,
     /// Seen but no longer carried, without a token.
-    dropped: HashMap<Short, u32>,
+    dropped: HashMap<Short, (PacketId, u32)>,
 }
 
-fn short(id: &PacketId) -> Short {
-    id[..8].try_into().unwrap()
+fn unlist(copies_of: &mut HashMap<PacketId, Vec<Short>>, id: &PacketId, s: &Short) {
+    if let Some(all) = copies_of.get_mut(id) {
+        all.retain(|x| x != s);
+        if all.is_empty() {
+            copies_of.remove(id);
+        }
+    }
+}
+
+/// Of all but the hop count, which changes on the way.
+pub fn short(raw: &[u8]) -> Short {
+    Sha256::new().chain_update(&raw[..1]).chain_update(&raw[2..]).finalize()[..8].try_into().unwrap()
 }
 
 impl Router {
@@ -112,6 +152,7 @@ impl Router {
         Self {
             config,
             carried: BTreeMap::new(),
+            copies_of: HashMap::new(),
             bytes: 0,
             links: BTreeMap::new(),
             wanted: HashMap::new(),
@@ -125,12 +166,7 @@ impl Router {
     }
 
     pub fn carries(&self, id: &PacketId) -> bool {
-        self.carried.contains_key(&short(id))
-    }
-
-    /// True once this phone has held, dropped or released the packet.
-    pub fn has_seen(&self, id: &PacketId) -> bool {
-        self.knows(&short(id))
+        self.copies_of.get(id).is_some_and(|all| all.iter().any(|s| self.carried.contains_key(s)))
     }
 
     pub fn link_up(&mut self, link: LinkId) -> Out {
@@ -165,13 +201,14 @@ impl Router {
 
     fn store(&mut self, raw: Vec<u8>, mine: bool, now: u64) -> Option<Short> {
         let p = Packet::parse(&raw, now)?;
-        let (s, expiry_hour) = (short(&p.id()), p.expiry_hour());
+        let (s, id, expiry_hour) = (short(&raw), p.id(), p.expiry_hour());
         if self.knows(&s) {
             return None;
         }
         self.bytes += raw.len();
         let copies = self.links.values().filter(|l| l.has.contains(&s)).count() as u32;
-        self.carried.insert(s, Carried { raw, expiry_hour, copies, mine, added: now });
+        self.carried.insert(s, Carried { raw, id, expiry_hour, copies, mine, added: now });
+        self.copies_of.entry(id).or_default().push(s);
         while self.bytes > self.config.max_bytes {
             let victim = self
                 .carried
@@ -180,8 +217,11 @@ impl Router {
                 .max_by_key(|(_, c)| (c.copies, std::cmp::Reverse(c.added)))
                 .map(|(s, _)| *s);
             let Some(v) = victim else { break };
-            let expiry = self.forget(&v).unwrap();
-            remember(&mut self.dropped, v, expiry);
+            let gone = self.forget(&v).unwrap();
+            self.copies_of.entry(gone.0).or_default().push(v);
+            if let Some((old, (id, _))) = remember(&mut self.dropped, v, gone) {
+                unlist(&mut self.copies_of, &id, &old);
+            }
         }
         self.carried.contains_key(&s).then_some(s)
     }
@@ -190,10 +230,11 @@ impl Router {
         self.carried.contains_key(s) || self.released.contains_key(s) || self.dropped.contains_key(s)
     }
 
-    fn forget(&mut self, s: &Short) -> Option<u32> {
+    fn forget(&mut self, s: &Short) -> Option<(PacketId, u32)> {
         let c = self.carried.remove(s)?;
         self.bytes -= c.raw.len();
-        Some(c.expiry_hour)
+        unlist(&mut self.copies_of, &c.id, s);
+        Some((c.id, c.expiry_hour))
     }
 
     fn offer(&self, s: Short) -> Out {
@@ -209,19 +250,16 @@ impl Router {
 
     /// Reveals that a packet reached its recipient.
     pub fn release(&mut self, token: Token) -> Out {
-        let s = short(&id_of(&token));
-        if self.released.contains_key(&s) {
-            return vec![];
-        }
+        let id = id_of(&token);
+        let all = self.copies_of.remove(&id).unwrap_or_default();
         // Ignoring tokens for unknown packets stops made-up ones spreading.
-        let Some(expiry) = self.forget(&s).or_else(|| self.dropped.remove(&s)) else {
-            return vec![];
-        };
-        remember(&mut self.released, s, (token, expiry));
-        self.wanted.remove(&s);
+        for s in &all {
+            let Some((_, expiry)) = self.forget(s).or_else(|| self.dropped.remove(s)) else { continue };
+            remember(&mut self.released, *s, (token, expiry));
+        }
         self.links
             .iter()
-            .filter(|(_, p)| p.has.contains(&s))
+            .filter(|(_, p)| all.iter().any(|s| p.has.contains(s)))
             .map(|(l, _)| (*l, Frame::Release(vec![token])))
             .collect()
     }
@@ -230,20 +268,33 @@ impl Router {
     /// tokens heard, so the engine can check whether they concern its user.
     pub fn on_frame(&mut self, link: LinkId, frame: Frame, now: u64) -> (Out, Option<Vec<u8>>, Vec<Token>) {
         let mut out = Out::new();
-        if !self.links.contains_key(&link) {
+        let max = self.config.max_link_bytes_per_min;
+        let Some(peer) = self.links.get_mut(&link) else { return (out, None, vec![]) };
+        peer.start_minute(now);
+        peer.received += frame.len();
+        if peer.received > max {
             return (out, None, vec![]);
         }
         match frame {
             Frame::Hello(_) | Frame::Help(_) => {}
             Frame::Offer(ids) => {
                 let (mut want, mut done) = (vec![], vec![]);
+                let mut asked = self.wanted.values().filter(|w| w.0 == link).count();
                 for s in ids {
-                    self.links.get_mut(&link).unwrap().has.insert(s);
+                    let has = &mut self.links.get_mut(&link).unwrap().has;
+                    if has.len() >= MAX_OFFERS_PER_LINK && !has.contains(&s) {
+                        continue;
+                    }
+                    has.insert(s);
                     if let Some(c) = self.carried.get_mut(&s) {
                         c.copies += 1;
                     } else if let Some((token, _)) = self.released.get(&s) {
                         done.push(*token);
-                    } else if !self.dropped.contains_key(&s) && !self.wanted.contains_key(&s) {
+                    } else if !self.dropped.contains_key(&s)
+                        && !self.wanted.contains_key(&s)
+                        && asked < MAX_WANTED_PER_LINK
+                    {
+                        asked += 1;
                         self.wanted.insert(s, (link, now));
                         want.push(s);
                     }
@@ -258,21 +309,20 @@ impl Router {
             Frame::Want(ids) => {
                 for s in ids {
                     let Some(c) = self.carried.get(&s).filter(|c| c.raw[1] > 0) else { continue };
-                    self.links.get_mut(&link).unwrap().has.insert(s);
+                    let peer = self.links.get_mut(&link).unwrap();
+                    peer.sent += c.raw.len();
+                    if peer.sent > max {
+                        break;
+                    }
+                    peer.has.insert(s);
                     out.push((link, Frame::Data(c.raw.clone())));
                 }
             }
             Frame::Data(mut raw) => {
-                let peer = self.links.get_mut(&link).unwrap();
-                if peer.window != now / 60 {
-                    (peer.window, peer.received) = (now / 60, 0);
-                }
-                peer.received += raw.len();
-                if peer.received > self.config.max_link_bytes_per_min {
+                if Packet::parse(&raw, now).is_none() {
                     return (out, None, vec![]);
                 }
-                let Some(p) = Packet::parse(&raw, now) else { return (out, None, vec![]) };
-                let s = short(&p.id());
+                let s = short(&raw);
                 // Only accept what was asked for.
                 if self.wanted.get(&s).is_none_or(|w| w.0 != link) {
                     return (out, None, vec![]);
@@ -303,7 +353,14 @@ impl Router {
             self.forget(&s);
         }
         self.released.retain(|_, (_, e)| *e > h);
-        self.dropped.retain(|_, e| *e > h);
+        let copies_of = &mut self.copies_of;
+        self.dropped.retain(|s, (id, e)| {
+            let keep = *e > h;
+            if !keep {
+                unlist(copies_of, id, s);
+            }
+            keep
+        });
         let late: Vec<(Short, LinkId)> = self
             .wanted
             .iter()
@@ -323,14 +380,12 @@ impl Router {
     }
 }
 
-/// Inserts while keeping the map bounded.
-fn remember<V>(map: &mut HashMap<Short, V>, s: Short, v: V) {
-    if map.len() >= MAX_REMEMBERED
-        && let Some(k) = map.keys().next().copied()
-    {
-        map.remove(&k);
-    }
+/// Inserts while keeping the map bounded. Returns what had to go.
+fn remember<V>(map: &mut HashMap<Short, V>, s: Short, v: V) -> Option<(Short, V)> {
+    let full = map.len() >= MAX_REMEMBERED;
+    let old = full.then(|| map.keys().next().copied()).flatten().and_then(|k| map.remove_entry(&k));
     map.insert(s, v);
+    old
 }
 
 /// Ids carried, for tests and debug screens.
@@ -338,6 +393,11 @@ impl Router {
     /// Packets carried for other people, to keep through a restart.
     pub fn carried_for_others(&self) -> impl Iterator<Item = &Vec<u8>> {
         self.carried.values().filter(|c| !c.mine).map(|c| &c.raw)
+    }
+
+    /// How many ids this phone keeps in memory about its neighbours.
+    pub fn remembered(&self) -> usize {
+        self.wanted.len() + self.links.values().map(|p| p.has.len()).sum::<usize>()
     }
 
     pub fn carried_ids(&self) -> BTreeSet<Short> {

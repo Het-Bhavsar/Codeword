@@ -72,7 +72,9 @@ struct Disk {
 pub struct Store {
     max_bytes: usize,
     mail: HashMap<Name, BTreeMap<PacketId, Mail>>,
-    at: HashMap<PacketId, Name>,
+    /// The mailboxes that hold a packet. Packet ids can be overheard over
+    /// Bluetooth and mailboxes cannot, so each mailbox has its own copy.
+    at: HashMap<PacketId, Vec<Name>>,
     tokens: HashMap<PacketId, (Token, u64)>,
     files: HashMap<Name, StoredFile>,
     bytes: usize,
@@ -232,7 +234,7 @@ impl Store {
 
     pub fn put(&mut self, mailbox: Name, raw: Vec<u8>, now: u64) -> bool {
         let Some(id) = Packet::parse(&raw, now).map(|p| p.id()) else { return false };
-        if self.tokens.contains_key(&id) || self.at.contains_key(&id) {
+        if self.tokens.contains_key(&id) || self.holds(&mailbox, &id) {
             return true;
         }
         let used = self.mail.get(&mailbox).map_or(0, BTreeMap::len);
@@ -245,16 +247,20 @@ impl Store {
         true
     }
 
-    /// Whether this packet has been here before.
-    pub fn knows(&self, raw: &[u8]) -> bool {
-        raw.get(6..22).and_then(|i| i.try_into().ok()).is_some_and(|id: PacketId| self.at.contains_key(&id) || self.tokens.contains_key(&id))
+    fn holds(&self, mailbox: &Name, id: &PacketId) -> bool {
+        self.mail.get(mailbox).is_some_and(|m| m.contains_key(id))
+    }
+
+    /// Whether this packet has been in this mailbox before.
+    pub fn knows(&self, mailbox: &Name, raw: &[u8]) -> bool {
+        raw.get(6..22).and_then(|i| i.try_into().ok()).is_some_and(|id: PacketId| self.holds(mailbox, &id) || self.tokens.contains_key(&id))
     }
 
     fn insert(&mut self, mailbox: Name, raw: Vec<u8>, at: u64) {
         let id: PacketId = raw[6..22].try_into().expect("checked before it was stored");
         self.seq += 1;
         self.bytes += raw.len();
-        self.at.insert(id, mailbox);
+        self.at.entry(id).or_default().push(mailbox);
         self.mail.entry(mailbox).or_default().insert(id, Mail { raw, at, seq: self.seq });
     }
 
@@ -273,13 +279,19 @@ impl Store {
     }
 
     fn take(&mut self, id: &PacketId) -> bool {
-        let Some(mailbox) = self.at.remove(id) else { return false };
-        let packets = self.mail.get_mut(&mailbox).expect("indexed");
-        self.bytes -= packets.remove(id).expect("indexed").raw.len();
-        if packets.is_empty() {
-            self.mail.remove(&mailbox);
+        let Some(mailboxes) = self.at.remove(id) else { return false };
+        for m in mailboxes {
+            self.take_from(&m, id);
         }
         true
+    }
+
+    fn take_from(&mut self, mailbox: &Name, id: &PacketId) {
+        let packets = self.mail.get_mut(mailbox).expect("indexed");
+        self.bytes -= packets.remove(id).expect("indexed").raw.len();
+        if packets.is_empty() {
+            self.mail.remove(mailbox);
+        }
     }
 
     pub fn token(&self, id: &PacketId) -> Option<Token> {
@@ -493,9 +505,18 @@ impl Store {
         for t in old {
             self.set_push(&t, &[], now);
         }
-        let old: Vec<PacketId> = self.mail.values().flatten().filter(|(_, m)| m.at + LIFETIME <= now).map(|(id, _)| *id).collect();
-        for id in old {
-            self.take(&id);
+        let old: Vec<(Name, PacketId)> = self
+            .mail
+            .iter()
+            .flat_map(|(to, all)| all.iter().filter(|(_, m)| m.at + LIFETIME <= now).map(|(id, _)| (*to, *id)))
+            .collect();
+        for (to, id) in old {
+            self.take_from(&to, &id);
+            let all = self.at.get_mut(&id).expect("indexed");
+            all.retain(|m| *m != to);
+            if all.is_empty() {
+                self.at.remove(&id);
+            }
         }
         self.tokens.retain(|_, (_, t)| *t + LIFETIME > now);
         let old: Vec<Name> = self.files.iter().filter(|(_, b)| b.at + LIFETIME <= now).map(|(id, _)| *id).collect();
@@ -544,14 +565,7 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex(s: &str) -> Option<Name> {
-    if s.len() != 32 || !s.is_ascii() {
-        return None;
-    }
-    let mut out = Name::default();
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
+    mesh_core::hex::read(s)
 }
 
 #[cfg(test)]
@@ -561,7 +575,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn packet(token: u8) -> Vec<u8> {
-        let mut raw = vec![1, 0];
+        let mut raw = vec![mesh_core::packet::VERSION, 0];
         raw.extend(((NOW / 3600) as u32 + 70).to_be_bytes());
         raw.extend(id_of(&[token; 16]));
         raw.resize(192, token);
@@ -611,6 +625,26 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_id_cannot_keep_a_packet_out_of_another_mailbox() {
+        let mut s = Store::new(MAX_BYTES);
+        let (mine, other) = ([1; 16], [2; 16]);
+        let (real, mut fake) = (packet(5), packet(5));
+        fake[100] ^= 1;
+        assert!(s.put(other, fake.clone(), NOW) && !s.knows(&mine, &real) && s.put(mine, real.clone(), NOW + 60));
+        assert!(s.knows(&mine, &real) && s.put(mine, real.clone(), NOW + 60));
+        assert_eq!((s.list(&mine), s.bytes), (vec![&real[..]], 384));
+        s.clean(NOW + LIFETIME);
+        assert_eq!((s.list(&mine), s.list(&other).len(), s.bytes), (vec![&real[..]], 0, 192));
+        assert!(s.put(other, fake, NOW + 61));
+        s.release([5; 16], NOW + 62);
+        assert_eq!((s.list(&mine).len(), s.list(&other).len(), s.bytes, s.at.len()), (0, 0, 0, 0));
+        assert!(unhex(&"0a".repeat(16)).is_some());
+        for odd in ["+a".repeat(16), "0A".repeat(16), "0a".repeat(15), "é".repeat(16)] {
+            assert!(unhex(&odd).is_none(), "one name must have one spelling");
+        }
     }
 
     #[test]

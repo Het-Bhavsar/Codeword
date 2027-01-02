@@ -700,7 +700,8 @@ impl Engine {
 
     /// Decides whether a group message counts, and updates the group.
     fn on_group(&mut self, contact: ContactId, id: GroupId, l: Letter) -> Vec<Event> {
-        let from = self.contacts[&contact].identity.to_bytes();
+        // A parked message can outlive its sender, who was removed since.
+        let Some(from) = self.contacts.get(&contact).map(|c| c.identity.to_bytes()) else { return vec![] };
         let me = self.me();
         match (l.body, self.groups.get_mut(&id)) {
             (Body::GroupInfo { group }, known) => {

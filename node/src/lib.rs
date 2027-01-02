@@ -11,6 +11,7 @@
 
 mod commands;
 mod ffi;
+mod moving;
 mod names;
 mod net;
 pub mod pipe;
@@ -83,8 +84,10 @@ struct State {
     recovery: Option<Key>,
     /// Whether requests go through the Tor app on this phone, or not at all.
     tor: bool,
-    /// Usernames. Added later, so it has to stay the last one: see `read_state`.
+    /// Usernames. Added later, so the order has to stay: see `read_state`.
     names: names::Names,
+    /// A move to another phone that can no longer be called off.
+    moving: Option<moving::Kept>,
 }
 
 enum Job {
@@ -98,6 +101,7 @@ enum Job {
     /// Told the relay that a file arrived. No answer is needed.
     Done,
     Name(names::NameJob),
+    Move(u64, moving::MoveJob),
 }
 
 /// The engine's backup, and what usernames add to it.
@@ -154,6 +158,7 @@ pub struct Node {
     saved_backup: Key,
     /// Shown, but not yet confirmed as written down.
     new_recovery: Option<Key>,
+    mover: Option<moving::Mover>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -172,11 +177,11 @@ fn unlock<T: DeserializeOwned>(key: &Key, file: &[u8]) -> Option<T> {
     postcard::from_bytes(&unlock_bytes(key, file)?).ok()
 }
 
-/// Also reads the files of versions without usernames, where they are missing
-/// at the end. All their defaults are zeros.
+/// Also reads the files of versions without usernames or moving, where they are
+/// missing at the end. All their defaults are zeros.
 fn read_state(key: &Key, file: &[u8]) -> Option<State> {
     let plain = unlock_bytes(key, file)?;
-    postcard::from_bytes(&plain).or_else(|_| postcard::from_bytes(&[&plain[..], &[0; 8]].concat())).ok()
+    postcard::from_bytes(&plain).or_else(|_| postcard::from_bytes(&[&plain[..], &[0; 9]].concat())).ok()
 }
 
 fn unlock_bytes(key: &Key, file: &[u8]) -> Option<Vec<u8>> {
@@ -235,6 +240,7 @@ impl Node {
         let engine = Engine::import(&std::mem::take(&mut state.engine), &key, now).ok()?;
         let mut n = Self::with(engine, key, state, Vault::from_bytes(vault.to_vec()).ok()?);
         n.names = names;
+        n.mover = n.state.moving.as_ref().map(moving::Mover::resume);
         if !n.state.has_pin {
             match n.open_vault("") {
                 Some(o) => n.unlocked = Some((String::new(), o)),
@@ -275,6 +281,7 @@ impl Node {
             saved_bulk: vec![],
             saved_backup: Key::default(),
             new_recovery: None,
+            mover: None,
         }
     }
 
@@ -290,7 +297,7 @@ impl Node {
     fn save(&mut self, now: u64) -> Vec<Action> {
         let mut out = vec![];
         // First, because `state` is useless without the vault it belongs to.
-        if std::mem::take(&mut self.vault_changed) {
+        if std::mem::take(&mut self.vault_changed) || self.is_storing() {
             out.push(Action::SaveVault(self.vault.as_bytes().to_vec()));
         }
         self.state.engine = self.engine.export(&self.key);
@@ -334,6 +341,9 @@ impl Node {
 
     /// `max_chunk` is the most bytes one Bluetooth write can carry.
     pub fn link_up(&mut self, link: u64, dialer: bool, max_chunk: usize, now: u64) -> Vec<Action> {
+        if self.is_still() {
+            return vec![Action::Close { link }];
+        }
         let line =
             Line { dialer, since: now, split: Splitter::new(max_chunk), join: Joiner::default(), closing: false };
         self.lines.insert(link, line);
@@ -396,8 +406,11 @@ impl Node {
             actions.extend(self.hang_up(link, now));
         }
         self.online = online;
-        actions.extend(self.exchange(now));
         if online {
+            actions.extend(self.move_on(now));
+        }
+        actions.extend(self.exchange(now));
+        if online && !self.is_still() {
             actions.extend(self.names_tick(now));
         }
         if now >= self.saved_at + SAVE_EVERY_SECS {
@@ -409,6 +422,9 @@ impl Node {
 
     /// Lets the engine do its timed work, and passes on what it wants from the internet.
     fn exchange(&mut self, now: u64) -> Vec<Action> {
+        if self.is_still() {
+            return vec![];
+        }
         let every = if self.can_wait { 0 } else { NET_EVERY_SECS };
         let ask = self.online && self.state.relay.is_some() && now >= self.net_at + every;
         if ask {
@@ -596,6 +612,26 @@ impl Node {
             Event::DuplicateLink { .. } | Event::Help(_) | Event::Unlinked => return None,
         };
         Some((v, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_of_earlier_versions_still_open() {
+        let state = State { next_event: 7, tor: true, ..State::default() };
+        let plain = postcard::to_stdvec(&state).unwrap();
+        let names = postcard::to_stdvec(&names::Names::default()).unwrap().len();
+        // Today's, the one before moving, and the one before usernames.
+        for missing in [0, 1, 1 + names] {
+            let old = &plain[..plain.len() - missing];
+            let mut file = vec![0u8; 24];
+            file.extend(XChaCha20Poly1305::new(&[5; 32].into()).encrypt(&[0u8; 24].into(), old).unwrap());
+            let s = read_state(&[5; 32], &file).unwrap();
+            assert!(s.next_event == 7 && s.tor && s.moving.is_none(), "{missing}");
+        }
     }
 }
 

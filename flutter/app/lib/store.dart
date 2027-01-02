@@ -224,7 +224,9 @@ Future<ui.Image?> openFace(Uint8List jpeg) async {
 
 /// [setup] comes once, after the name: a PIN, a face or finger, and a recovery key.
 /// [linking] is a new device that waits for the main phone.
-enum Stage { loading, welcome, linking, setup, locked, ready }
+/// [arriving] is a new phone that takes over from an old one, and [arrived]
+/// comes once after that. [leaving] is the old one.
+enum Stage { loading, welcome, linking, arriving, arrived, leaving, setup, locked, ready }
 
 /// Everything the screens show. The engine keeps no history, so this does, and
 /// saves it through the engine so that it sits behind the PIN.
@@ -654,6 +656,121 @@ class ChatStore extends ChangeNotifier {
     if (stage == Stage.welcome) isLinking = false;
   }
 
+  // Moving to another phone.
+
+  /// On a new phone: makes it ready to take over from the old one.
+  bool isArriving = false;
+
+  /// Seconds since the move last got further, while the app was open.
+  int _stillFor = 0;
+  (MeshMoveStep, int, int)? _moveMark;
+  Timer? _moveTimer;
+  bool get isMoveSlow => _stillFor > 60;
+
+  Future<void> startArriving() async {
+    isArriving = true;
+    await start('');
+    if (stage == Stage.welcome) isArriving = false;
+  }
+
+  Future<void> scanOld(String code) async {
+    await mesh.moveScan(code);
+    _watchMove();
+    await _lookAtMove();
+  }
+
+  /// On the old phone. Returns the code that the new one has to scan.
+  Future<String> moveOut(String pin, String code) async {
+    await _work;
+    final answer = await mesh.moveOut(pin, code);
+    _watchMove();
+    return answer;
+  }
+
+  /// Passes `TooLate` on.
+  Future<void> cancelMove() async {
+    try {
+      await mesh.moveCancel();
+    } finally {
+      await _lookAtMove();
+    }
+  }
+
+  void _watchMove() {
+    _stillFor = 0;
+    _moveMark = null;
+    mesh.stayAwake(true).ignore();
+    _moveTimer ??= Timer.periodic(const Duration(seconds: 1), (_) => _lookAtMove());
+  }
+
+  void _endMove() {
+    _moveTimer?.cancel();
+    _moveTimer = null;
+    mesh.stayAwake(false).ignore();
+  }
+
+  Future<void> _lookAtMove() async {
+    try {
+      status = await mesh.status();
+    } on MeshException {
+      return _tick();
+    }
+    if (_moveTimer == null) return;
+    final m = status!.move;
+    if (m == null) {
+      _endMove();
+      if (isArriving) return _arrive();
+      // Called off, or the code ran out.
+      if (stage == Stage.leaving) return _enter();
+    } else {
+      final mark = (m.step, m.done, m.waiting);
+      mark == _moveMark ? _stillFor++ : _stillFor = 0;
+      _moveMark = mark;
+      if (m.step == MeshMoveStep.ready && stage != Stage.leaving) {
+        _go(Stage.leaving);
+        _give().ignore();
+      }
+    }
+    notifyListeners();
+  }
+
+  /// Hands everything to the new phone.
+  Future<void> _give() async {
+    try {
+      await _work;
+      await save();
+      final files = {
+        for (final c in _chats.values)
+          for (final m in c.messages)
+            if (m.file?.stored case final int n) n: m.file!.size,
+      };
+      final also = await mesh.moveBegin(files.values.fold(0, (a, b) => a + b));
+      for (final n in {...files.keys, ...also}) {
+        // So that not all of it is in memory at once.
+        while (((await mesh.status()).move?.waiting ?? 0) > 12 << 20) {
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        final data = await mesh.openFile(n);
+        if (data != null) await mesh.moveFile(n, data);
+      }
+      await mesh.moveFinish();
+    } on MeshException catch (e) {
+      // Called off meanwhile, here or there. Anything else must not hang.
+      if (e.code == 'NotMoving') return;
+      problem = e.code;
+      await cancelMove();
+    }
+  }
+
+  Future<void> _arrive() async {
+    isArriving = false;
+    _timer?.cancel();
+    _timer = null;
+    await _enter(Stage.arrived);
+    // Language files stay behind. They can be fetched again.
+    if (language != null && !await Phone.on.hasWords(_packOf(language!))) await _do(() async => language = null);
+  }
+
   Future<void> finishLink(String code) => _do(() async {
     await mesh.finishLink(code);
     devices = await mesh.devices();
@@ -762,6 +879,12 @@ class ChatStore extends ChangeNotifier {
     biometrics = await mesh.biometrics();
     wakes = await mesh.wakes();
     _timer ??= Timer.periodic(const Duration(seconds: 3), (_) => _tick());
+    if (status!.move case MeshMove(step: MeshMoveStep.last || MeshMoveStep.sent, :final isOld)) {
+      // After a restart. There is no account here to show, and only waiting helps.
+      isArriving = !isOld;
+      _watchMove();
+      return _go(isOld ? Stage.leaving : Stage.arriving);
+    }
     if (status!.isLocked) return _go(Stage.locked);
     _forget();
     final saved = await mesh.loadChats();
@@ -772,6 +895,8 @@ class ChatStore extends ChangeNotifier {
       _hasRelay = j['has_relay'] == true;
       isHelpOn = j['help'] != false;
       isLinking = j['linking'] == true;
+      // It was cut off half way, and the old phone still has everything.
+      if (j['arriving'] == true && !isArriving) return wipe();
       language = j['language'] as String?;
       isWritingAll = j['write_all'] == true;
       tool = j['tool'] as int?;
@@ -812,8 +937,14 @@ class ChatStore extends ChangeNotifier {
     devices = await mesh.devices();
     await _people();
     _openFaces();
-    if (isLinking) await save();
-    _go(isLinking ? Stage.linking : next);
+    if (isLinking || isArriving) await save();
+    _go(
+      isLinking
+          ? Stage.linking
+          : isArriving
+          ? Stage.arriving
+          : next,
+    );
     // Subscribing afresh each time replays whatever was not acknowledged.
     late final StreamSubscription<MeshEvent> mine;
     mine = _events = mesh.events().listen(
@@ -856,6 +987,7 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> lock() async {
     await _work;
+    if (status?.move != null) await cancelMove();
     await mesh.lock();
     _forget();
     _leftAt = null;
@@ -979,7 +1111,8 @@ class ChatStore extends ChangeNotifier {
 
   void _startOver() {
     _forget();
-    isLinking = false;
+    isLinking = isArriving = false;
+    _endMove();
     _timer?.cancel();
     _timer = null;
     status = null;
@@ -1011,6 +1144,7 @@ class ChatStore extends ChangeNotifier {
       if (_hasRelay) 'has_relay': true,
       if (!isHelpOn) 'help': false,
       if (isLinking) 'linking': true,
+      if (isArriving) 'arriving': true,
       'language': ?language,
       if (isWritingAll) 'write_all': true,
       'tool': ?tool,
@@ -1141,8 +1275,9 @@ class ChatStore extends ChangeNotifier {
     } on MeshException {
       // Being wiped or stopped. Or taken off the account while locked, when no events come.
       if (stage != Stage.welcome && stage != Stage.loading && !await mesh.isSetUp()) {
+        final moved = stage == Stage.leaving;
         _startOver();
-        problem = 'Unlinked';
+        problem = moved ? 'Moved' : 'Unlinked';
         notifyListeners();
       }
     }
@@ -1493,6 +1628,7 @@ class ChatStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _moveTimer?.cancel();
     _timer?.cancel();
     _leaving?.cancel();
     _events?.cancel();

@@ -247,7 +247,7 @@ impl<C: Fn() -> u64> Relay<C> {
             (_, "") => Some((200, b"Codeword relay. It cannot read what it carries.".to_vec())),
             (&Method::PUT, "m") => {
                 let mailbox = unhex(name)?;
-                let is_new = !s.knows(&body);
+                let is_new = !s.knows(&mailbox, &body);
                 let ok = s.put(mailbox, body.to_vec(), now);
                 if ok && is_new && url.query() == Some("alert") && let Some(a) = &self.options.apple {
                     for token in s.to_wake(&mailbox, now) {
@@ -284,7 +284,8 @@ impl<C: Fn() -> u64> Relay<C> {
                 let (id, size) = (unhex(name)?, u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize);
                 let &[left] = body.get(4..)? else { return None };
                 let Some(b) = &self.options.bucket else { return Some((200, format!("/f/{name}?for={left}").into_bytes())) };
-                if !self.guard.lock().unwrap().allows(who, size, now) {
+                // The bucket has its own limit, and moving to a new phone takes many files.
+                if !self.guard.lock().unwrap().allows(who, size / 8, now) {
                     return Some((429, vec![]));
                 }
                 Some(if s.expect_file(id, size, left, now) { (200, b.upload(name, size, now).into_bytes()) } else { (403, vec![]) })
@@ -428,7 +429,7 @@ mod tests {
         until(2);
         drop(b);
         until(1);
-        let mut raw = vec![1, 0];
+        let mut raw = vec![mesh_core::packet::VERSION, 0];
         raw.extend((1_800_000_000u32 / 3600 + 70).to_be_bytes());
         raw.resize(192, 3);
         assert!(store.lock().unwrap().put([7; 16], raw.clone(), 1_800_000_000));

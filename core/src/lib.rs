@@ -8,6 +8,7 @@ pub mod attachment;
 pub mod crypto;
 pub mod engine;
 pub mod help;
+pub mod hex;
 pub mod link;
 pub mod names;
 pub mod nostr;

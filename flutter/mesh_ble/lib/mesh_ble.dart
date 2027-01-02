@@ -81,7 +81,11 @@ class MeshStatus {
     this.isLinked = false,
     this.isTorOn = false,
     this.isWoken = false,
+    this.move,
   });
+
+  /// The account is on its way to or from another phone.
+  final MeshMove? move;
 
   /// Whether the relay can tell this phone of messages while the app is closed.
   final bool isWoken;
@@ -116,6 +120,38 @@ class MeshStatus {
 }
 
 /// Another device of the same person.
+enum MeshMoveStep {
+  /// The code is on the screen, for the other phone to scan.
+  shows,
+
+  /// On the old phone: the new one is there, and [MeshBle.moveBegin] is next.
+  ready,
+  moving,
+
+  /// No way back. It goes on by itself until it is done, also after a restart.
+  last,
+
+  /// The old phone gave everything away and waits for the new one's last word.
+  sent,
+}
+
+/// How far a move to another phone is.
+class MeshMove {
+  const MeshMove(this.step, {required this.isOld, this.done = 0, this.total = 0, this.waiting = 0, this.isStuck = false});
+
+  final MeshMoveStep step;
+  final bool isOld;
+
+  /// Bytes of files.
+  final int done, total;
+
+  /// Bytes in memory that have not left yet.
+  final int waiting;
+
+  /// It could not store something. Starting the app again helps once there is room.
+  final bool isStuck;
+}
+
 class MeshDevice {
   const MeshDevice(this.id, this.name, {required this.isReady, required this.isMain});
   final int id;
@@ -712,6 +748,34 @@ class MeshBle {
     return (messageId: r['msg'] as String, stored: r['stored'] as int);
   }
 
+  // Moving to another phone. The new one shows [moveIn], the old one passes it
+  // to [moveOut] and shows the answer, and the new one takes that with
+  // [moveScan]. [MeshStatus.move] tells the rest. At `ready` the old phone
+  // calls [moveBegin], [moveFile] for each file, and [moveFinish]. In the end
+  // it erases itself, and the new one is the account, unlocked.
+
+  Future<String> moveIn() async => (await _command({'cmd': 'move_in'}))['card'] as String;
+  Future<void> moveScan(String card) => _command({'cmd': 'move_scan', 'card': card});
+  Future<String> moveOut(String pin, String card) async =>
+      (await _command({'cmd': 'move_out', 'pin': pin, 'card': card}))['card'] as String;
+
+  /// Returns files that came but were not shown yet. They have to go along.
+  Future<List<int>> moveBegin(int bytes) async =>
+      ((await _command({'cmd': 'move_begin', 'bytes': bytes}))['also'] as List).cast<int>();
+  Future<void> moveFile(int stored, Uint8List data) async => _result(
+    await _invoke<String>('sendFile', [
+      jsonEncode({'cmd': 'move_file', 'number': stored}),
+      data,
+    ]),
+  );
+  Future<void> moveFinish() => _command({'cmd': 'move_finish'});
+
+  /// Throws `TooLate` after the point of no return.
+  Future<void> moveCancel() => _command({'cmd': 'move_cancel'});
+
+  /// Keeps the screen on.
+  Future<void> stayAwake(bool on) => _invoke<void>('stayAwake', on);
+
   /// Null if the file was deleted or the app is locked.
   Future<Uint8List?> openFile(int stored) => _invoke<Uint8List>('openFile', stored);
 
@@ -843,6 +907,17 @@ class MeshBle {
       isLinked: r['linked'] == true,
       isTorOn: r['tor'] == true,
       isWoken: r['woken'] == true,
+      move: switch (r['moving']) {
+        final Map<String, dynamic> m => MeshMove(
+          MeshMoveStep.values.byName(m['step'] as String),
+          isOld: m['role'] == 'old',
+          done: m['done'] as int,
+          total: m['total'] as int,
+          waiting: m['waiting'] as int,
+          isStuck: m['stuck'] as bool,
+        ),
+        _ => null,
+      },
       relay: r['relay'] as String?,
       isOnline: r['online'] as bool,
       nearby: (r['nearby'] as List).cast<int>(),

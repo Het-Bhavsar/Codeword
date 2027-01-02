@@ -1,7 +1,7 @@
 //! Key derivation and the outer envelope. Message encryption itself is the
 //! Double Ratchet from `vodozemac`; nothing here replaces it.
 
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::{Aead, Payload}};
 use hkdf::Hkdf;
 use libcrux_ml_kem::mlkem1024;
 use rand::{RngCore, rngs::OsRng};
@@ -165,12 +165,13 @@ fn envelope(key: &Key, id: &PacketId) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new(&mac(key, &[b"envelope", id]).into())
 }
 
-pub fn seal(key: &Key, id: &PacketId, plain: &[u8]) -> Vec<u8> {
-    envelope(key, id).encrypt(&[0u8; 12].into(), plain).expect("in-memory seal")
+/// `seen` is not hidden, but cannot be changed either.
+pub fn seal(key: &Key, id: &PacketId, seen: &[u8], plain: &[u8]) -> Vec<u8> {
+    envelope(key, id).encrypt(&[0u8; 12].into(), Payload { msg: plain, aad: seen }).expect("in-memory seal")
 }
 
-pub fn open(key: &Key, id: &PacketId, sealed: &[u8]) -> Option<Vec<u8>> {
-    envelope(key, id).decrypt(&[0u8; 12].into(), sealed).ok()
+pub fn open(key: &Key, id: &PacketId, seen: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    envelope(key, id).decrypt(&[0u8; 12].into(), Payload { msg: sealed, aad: seen }).ok()
 }
 
 /// 60 digits two people can compare to rule out a swapped contact card.

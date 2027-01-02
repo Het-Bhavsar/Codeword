@@ -36,9 +36,14 @@ impl Attachment {
         let mut key = Key::default();
         OsRng.fill_bytes(&mut key);
         let a = Self { key, name: name.into(), mime: mime.into(), size: data.len() as u32 };
-        let cipher = ChaCha20Poly1305::new(&key.into());
-        let sealed = data
-            .chunks(PIECE)
+        let sealed = a.seal(data);
+        Some((a, sealed))
+    }
+
+    /// Only once for each key.
+    pub fn seal(&self, data: &[u8]) -> Vec<u8> {
+        let cipher = ChaCha20Poly1305::new(&self.key.into());
+        data.chunks(PIECE)
             .enumerate()
             .map(|(i, c)| {
                 let mut padded = c.to_vec();
@@ -46,8 +51,7 @@ impl Attachment {
                 cipher.encrypt(&nonce(i as u32), &padded[..]).expect("in-memory seal")
             })
             .collect::<Vec<_>>()
-            .concat();
-        Some((a, sealed))
+            .concat()
     }
 
     pub fn pieces(&self) -> u32 {

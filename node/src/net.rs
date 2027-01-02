@@ -294,6 +294,7 @@ impl Node {
             Some(Job::Net(j)) => j,
             Some(Job::Name(j)) => return self.on_directory(j, body, now),
             Some(Job::Wait) => return self.on_news(id, body, now),
+            Some(Job::Move(session, j)) => return self.on_moving(session, j, body, now),
             Some(Job::Done) => return vec![],
             Some(Job::Push) => {
                 self.on_waking(id, body.is_some(), now);

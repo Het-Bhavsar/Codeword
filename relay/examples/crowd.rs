@@ -148,7 +148,7 @@ async fn main() {
             total += 1;
             let token = random();
             let id = id_of(&token);
-            let mut raw = vec![1, 0];
+            let mut raw = vec![mesh_core::packet::VERSION, 0];
             raw.extend(expiry);
             raw.extend(id);
             raw.extend([0; 8]);

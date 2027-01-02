@@ -50,6 +50,7 @@ It's fully open source, because you shouldn't have to take my word for any of th
 - **Warnings about fake links and bad files.** The check happens on your phone, and nobody is told.
 - **Use it on more than one device.** You can remove any of them at any time.
 - **A recovery key** of 24 words, so a lost phone isn't a lost account.
+- **Getting a new phone?** Hold the two side by side, scan two codes, and your chats, photos, files and groups move over. It works between iPhone and Android. They travel locked, and the old phone erases itself at the end.
 - **Call for help nearby,** even with no network. This one is public on purpose, so anyone close can come.
 - **Voice notes as text,** made on your phone. It's off until you turn it on.
 

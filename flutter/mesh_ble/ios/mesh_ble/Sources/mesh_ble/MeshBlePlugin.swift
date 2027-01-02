@@ -98,6 +98,9 @@ public class MeshBlePlugin: NSObject, FlutterPlugin, FlutterStreamHandler, UIDoc
     case "setWakes":
       core.wakes = call.arguments as? Bool ?? true
       result(nil)
+    case "stayAwake":
+      UIApplication.shared.isIdleTimerDisabled = call.arguments as? Bool ?? false
+      result(nil)
     case "log": core.readLog { result($0) }
     default: result(FlutterMethodNotImplemented)
     }

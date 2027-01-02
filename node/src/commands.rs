@@ -26,8 +26,7 @@ fn why(e: impl std::fmt::Debug) -> String {
 }
 
 fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let bytes: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
-    bytes?.try_into().ok()
+    mesh_core::hex::read(s)
 }
 
 fn group_id(s: &str) -> Result<GroupId, String> {
@@ -65,7 +64,7 @@ impl Node {
         if cmd == "push" {
             // From the phone itself, also while locked.
             let t = c["token"].as_str().unwrap_or_default();
-            let token: Option<Vec<u8>> = (0..t.len()).step_by(2).map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok()).collect();
+            let token = mesh_core::hex::read_all(t);
             self.push.set(token.filter(|t| (16..=100).contains(&t.len())), c["on"] == true);
             let mut actions = if self.online { self.exchange(now) } else { vec![] };
             actions.push(reply(Ok(json!({}))));
@@ -77,6 +76,25 @@ impl Node {
             let mut actions = if self.online { self.exchange(now) } else { vec![] };
             actions.push(reply(Ok(json!({}))));
             return actions;
+        }
+        if cmd == "move_out"
+            && let Some(Err(e)) = self.lock_command("check_pin", c, now)
+        {
+            let mut actions = self.save(now);
+            actions.push(reply(Err(e)));
+            return actions;
+        }
+        // The last steps also work while locked, and after a restart.
+        let is_open = self.unlocked.is_some() || matches!(cmd, "move_status" | "move_cancel");
+        if is_open
+            && self.decoy.is_none()
+            && let Some((r, mut actions)) = self.move_command(cmd, c, file, now)
+        {
+            actions.push(reply(r));
+            return actions;
+        }
+        if self.is_still() && !matches!(cmd, "status" | "contacts" | "groups" | "devices" | "names" | "pending" | "helps") {
+            return vec![reply(Err("Moving".into()))];
         }
         if let Some((v, out)) = self.help_command(cmd, c, now) {
             let mut actions = self.finish(out, vec![], now);
@@ -236,6 +254,8 @@ impl Node {
             let mut d = Node::create(self.engine.name(), self.key);
             d.state.has_pin = true;
             d.state.recovery = self.state.recovery;
+            // Commands that ask for the PIN again work here too.
+            d.unlocked.as_mut().expect("new").0 = pin.into();
             Box::new(d)
         });
         self.unlocked = Some((pin.into(), opened));
@@ -254,6 +274,7 @@ impl Node {
                 "locked": self.unlocked.is_none(),
                 "has_pin": self.state.has_pin,
                 "has_recovery": self.state.recovery.is_some(),
+                "moving": self.move_status(now),
                 "wait_secs": self.state.try_again_at.saturating_sub(now),
                 "relay": self.state.relay,
                 "tor": self.state.tor,

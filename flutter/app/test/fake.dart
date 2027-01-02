@@ -114,6 +114,15 @@ class FakePhone extends Phone {
   int wait = 0;
   List<Map<String, Object?>> helps = [];
   bool tor = false;
+
+  /// How far a move to another phone is, as the engine says it.
+  Map<String, Object?>? moving;
+  void move(String role, String step, {int done = 0, int total = 0, bool stuck = false}) =>
+      moving = {'role': role, 'step': step, 'done': done, 'total': total, 'waiting': 0, 'stuck': stuck};
+  bool awake = false;
+
+  /// The engine is gone.
+  bool broken = false;
   String? nameServer, myName;
   bool nameWrong = false;
   List<Map<String, Object?>> asked = [], asks = [];
@@ -142,6 +151,8 @@ class FakePhone extends Phone {
         return true;
       case 'start':
         isSetUp = true;
+      case 'stayAwake':
+        awake = call.arguments as bool;
       case 'wakes':
         return wakes;
       case 'setWakes':
@@ -182,6 +193,8 @@ class FakePhone extends Phone {
         return jsonEncode({
           'ok': {'msg': 'm$_next', 'stored': _next++},
         });
+      case 'command' when broken:
+        throw PlatformException(code: 'NotStarted');
       case 'command':
         final c = jsonDecode(call.arguments as String) as Map<String, dynamic>;
         commands.add(c);
@@ -221,6 +234,7 @@ class FakePhone extends Phone {
           'linked': linked,
           'tor': tor,
           'woken': wakes ?? false,
+          'moving': moving,
         };
       case 'helps' || 'help_come':
         return {'calls': helps};
@@ -268,6 +282,28 @@ class FakePhone extends Phone {
         return {'contact': 9};
       case 'name_decline':
         asked.removeWhere((a) => a['id'] == c['id']);
+      case 'move_in':
+        move('new', 'shows');
+        return {'card': 'move1:${'N' * 43}', 'moving': moving};
+      case 'move_scan':
+        if (!(c['card'] as String).startsWith('move2:')) return 'BadCard';
+        move('new', 'moving');
+      case 'move_out':
+        if (relay == null) return 'NoRelay';
+        if (c['pin'] != pin) return 'WrongPin';
+        if (!(c['card'] as String).startsWith('move1:')) return 'BadCard';
+        move('old', 'shows');
+        return {'card': 'move2:${'O' * 130}', 'moving': moving};
+      case 'move_begin':
+        move('old', 'moving', total: c['bytes'] as int);
+        return {
+          'also': [77],
+        };
+      case 'move_file':
+        break;
+      case 'move_cancel':
+        if (const ['last', 'sent'].contains(moving?['step'])) return 'TooLate';
+        moving = null;
       case 'invite':
         return {'card': 'mesh1:${'MYCODE' * 38}'};
       case 'devices':
@@ -307,6 +343,7 @@ class FakePhone extends Phone {
         return {'msg': 'm${_next++}'};
       case 'wipe':
         isSetUp = locked = hasPin = false;
+        moving = null;
         chats = '';
         contacts = [];
         groups = [];

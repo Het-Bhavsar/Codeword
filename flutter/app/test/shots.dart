@@ -18,6 +18,7 @@ import 'package:meshchat/main.dart';
 import 'package:meshchat/media.dart';
 import 'package:meshchat/store.dart';
 
+import 'devices_test.dart' show show;
 import 'fake.dart';
 import 'fit.dart';
 import 'portrait.dart';
@@ -185,6 +186,73 @@ Future<void> _more(
   p.helps.clear();
   await tester.pump(const Duration(seconds: 4));
   await tester.pumpAndSettle();
+}
+
+/// Both sides of a move to another phone.
+Future<void> _moveOut(WidgetTester tester, FakePhone p, ChatStore store, Future<void> Function(String) shot) async {
+  Future<void> wait() async {
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+  }
+
+  final before = p.pin;
+  p.pin = '482913';
+  await tapSeen(tester, find.text('Move to a new phone'));
+  await wait();
+  await shot('move-ask');
+  await tapSeen(tester, find.text('Start'));
+  await wait();
+  for (final d in '482913'.split('')) {
+    await tapSeen(tester, find.text(d));
+    await tester.pump();
+  }
+  await wait();
+  await show(tester, p, 'move1:${'N' * 43}');
+  await wait();
+  await shot('move-answer');
+  p.move('old', 'ready');
+  await wait();
+  p.move('old', 'moving', done: 31 << 20, total: 48 << 20);
+  await wait();
+  await shot('move-out');
+  p.move('old', 'last');
+  await wait();
+  await shot('move-last');
+  p.move('old', 'moving', done: 31 << 20, total: 48 << 20);
+  await wait();
+  await tapSeen(tester, find.text('Cancel'));
+  await wait();
+  p.pin = before;
+}
+
+Future<void> _moveIn(WidgetTester tester, FakePhone p, ChatStore store, Future<void> Function(String) shot) async {
+  Future<void> wait() async {
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+  }
+
+  await tapSeen(tester, find.text('Move from my old phone'));
+  await wait();
+  await shot('move-code');
+  p.online = true;
+  await store.scanOld('move2:${'O' * 130}');
+  p.move('new', 'moving', done: 31 << 20, total: 48 << 20);
+  await wait();
+  await shot('move-in');
+  p
+    ..isSetUp = true
+    ..move('new', 'last');
+  await wait();
+  p
+    ..moving = null
+    ..chats = ''
+    ..hasPin = true;
+  await wait();
+  await shot('move-here');
+  await store.wipe();
+  await wait();
 }
 
 void main() {
@@ -402,6 +470,10 @@ void main() {
       await tapSeen(tester, find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
+      await _moveOut(tester, p, store, shot);
+      await tester.pumpAndSettle();
+      if (find.byTooltip('Settings').evaluate().isNotEmpty) await tapSeen(tester, find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
       await tapSeen(tester, find.text('Hills, tea and bad puns'));
       await tester.pumpAndSettle();
       await shot('profile');
@@ -443,6 +515,8 @@ void main() {
       await tester.runAsync(() => precacheImage(const AssetImage('assets/icon.png'), tester.element(find.byType(Scaffold).last)));
       await tester.pumpAndSettle();
       await shot('welcome');
+      await _moveIn(tester, p, store, shot);
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('I have a recovery key'));
       await tester.pumpAndSettle();
       await tapSeen(tester, find.text('I have a recovery key'));

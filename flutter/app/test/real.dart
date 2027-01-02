@@ -123,17 +123,7 @@ class World {
   /// Lets the phones, the servers and the screens work until [ok].
   Future<void> until(WidgetTester t, String what, bool Function() ok, {int tries = 200}) async {
     for (var i = 0; i < tries; i++) {
-      if (i % 10 == 0) {
-        for (final p in phones) {
-          if (p._node != nullptr) p._do(4, p.online ? 1 : 0);
-        }
-      }
-      for (final a in [..._answers]) {
-        _answers.remove(a);
-        a();
-      }
-      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-      await t.pump(const Duration(milliseconds: 400));
+      await step(t, i);
       if (ok()) {
         await t.pumpAndSettle();
         return;
@@ -142,6 +132,21 @@ class World {
       if (i % 20 == 19) ahead += 20;
     }
     fail('never happened: $what');
+  }
+
+  /// One moment for everything. [i] counts them.
+  Future<void> step(WidgetTester t, int i) async {
+    if (i % 10 == 0) {
+      for (final p in phones) {
+        if (p._node != nullptr) p._do(4, p.online ? 1 : 0);
+      }
+    }
+    for (final a in [..._answers]) {
+      _answers.remove(a);
+      a();
+    }
+    await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await t.pump(const Duration(milliseconds: 400));
   }
 
   void close() {
@@ -239,6 +244,7 @@ class Engine {
   }
 
   String json(String command) {
+    if (_node == nullptr) return '{"error":"NotStarted"}';
     _do(5, 0, utf8.encode(command));
     return _reply! as String;
   }

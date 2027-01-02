@@ -6,6 +6,7 @@ import 'extras.dart';
 import 'help.dart';
 import 'look.dart';
 import 'motion.dart';
+import 'move.dart';
 import 'names.dart';
 import 'people.dart';
 import 'profile.dart';
@@ -223,6 +224,12 @@ class SettingsPage extends StatelessWidget {
                   : store.devices.map((d) => d.name).join(', '),
             ),
             onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => DevicesPage(store))),
+          ),
+          ListTile(
+            leading: const Icon(Icons.move_up),
+            title: const Text('Move to a new phone'),
+            subtitle: const Text('Takes your chats, files and people along'),
+            onTap: () => moveAway(context, store),
           ),
         ]),
         if (!(st?.isLinked ?? false))
