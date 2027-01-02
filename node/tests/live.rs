@@ -185,3 +185,52 @@ fn contact(p: &Phone) -> u64 {
     }
     panic!("no contact");
 }
+
+#[test]
+fn everything_moves_to_a_new_phone() {
+    let (relay, _) = servers();
+    let (old, new) = (Phone::new("Movinganna", 3, &relay), Phone::new("Blankphone", 4, &relay));
+    old.cmd(json!({"cmd": "set_pin", "pin": "482913"}));
+    old.cmd(json!({"cmd": "save_chats", "chats": "every chat of mine"}));
+    let card = new.cmd(json!({"cmd": "move_in"}))["card"].clone();
+    let card = old.cmd(json!({"cmd": "move_out", "pin": "482913", "card": card}))["card"].clone();
+    let start = Instant::now();
+    new.cmd(json!({"cmd": "move_scan", "card": card}));
+    let wait = |p: &Phone, what: &str, secs: u64, ok: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            // Each command also asks for what is next.
+            let m = p.cmd(json!({"cmd": "move_status"}))["moving"].clone();
+            if ok(&m) {
+                return;
+            }
+            assert!(Instant::now() < end, "never {what}: {m}");
+            new.cmd(json!({"cmd": "move_status"}));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    wait(&old, "ready", 40, &|m| m["step"] == "ready");
+    let photo: Vec<u8> = (0..9u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    old.cmd(json!({"cmd": "move_begin", "bytes": photo.len()}));
+    old.cmd_with(json!({"cmd": "move_file", "number": 50}), &photo);
+    old.cmd(json!({"cmd": "move_finish"}));
+    let gone = |p: &Phone, what: &str| p.0.seen.lock().unwrap().events.iter().any(|e| e.1["type"] == "move" && e.1["what"] == what);
+    let end = Instant::now() + Duration::from_secs(90);
+    while !gone(&old, "gone") {
+        assert!(Instant::now() < end, "the old phone never heard the end: {}", new.cmd(json!({"cmd": "move_status"})));
+        let a = old.0.node.lock().unwrap().tick(now(), true);
+        old.run(a);
+        new.cmd(json!({"cmd": "move_status"}));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!("moved 9 MB in {:?}", start.elapsed());
+    assert!(gone(&new, "arrived"));
+    assert_eq!(new.cmd(json!({"cmd": "load_chats"}))["chats"], "every chat of mine");
+    assert_eq!(new.cmd(json!({"cmd": "status"}))["name"], "Movinganna");
+    let sealed = new.0.seen.lock().unwrap().files[&50].clone();
+    assert!(new.0.node.lock().unwrap().open_file(&sealed).unwrap() == photo);
+    for p in [&old, &new] {
+        let s = p.0.seen.lock().unwrap();
+        assert!(!s.wire.windows(18).any(|w| w == b"every chat of mine"));
+    }
+}
