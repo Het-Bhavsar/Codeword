@@ -307,7 +307,9 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         match said.map(str::trim).filter(|a| a.parse::<IpAddr>().is_ok()) {
             Some(a) => caller(a),
             None => {
-                if !self.warned.swap(true, Ordering::SeqCst) {
+                // A host that checks whether this is running asks for / past its own front door.
+                let is_checkup = self.options.key.is_none() && req.uri().path() == "/";
+                if !is_checkup && !self.warned.swap(true, Ordering::SeqCst) {
                     eprintln!("What stands in front of this server does not say who is calling in {h}, so everyone shares the same limits.");
                 }
                 caller(from)
