@@ -63,7 +63,22 @@ Send a whole name to `127.0.0.1:8787` and start it with `--behind https://chat.e
         reverse_proxy 127.0.0.1:8787
     }
 
-Phones keep a request open for up to a minute to hear about messages at once, so don't set a shorter time limit. Your web server has to set `X-Forwarded-For`, and nobody should be able to reach port 8787 around it.
+In nginx it goes into the `server` block that has your certificate:
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 300s;
+        client_max_body_size 32m;
+        access_log off;
+    }
+
+With any other web server, check these four things:
+
+- **It replaces `X-Forwarded-For` with the caller's address,** or adds it at the end. It must never pass on what the caller wrote there. The limits against floods go by that address. If it is missing, everyone shares one limit, and the server says so in its window.
+- **It doesn't write down the addresses people ask for.** The key from your join code is part of each one, so a log of them is a list of keys. Caddy writes no such log unless you turn it on. nginx does, which is why it is off above. Both still note an address when something goes wrong, so keep their logs to yourself.
+- **It waits at least four minutes for an answer.** Phones keep a request open that long to hear about messages at once.
+- **Nobody can reach port 8787 around it.**
 
 ## 3. Join with your phones
 
@@ -114,4 +129,5 @@ Keep that folder where only administrators can change files, and stop the comput
 - Messages and files wait for up to three days, 512 MB in total. `--store-mb 2000` allows more. What doesn't fit is refused, and the phones try again.
 - A copy of `codeword-data` is a complete backup. Your chats are not in it. They are only on the phones.
 - Usernames belong to one server. When you change servers, the app takes yours along if nobody there has it.
+- It takes up to 4,096 connections at once, and 256 from one internet address if nothing stands in front of it. Strangers without the code are cut off within 20 seconds. Many computers together can still keep it busy, as with any server at home.
 - It's new. It was tested with pretend phones on real Linux, Windows and Mac computers, and nobody outside has checked its security yet.

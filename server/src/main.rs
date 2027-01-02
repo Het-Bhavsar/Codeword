@@ -267,6 +267,16 @@ fn check(url: String) {
     });
 }
 
+/// How many connections to take, so that files can still be opened.
+fn connections() -> usize {
+    const MOST: u64 = 4096;
+    #[cfg(unix)]
+    let most = rlimit::increase_nofile_limit(MOST + 128).unwrap_or(256).saturating_sub(128).clamp(64, MOST);
+    #[cfg(not(unix))]
+    let most = MOST;
+    most as usize
+}
+
 fn clock() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -305,6 +315,9 @@ fn run() -> Result<(), String> {
         budget: Budget::new(u64::MAX),
         key: Some(s.key.clone()),
         names: Some(Arc::new(move |method: &str, path: &str, body: &[u8], who: &str, now| names.answer(method, path, body, who, now))),
+        connections: connections(),
+        // Enough for a big family or a small office behind one router.
+        per_address: if s.is_behind { usize::MAX } else { 256 },
         tls: if s.is_behind { None } else { Some(certificates(&s, &data)?) },
         ..Default::default()
     };

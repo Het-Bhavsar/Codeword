@@ -61,6 +61,10 @@ The PIN, groups, username, files, pinned chats and waiting messages move. The de
 `codeword-server:` and that address. A phone uses one server at a time. Recovery backups and the codes for linking a device and
 moving to a new phone carry the address, so these stay on the same server.
 
+Because the key is in the path, whatever stands in front must not log paths. The app takes only `https://` addresses, and plain `http://` for
+127.0.0.1 and localhost in tests. Connections are limited in number (`Options::connections`, `Options::per_address`), and one
+that has not asked for anything under the key within 20 seconds is closed.
+
 The workflow `server.yml` builds it for Linux, Windows and Mac, and follows the steps in `server/README.md` on each.
 
 ## Versions

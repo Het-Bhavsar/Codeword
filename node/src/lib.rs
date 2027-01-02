@@ -128,8 +128,25 @@ fn read_backup(b: Vec<u8>) -> Option<Backup> {
     Some(Backup { names, engine, relay: None })
 }
 
+/// Only encrypted ones, and for trying things out this computer itself.
 pub(crate) fn is_address(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+    let here = |u: &str| {
+        let host = u.split('/').next().unwrap_or("");
+        let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+        matches!(name, "127.0.0.1" | "localhost") && port.parse::<u16>().is_ok()
+    };
+    url.starts_with("https://") || url.strip_prefix("http://").is_some_and(here)
+}
+
+#[cfg(test)]
+#[test]
+fn addresses_are_encrypted_ones() {
+    for ok in ["https://chat.example.com/key", "http://127.0.0.1:8787/key", "http://localhost"] {
+        assert!(is_address(ok), "{ok}");
+    }
+    for bad in ["", "chat.example.com", "http://chat.example.com", "http://127.0.0.1.example.com", "http://127.0.0.1@example.com", "http://127.0.0.1:80@example.com/", "ftp://localhost"] {
+        assert!(!is_address(bad), "{bad}");
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

@@ -45,7 +45,7 @@ use mesh_core::packet::SIZES;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub use store::{Name, Store, hex, unhex};
@@ -68,6 +68,8 @@ const WAITS_PER_ADDRESS: usize = 5000;
 const BYTES_PER_ADDRESS: usize = 256 << 20;
 /// A caller who sends slowly on purpose is cut off.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// A connection that has not asked for anything proper by then is closed.
+const FIRST: Duration = Duration::from_secs(20);
 /// How many files to look for in the bucket at once.
 const LOOKS: usize = 300;
 
@@ -160,6 +162,11 @@ pub struct Options {
     pub names: Option<Arc<Extra>>,
     /// Without it, something in front of this has to do the encryption.
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// How many connections may be open at once.
+    pub connections: usize,
+    /// How many of them from one address. Behind a front door all come from
+    /// the same one, so this is only for a server without one.
+    pub per_address: usize,
 }
 
 /// Gets the method, the path without `/names`, the contents, who asks and when.
@@ -167,7 +174,7 @@ pub type Extra = dyn Fn(&str, &str, &[u8], &str, u64) -> (u16, Vec<u8>) + Send +
 
 impl Default for Options {
     fn default() -> Self {
-        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, sweep: Duration::from_secs(30), apple: None, key: None, names: None, tls: None }
+        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, sweep: Duration::from_secs(30), apple: None, key: None, names: None, tls: None, connections: 20_000, per_address: usize::MAX }
     }
 }
 
@@ -175,6 +182,10 @@ struct Relay<C> {
     store: Arc<Mutex<Store>>,
     guard: Mutex<Guard>,
     waits: Mutex<HashMap<String, usize>>,
+    /// Open connections, by address.
+    open: Mutex<(usize, HashMap<String, usize>)>,
+    /// The front door was already found not to say who is calling.
+    warned: AtomicBool,
     clock: C,
     options: Options,
     /// Makes callers' addresses unrecognisable in the store.
@@ -193,7 +204,7 @@ pub fn caller(address: &str) -> String {
 
 /// Runs until the process ends.
 pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -> u64 + Send + Sync + 'static, options: Options) {
-    let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), clock, options, salt: RandomState::new() });
+    let relay = Arc::new(Relay { store, guard: Mutex::new(Guard::new(BURST, PER_SECOND)), waits: Mutex::default(), open: Mutex::default(), warned: AtomicBool::new(false), clock, options, salt: RandomState::new() });
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("cannot start threads");
     runtime.block_on(async move {
         listener.set_nonblocking(true).expect("a fresh socket");
@@ -229,21 +240,36 @@ pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            let Some(place) = relay.clone().take_place(caller(&from.ip().to_string())) else { continue };
             let _ = stream.set_nodelay(true);
             let (relay, tls) = (relay.clone(), relay.options.tls.clone());
             tokio::spawn(async move {
+                let _place = place;
+                let asked = Arc::new(AtomicBool::new(false));
+                let has_asked = asked.clone();
                 let service = service_fn(move |req| {
-                    let relay = relay.clone();
-                    async move { Ok::<_, std::convert::Infallible>(relay.answer(req, from.ip().to_string()).await) }
+                    let (relay, asked) = (relay.clone(), asked.clone());
+                    async move { Ok::<_, std::convert::Infallible>(relay.answer(req, from.ip().to_string(), &asked).await) }
                 });
+                let too_late = async {
+                    tokio::time::sleep(FIRST).await;
+                    if has_asked.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 let mut http = hyper::server::conn::http1::Builder::new();
                 http.timer(TokioTimer::new()).header_read_timeout(PATIENCE).max_buf_size(16 << 10);
-                if let Some(tls) = tls {
-                    let hello = tokio_rustls::TlsAcceptor::from(tls).accept(stream);
-                    let Ok(Ok(stream)) = tokio::time::timeout(PATIENCE, hello).await else { return };
-                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
-                } else {
-                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                let talk = async {
+                    if let Some(tls) = tls {
+                        let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await else { return };
+                        let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                    } else {
+                        let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                    }
+                };
+                tokio::select! {
+                    _ = talk => {}
+                    _ = too_late => {}
                 }
             });
         }
@@ -251,11 +277,51 @@ pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -
 }
 
 impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
-    async fn answer(&self, req: Request<Incoming>, from: String) -> Response<Full<Bytes>> {
-        let now = (self.clock)();
-        let who = self.options.header.as_ref().and_then(|h| req.headers().get(h)).and_then(|v| v.to_str().ok());
+    /// Counts a connection until the answer is dropped. `None` if there are too many.
+    fn take_place(self: Arc<Self>, who: String) -> Option<End<impl FnMut()>> {
+        {
+            let (all, by) = &mut *self.open.lock().unwrap();
+            if *all >= self.options.connections || by.get(&who).is_some_and(|n| *n >= self.options.per_address) {
+                return None;
+            }
+            *all += 1;
+            *by.entry(who.clone()).or_default() += 1;
+        }
+        Some(End(move || {
+            let (all, by) = &mut *self.open.lock().unwrap();
+            *all -= 1;
+            if let Some(n) = by.get_mut(&who) {
+                *n -= 1;
+                if *n == 0 {
+                    by.remove(&who);
+                }
+            }
+        }))
+    }
+
+    /// Who is calling, as far as the limits are concerned.
+    fn who(&self, req: &Request<Incoming>, from: &str) -> String {
+        let Some(h) = &self.options.header else { return caller(from) };
         // Some front doors add to what the caller claimed, so the last one counts.
-        let who = caller(who.and_then(|w| w.rsplit(',').next()).unwrap_or(&from));
+        let said = req.headers().get_all(h).iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next());
+        match said.map(str::trim).filter(|a| a.parse::<IpAddr>().is_ok()) {
+            Some(a) => caller(a),
+            None => {
+                if !self.warned.swap(true, Ordering::SeqCst) {
+                    eprintln!("What stands in front of this server does not say who is calling in {h}, so everyone shares the same limits.");
+                }
+                caller(from)
+            }
+        }
+    }
+
+    async fn answer(&self, req: Request<Incoming>, from: String, asked: &AtomicBool) -> Response<Full<Bytes>> {
+        let now = (self.clock)();
+        let who = self.who(&req, &from);
+        let is_known = self.inside(req.uri().path()).is_some();
+        if is_known {
+            asked.store(true, Ordering::SeqCst);
+        }
         let (code, body) = if self.options.budget.is_spent(now) {
             tokio::time::sleep(REFUSED_WAIT).await;
             (503, vec![])
@@ -265,6 +331,9 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         self.options.budget.count(body.len());
         let mut r = Response::new(Full::new(Bytes::from(body)));
         *r.status_mut() = hyper::StatusCode::from_u16(code).expect("one of ours");
+        if !is_known {
+            r.headers_mut().insert("connection", hyper::header::HeaderValue::from_static("close"));
+        }
         r
     }
 
@@ -284,7 +353,7 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         let is_file = path.is_some_and(|p| p.starts_with("/f/"));
         let limit = if is_file { MAX_SEALED } else { SIZES[SIZES.len() - 1].max(101 + 16 * MAX_WAIT_NAMES) };
         // Chunked uploads hide their size from the limits.
-        if method == Method::PUT && upload.is_none_or(|n| n > limit) {
+        if path.is_some() && method == Method::PUT && upload.is_none_or(|n| n > limit) {
             return None;
         }
         if !self.guard.lock().unwrap().allows(who, upload.unwrap_or(0), now) {
@@ -522,6 +591,116 @@ mod tests {
         a.read_to_end(&mut got).unwrap();
         assert!(got.ends_with(&raw));
         until(0);
+    }
+
+    fn start(options: Options) -> std::net::SocketAddr {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        std::thread::spawn(move || serve(server, Default::default(), || 1_800_000_000, options));
+        at
+    }
+
+    /// Sends this and gives back everything until the server hangs up.
+    fn say(to: std::net::SocketAddr, from: &str, what: &str) -> String {
+        use std::io::{Read, Write};
+        let s = open(to, from);
+        (&s).write_all(what.as_bytes()).unwrap();
+        let mut out = vec![];
+        // A server that hangs up early may also reset.
+        let _ = (&s).read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn open(to: std::net::SocketAddr, from: &str) -> std::net::TcpStream {
+        let run = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let s = run.block_on(async {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind(format!("{from}:0").parse().unwrap()).unwrap();
+            s.connect(to).await.unwrap().into_std().unwrap()
+        });
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        s
+    }
+
+    const GET: &str = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+
+    /// Until a place is free again.
+    fn until_answered(to: std::net::SocketAddr) {
+        let from = std::time::Instant::now();
+        while !say(to, "127.0.0.1", GET).starts_with("HTTP/1.1 200") {
+            assert!(from.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Only Linux has more than one address for itself from the start.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn one_address_cannot_take_every_place() {
+        let to = start(Options { per_address: 5, ..Default::default() });
+        let held: Vec<_> = (0..5).map(|_| open(to, "127.0.0.1")).collect();
+        assert_eq!(say(to, "127.0.0.1", GET), "", "a sixth is turned away");
+        assert!(say(to, "127.0.0.2", GET).starts_with("HTTP/1.1 200"), "others are not");
+        drop(held);
+        until_answered(to);
+    }
+
+    #[test]
+    fn there_are_only_so_many_places() {
+        let to = start(Options { connections: 5, ..Default::default() });
+        let held: Vec<_> = (0..5).map(|_| open(to, "127.0.0.1")).collect();
+        assert_eq!(say(to, "127.0.0.1", GET), "");
+        drop(held);
+        until_answered(to);
+    }
+
+    #[test]
+    fn strangers_cannot_keep_a_connection() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let to = start(Options { key: Some(key.into()), ..Default::default() });
+        let from = std::time::Instant::now();
+        for path in ["/", "/m/00", &format!("/{key}0")] {
+            for method in ["GET", "PUT", "POST"] {
+                let said = say(to, "127.0.0.1", &format!("{method} {path} HTTP/1.1\r\nhost: x\r\ncontent-length: 9999999\r\n\r\n"));
+                assert!(said.starts_with("HTTP/1.1 404"), "{method} {path}: {said}");
+            }
+        }
+        assert!(from.elapsed() < Duration::from_secs(5), "hung up at once");
+        // Says nothing, or never finishes.
+        let slow: Vec<_> = ["", "GET / HT"].map(|s| std::thread::spawn(move || say(to, "127.0.0.1", s))).into();
+        // Someone with the key keeps it between two questions.
+        let friend = open(to, "127.0.0.1");
+        let ask = || {
+            use std::io::{Read, Write};
+            (&friend).write_all(format!("GET /{key}/ HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).unwrap();
+            let mut b = [0; 400];
+            let n = (&friend).read(&mut b).unwrap();
+            assert!(b[..n].starts_with(b"HTTP/1.1 200"));
+        };
+        ask();
+        for s in slow {
+            assert!(!s.join().unwrap().contains("200"));
+        }
+        let took = from.elapsed();
+        assert!(took >= FIRST && took < FIRST + Duration::from_secs(8), "{took:?}");
+        std::thread::sleep(Duration::from_secs(2));
+        ask();
+    }
+
+    #[test]
+    fn only_a_real_address_from_the_front_door_counts() {
+        let to = start(Options { header: Some("x-forwarded-for".into()), ..Default::default() });
+        // Each of these makes one caller use up its limit, and the next line asks as another.
+        let used_up = |header: &str| {
+            (0..BURST as usize + 500).any(|_| say(to, "127.0.0.1", &GET.replace("connection", &format!("{header}connection"))).starts_with("HTTP/1.1 429"))
+        };
+        assert!(used_up(""), "without the header all are one caller");
+        let code = |header: &str| say(to, "127.0.0.1", &GET.replace("connection", &format!("{header}connection")))[9..12].to_string();
+        assert_eq!(code("x-forwarded-for: someone\r\n"), "429", "no address, so the same caller");
+        assert_eq!(code("x-forwarded-for: 1.2.3.4, someone\r\n"), "429");
+        assert_eq!(code("x-forwarded-for: 1.2.3.4\r\n"), "200");
+        assert_eq!(code("x-forwarded-for: 9.9.9.9\r\nx-forwarded-for: 1.2.3.4\r\n"), "200");
     }
 
     #[test]

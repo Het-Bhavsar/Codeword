@@ -338,7 +338,7 @@ impl Node {
     fn scan_old(&mut self, card: &str) -> Result<Value, String> {
         let Some(Mover { step: Step::Shows(secret), .. }) = &self.mover else { return Err("NotMoving".into()) };
         let (head, rest) = read_card::<65>(card, OLD).ok_or("BadCard")?;
-        let relay = String::from_utf8(rest).ok().filter(|r| r.starts_with("https://") || r.starts_with("http://")).ok_or("BadCard")?;
+        let relay = String::from_utf8(rest).ok().filter(|r| crate::is_address(r)).ok_or("BadCard")?;
         let old: [u8; 32] = head[..32].try_into().expect("32 bytes");
         let shared = secret.diffie_hellman(&Curve25519PublicKey::from_bytes(old)).ok_or("BadCard")?;
         let new = Curve25519PublicKey::from(secret).to_bytes();
