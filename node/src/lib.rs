@@ -104,15 +104,33 @@ enum Job {
     Move(u64, moving::MoveJob),
 }
 
-/// The engine's backup, and what usernames add to it.
+/// The engine's backup, and what goes with it.
 #[derive(Serialize, Deserialize)]
 struct Backup {
     names: names::Kept,
     engine: Vec<u8>,
+    relay: Option<String>,
 }
 
-/// In front of a `Backup`. Older ones are only the engine's.
+/// In front of a `Backup`. The second kind had no relay, and the first is only
+/// the engine's.
+const BACKUP_THREE: &[u8] = b"codeword backup 3";
 const BACKUP_TWO: &[u8] = b"codeword backup 2";
+
+fn read_backup(b: Vec<u8>) -> Option<Backup> {
+    if let Some(b) = b.strip_prefix(BACKUP_THREE) {
+        return postcard::from_bytes(b).ok();
+    }
+    let (names, engine) = match b.strip_prefix(BACKUP_TWO) {
+        Some(b) => postcard::from_bytes(b).ok()?,
+        None => (Default::default(), b),
+    };
+    Some(Backup { names, engine, relay: None })
+}
+
+pub(crate) fn is_address(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Bulk {
@@ -205,12 +223,11 @@ impl Node {
     /// this one can open only what the contacts have not yet heard about.
     pub fn recover(words: &str, file: &[u8], key: Key, now: u64) -> Option<Self> {
         let backup = recovery::open(&recovery::read_words(words)?, file)?;
-        let two: Option<Backup> = backup.strip_prefix(BACKUP_TWO).and_then(|b| postcard::from_bytes(b).ok());
-        let (engine, lost) = Engine::from_backup(two.as_ref().map_or(&backup, |b| &b.engine), now).ok()?;
+        let b = read_backup(backup)?;
+        let (engine, lost) = Engine::from_backup(&b.engine, now).ok()?;
         let mut n = Self::fresh(engine, key);
-        if let Some(b) = two {
-            n.names.bring_back(b.names);
-        }
+        n.names.bring_back(b.names);
+        n.state.relay = b.relay;
         for name in lost {
             let id = n.state.next_event;
             n.state.next_event += 1;
@@ -306,11 +323,11 @@ impl Node {
         std::mem::swap(&mut self.state.names, &mut self.names);
         self.state.engine.clear();
         if let Some(k) = &self.state.recovery {
-            let mark = mac(b"backup", &[&self.engine.backup_mark(), &self.names.backup_mark()]);
+            let mark = mac(b"backup", &[&self.engine.backup_mark(), &self.names.backup_mark(), self.state.relay.as_deref().unwrap_or_default().as_bytes()]);
             if mark != self.saved_backup {
                 self.saved_backup = mark;
-                let b = Backup { names: self.names.keep(), engine: self.engine.backup() };
-                out.push(Action::SaveRecovery(recovery::seal(k, &[BACKUP_TWO, &postcard::to_stdvec(&b).expect("serializable")].concat())));
+                let b = Backup { names: self.names.keep(), engine: self.engine.backup(), relay: self.state.relay.clone() };
+                out.push(Action::SaveRecovery(recovery::seal(k, &[BACKUP_THREE, &postcard::to_stdvec(&b).expect("serializable")].concat())));
             }
         }
         self.saved_revision = self.engine.revision();

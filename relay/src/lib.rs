@@ -153,11 +153,21 @@ pub struct Options {
     pub sweep: Duration,
     /// For waking closed phones.
     pub apple: Option<Arc<push::Apple>>,
+    /// On a private server, every path starts with this. Whoever does not know
+    /// it gets nothing at all.
+    pub key: Option<String>,
+    /// Answers what comes under `/names/`.
+    pub names: Option<Arc<Extra>>,
+    /// Without it, something in front of this has to do the encryption.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
 }
+
+/// Gets the method, the path without `/names`, the contents, who asks and when.
+pub type Extra = dyn Fn(&str, &str, &[u8], &str, u64) -> (u16, Vec<u8>) + Send + Sync;
 
 impl Default for Options {
     fn default() -> Self {
-        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, sweep: Duration::from_secs(30), apple: None }
+        Self { header: None, budget: Budget::new(u64::MAX), hold: HOLD, bucket: None, sweep: Duration::from_secs(30), apple: None, key: None, names: None, tls: None }
     }
 }
 
@@ -220,18 +230,21 @@ pub fn serve(listener: TcpListener, store: Arc<Mutex<Store>>, clock: impl Fn() -
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let relay = relay.clone();
+            let (relay, tls) = (relay.clone(), relay.options.tls.clone());
             tokio::spawn(async move {
                 let service = service_fn(move |req| {
                     let relay = relay.clone();
                     async move { Ok::<_, std::convert::Infallible>(relay.answer(req, from.ip().to_string()).await) }
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(PATIENCE)
-                    .max_buf_size(16 << 10)
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
+                let mut http = hyper::server::conn::http1::Builder::new();
+                http.timer(TokioTimer::new()).header_read_timeout(PATIENCE).max_buf_size(16 << 10);
+                if let Some(tls) = tls {
+                    let hello = tokio_rustls::TlsAcceptor::from(tls).accept(stream);
+                    let Ok(Ok(stream)) = tokio::time::timeout(PATIENCE, hello).await else { return };
+                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                } else {
+                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                }
             });
         }
     });
@@ -241,7 +254,8 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
     async fn answer(&self, req: Request<Incoming>, from: String) -> Response<Full<Bytes>> {
         let now = (self.clock)();
         let who = self.options.header.as_ref().and_then(|h| req.headers().get(h)).and_then(|v| v.to_str().ok());
-        let who = caller(who.unwrap_or(&from));
+        // Some front doors add to what the caller claimed, so the last one counts.
+        let who = caller(who.and_then(|w| w.rsplit(',').next()).unwrap_or(&from));
         let (code, body) = if self.options.budget.is_spent(now) {
             tokio::time::sleep(REFUSED_WAIT).await;
             (503, vec![])
@@ -254,10 +268,20 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         r
     }
 
+    /// The path after the key. `None` if the key is wrong.
+    fn inside<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let Some(key) = &self.options.key else { return Some(path) };
+        let (said, rest) = path.strip_prefix('/')?.split_at_checked(key.len())?;
+        // Takes equally long wherever the first wrong letter is.
+        let differs = said.bytes().zip(key.bytes()).fold(0, |d, (a, b)| d | (a ^ b));
+        (differs == 0 && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+    }
+
     async fn handle(&self, req: Request<Incoming>, who: &str, now: u64) -> Option<(u16, Vec<u8>)> {
         let (method, url) = (req.method().clone(), req.uri().clone());
         let upload = req.headers().get("content-length").and_then(|n| n.to_str().ok()?.parse::<usize>().ok());
-        let is_file = url.path().starts_with("/f/");
+        let path = self.inside(url.path());
+        let is_file = path.is_some_and(|p| p.starts_with("/f/"));
         let limit = if is_file { MAX_SEALED } else { SIZES[SIZES.len() - 1].max(101 + 16 * MAX_WAIT_NAMES) };
         // Chunked uploads hide their size from the limits.
         if method == Method::PUT && upload.is_none_or(|n| n > limit) {
@@ -266,9 +290,15 @@ impl<C: Fn() -> u64 + Send + Sync + 'static> Relay<C> {
         if !self.guard.lock().unwrap().allows(who, upload.unwrap_or(0), now) {
             return Some((429, vec![]));
         }
+        let Some(path) = path else { return Some((404, vec![])) };
         let read = Limited::new(req.into_body(), limit).collect();
         let body = tokio::time::timeout(PATIENCE, read).await.ok()?.ok()?.to_bytes();
-        let mut parts = url.path().trim_start_matches('/').split('/');
+        if let (Some(n), Some(path)) = (&self.options.names, path.strip_prefix("/names")) {
+            let (n, method, path, who) = (n.clone(), method.to_string(), path.to_string(), who.to_string());
+            // Checking signatures takes a while.
+            return tokio::task::spawn_blocking(move || n(&method, &path, &body, &who, now)).await.ok();
+        }
+        let mut parts = path.trim_start_matches('/').split('/');
         let (kind, name) = (parts.next()?, parts.next().unwrap_or(""));
         if (&method, kind) == (&Method::POST, "w") {
             return self.wait(&body, who).await;

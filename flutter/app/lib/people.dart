@@ -9,6 +9,7 @@ import 'look.dart';
 import 'media.dart';
 import 'motion.dart';
 import 'phone.dart';
+import 'server.dart';
 import 'store.dart';
 
 class QrCodeView extends StatelessWidget {
@@ -84,6 +85,7 @@ class _AddPageState extends State<AddPage> {
   Future<void> _use() async {
     final code = findCode(_paste.text);
     if (code.isEmpty) return;
+    if (serverIn(code) != null) return setState(() => _error = aServer);
     try {
       final r = await widget.store.useCode(code);
       _paste.clear();

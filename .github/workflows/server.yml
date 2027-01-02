@@ -1,0 +1,105 @@
+# Builds the private server for Linux, Windows and Mac, runs it there the way
+# server/README.md says, and puts the files into the release called "server".
+name: Private server
+on:
+  workflow_dispatch:
+  push:
+    branches: [server-build]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: ubuntu-24.04, file: codeword-server-linux-x64, target: x86_64-unknown-linux-musl }
+          - { on: ubuntu-24.04-arm, file: codeword-server-linux-arm64, target: aarch64-unknown-linux-musl }
+          - { on: windows-2025, file: codeword-server-windows-x64.exe, target: x86_64-pc-windows-msvc }
+          - { on: macos-15, file: codeword-server-mac, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 45
+    defaults: { run: { shell: bash } }
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: 1
+      FILE: ${{ matrix.file }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+          case "$TARGET" in
+            *musl) sudo apt-get update -q; sudo apt-get install -yq musl-tools;;
+            # So that it runs without Microsoft's extra package.
+            *windows*) export RUSTFLAGS="-C target-feature=+crt-static";;
+          esac
+          cargo build --release --locked -p codeword-server --target "$TARGET"
+          mkdir out
+          if [ "$TARGET" = aarch64-apple-darwin ]; then
+            rustup target add x86_64-apple-darwin
+            cargo build --release --locked -p codeword-server --target x86_64-apple-darwin
+            lipo -create -output "out/$FILE" target/{aarch64,x86_64}-apple-darwin/release/codeword-server
+            codesign --force --sign - "out/$FILE"
+          else
+            cp "target/$TARGET/release/codeword-server${FILE#"${FILE%.exe}"}" "out/$FILE"
+          fi
+          ls -l out
+      - name: Test
+        run: cargo test --release --locked -p codeword-server -p codeword-directory -p mesh-relay
+      - name: Run it, and use it
+        run: |
+          mkdir try && cp "out/$FILE" try/ && cd try
+          "./$FILE" --behind https://pc.example.ts.net > said.txt 2>&1 &
+          for i in $(seq 20); do sleep 1; grep -q Listening said.txt && break; done
+          cat said.txt
+          key=$(sed -n 's#^Join code: codeword-server:https://pc.example.ts.net/##p' said.txt | tr -d '\r')
+          [ ${#key} = 32 ]
+          cd .. && LIVE_RELAY="http://127.0.0.1:8787/$key" LIVE_NAMES="http://127.0.0.1:8787/$key/names" cargo test --release --locked -p mesh-node --test live
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/)" = 404 ]
+          kill %1
+      - name: As a service on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo cp "out/$FILE" /usr/local/bin/codeword-server
+          sed -n '/^    \[Unit\]/,/^    WantedBy/p' server/README.md | sed 's/^    //; s#--agree chat.example.com#--behind https://pc.example.ts.net#' | sudo tee /etc/systemd/system/codeword.service
+          sudo systemctl enable --now codeword
+          sleep 3
+          key=$(sudo codeword-server --data /var/lib/codeword --code | sed -n 's#^Join code: codeword-server:https://pc.example.ts.net/##p')
+          curl -s "http://127.0.0.1:8787/$key/" | grep Codeword
+          sudo systemctl stop codeword
+      - name: As a task on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory C:\Codeword | Out-Null
+          Copy-Item "out\$env:FILE" C:\Codeword\codeword-server.exe
+          Copy-Item -Recurse try\codeword-data C:\Codeword\codeword-data
+          $steps = (Get-Content server/README.md | Where-Object { $_ -match '^    (\$run|\$when|\$how|Register-Sch|Start-Sch)' }) -join "`n"
+          if (($steps -split "`n").Count -ne 5) { throw "the steps in the README changed" }
+          Invoke-Expression $steps
+          Start-Sleep 5
+          $key = (Get-Content C:\Codeword\codeword-data\settings.json | ConvertFrom-Json).key
+          $said = (Invoke-WebRequest "http://127.0.0.1:8787/$key/").Content
+          if ($said -is [byte[]]) { $said = [Text.Encoding]::UTF8.GetString($said) }
+          if ($said -notmatch '^Codeword') { throw "no answer: $said" }
+          Stop-ScheduledTask -TaskName "Codeword server"
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.file }}", path: "out/${{ matrix.file }}" }
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: all, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd all && sha256sum codeword-server-* > SHA256SUMS && cat SHA256SUMS
+          gh release view server > /dev/null 2>&1 || gh release create server --target "$GITHUB_SHA" --prerelease --title "Private server" \
+            --notes "Run your own Codeword server on Linux, Windows or a Mac. [The steps](https://github.com/$GH_REPO/tree/main/server#readme)."
+          gh release upload server --clobber *

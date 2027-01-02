@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchat/look.dart' show homeRelay;
 import 'package:meshchat/phone.dart';
 
 const _list = [
@@ -19,6 +20,9 @@ class FakePhone extends Phone {
   bool hasMic = true;
   void Function(String)? camera;
   final opened = <Uri>[];
+
+  /// Where a server answers.
+  final servers = <String>{};
   final shared = <(String, int)>[];
   String? sharedText;
   final mic = FakeMic();
@@ -30,6 +34,8 @@ class FakePhone extends Phone {
   Future<List<Uint8List>> pickPhotos() async => photos;
   @override
   Future<Uint8List?> takePhoto() async => photos.firstOrNull;
+  @override
+  Future<bool> isServer(String url) async => servers.contains(url);
   @override
   Future<bool> openLink(Uri link) async {
     opened.add(link);
@@ -102,7 +108,7 @@ class FakePhone extends Phone {
   MockStreamHandlerEventSink? _sink;
   String clipboard = '';
   bool isSetUp = true, locked = false, hasPin = false, online = true;
-  String? relay = 'https://relay.example';
+  String? relay = homeRelay;
   String pin = '', chats = '', name = 'Asha';
   List<Map<String, Object?>> contacts = [], groups = [];
   List<int> nearby = [];
@@ -246,6 +252,8 @@ class FakePhone extends Phone {
         return {'calls': helps};
       case 'load_chats':
         return {'chats': chats};
+      case 'set_relay':
+        relay = c['url'] == '' ? null : c['url'] as String;
       case 'set_tor':
         tor = c['on'] as bool;
       case 'save_chats':

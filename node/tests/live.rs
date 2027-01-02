@@ -116,7 +116,7 @@ fn servers() -> (String, String) {
     let names = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let urls = (format!("http://{}", relay.local_addr().unwrap()), format!("http://{}", names.server_addr()));
     std::thread::spawn(move || mesh_relay::serve(relay, Default::default(), now, Default::default()));
-    std::thread::spawn(move || codeword_directory::serve(&names, &Default::default(), None, now, None, &mesh_relay::Budget::new(u64::MAX)));
+    std::thread::spawn(move || codeword_directory::serve(&names, &codeword_directory::Directory::new(Default::default(), None, now()), now, None, &mesh_relay::Budget::new(u64::MAX)));
     urls
 }
 

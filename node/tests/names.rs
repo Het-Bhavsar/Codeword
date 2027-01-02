@@ -1,11 +1,11 @@
 //! Usernames, between phones that share only the internet.
 
-use codeword_directory::Book;
+use codeword_directory::{Book, Directory};
 use mesh_core::names::{Id, Put, owner_of, stretch, lock_record};
 use mesh_node::{Action, Node};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::SeqCst}};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering::SeqCst}};
 
 const T: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 3600;
@@ -23,7 +23,7 @@ struct Web {
     phones: Vec<Phone>,
     relay: String,
     names: String,
-    book: &'static Mutex<Book>,
+    book: &'static Directory,
     wire: Vec<u8>,
     sizes: Vec<(String, usize)>,
     is_down: bool,
@@ -45,12 +45,12 @@ fn has(all: &[u8], s: &str) -> bool {
 impl Web {
     fn new(people: &[&str]) -> Self {
         let clock = Arc::new(AtomicU64::new(T));
-        let book: &'static Mutex<Book> = Box::leak(Default::default());
+        let book: &'static Directory = Box::leak(Box::new(Directory::new(Default::default(), None, T)));
         let (relay, names) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), tiny_http::Server::http("127.0.0.1:0").unwrap());
         let (r, n) = (format!("http://{}", relay.local_addr().unwrap()), format!("http://{}", names.server_addr()));
         let (a, b) = (clock.clone(), clock.clone());
         std::thread::spawn(move || mesh_relay::serve(relay, Default::default(), move || a.load(SeqCst), mesh_relay::Options { hold: std::time::Duration::ZERO, ..Default::default() }));
-        std::thread::spawn(move || codeword_directory::serve(&names, book, None, || b.load(SeqCst), None, &mesh_relay::Budget::new(u64::MAX)));
+        std::thread::spawn(move || codeword_directory::serve(&names, book, || b.load(SeqCst), None, &mesh_relay::Budget::new(u64::MAX)));
         let phones = people.iter().enumerate().map(|(i, p)| Phone { node: Node::create(p, [i as u8 + 1; 32]), disk: Default::default(), backup: vec![], events: vec![] });
         let mut w = Self { now: T, clock, phones: phones.collect(), relay: r, names: n, book, wire: vec![], sizes: vec![], is_down: false };
         for i in 0..people.len() {
@@ -157,7 +157,7 @@ fn strangers_meet_by_name_and_the_server_learns_nothing_readable() {
     let safety = |w: &mut Web, i| w.cmd(i, json!({"cmd": "contacts"}))["ok"][0]["safety"].clone();
     assert_eq!(safety(&mut w, 0), safety(&mut w, 1));
 
-    let server = [w.wire.clone(), w.book.lock().unwrap().everything()].concat();
+    let server = [w.wire.clone(), w.book.book.lock().unwrap().everything()].concat();
     for s in ["leela", "Leela", "2741", "Asha", "Ben", "lake", "hello", "BMSG"] {
         assert!(!has(&server, s), "{s}");
     }
@@ -226,7 +226,7 @@ fn swap(w: &Web, name: &str) {
     let (id, key): (Id, _) = stretch(name);
     let theirs = [7u8; 32];
     let record = lock_record(&key, &id, &[5; mesh_core::names::PUBLIC]);
-    let mut b = w.book.lock().unwrap();
+    let mut b = w.book.book.lock().unwrap();
     *b = Book::default();
     b.put(&Put { id, owner: owner_of(&theirs), at: w.now, record: Some(&record) }, w.now);
 }
@@ -310,4 +310,97 @@ fn junk_from_the_server_does_no_harm() {
             }
         }
     }
+}
+
+/// A private server, as in the `server` crate: everything in one place, behind a key.
+fn private(clock: &Arc<AtomicU64>, key: &str) -> String {
+    let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/{key}", at.local_addr().unwrap());
+    let (c, names) = (clock.clone(), Directory::new(Default::default(), None, T));
+    let options = mesh_relay::Options {
+        hold: std::time::Duration::ZERO,
+        key: Some(key.into()),
+        names: Some(Arc::new(move |m: &str, p: &str, b: &[u8], who: &str, now| names.answer(m, p, b, who, now))),
+        ..Default::default()
+    };
+    std::thread::spawn(move || mesh_relay::serve(at, Default::default(), move || c.load(SeqCst), options));
+    url
+}
+
+fn contact_by_name(w: &mut Web, owner: usize, other: usize, name: &str) -> (Value, Value) {
+    assert_eq!(w.find(other, name), ["found"]);
+    w.cmd(other, json!({"cmd": "name_ask", "text": ""}));
+    w.wait(60);
+    let asked = w.names(owner)["asked"][0]["id"].clone();
+    let there = w.cmd(owner, json!({"cmd": "name_accept", "id": asked}))["ok"]["contact"].clone();
+    w.wait(60);
+    (there, w.cmd(other, json!({"cmd": "contacts"}))["ok"][0]["id"].clone())
+}
+
+#[test]
+fn a_private_server_carries_everything_and_the_old_one_nothing() {
+    let mut w = Web::new(&["Asha", "Ben"]);
+    w.reserve(0, "leela.2741");
+    let (ben, asha) = contact_by_name(&mut w, 0, 1, "leela.2741");
+    // Something is on its way while both move over.
+    w.cmd(0, json!({"cmd": "send", "contact": ben, "text": "sent before the move"}));
+    let home = private(&w.clock, "0123456789abcdef0123456789abcdef");
+    let old = (w.relay.clone(), w.names.clone());
+    (w.relay, w.names) = (home.clone(), format!("{home}/names"));
+    for i in [0, 1] {
+        w.connect(i);
+        w.restart(i);
+    }
+    let from = w.sizes.len();
+    w.wait(60);
+    w.cmd(1, json!({"cmd": "send", "contact": asha, "text": "hello from Ben"}));
+    w.wait(60);
+    let texts = |w: &Web, i: usize| w.phones[i].events.iter().filter(|e| e["type"] == "message").map(|e| e["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((texts(&w, 1), texts(&w, 0)), (vec!["sent before the move".to_string()], vec!["hello from Ben".to_string()]));
+    assert!(w.sizes[from..].len() > 5 && w.sizes[from..].iter().all(|(u, _)| u.starts_with(&home)), "nothing goes to the old servers");
+    w.told(0);
+    // The name moved too, and is free to rest at the old place.
+    let n = w.names(0);
+    assert_eq!((&n["mine"], &n["wrong"]), (&json!("leela.2741"), &json!(false)));
+    assert!(w.book.book.lock().unwrap().find(&stretch("leela.2741").0, w.now).is_none());
+    let mut c = Web::new(&["Chitra"]);
+    (c.relay, c.names) = (home.clone(), format!("{home}/names"));
+    (c.now, c.clock) = (w.now, w.clock.clone());
+    c.connect(0);
+    assert_eq!(c.find(0, "leela.2741"), ["found"]);
+    // Without the key there is nothing to see.
+    let (host, _) = home.rsplit_once('/').unwrap();
+    for path in ["", "/", "/m", "/0123456789abcdef0123456789abcdee/", "/0123456789abcdef0123456789abcdef1/", "/names/"] {
+        assert!(http("GET", &format!("{host}{path}"), &[]).is_none(), "{path}");
+    }
+    assert!(http("GET", &format!("{home}/"), &[]).unwrap().starts_with(b"Codeword"));
+    assert!(http("GET", &format!("{home}/names/"), &[]).unwrap().starts_with(b"Codeword"));
+    // And back again.
+    (w.relay, w.names) = old;
+    (w.connect(0), w.connect(1));
+    w.wait(60);
+    w.cmd(0, json!({"cmd": "send", "contact": ben, "text": "home again"}));
+    w.wait(60);
+    assert!(texts(&w, 1).contains(&"home again".into()));
+    assert!(w.book.book.lock().unwrap().find(&stretch("leela.2741").0, w.now).is_some());
+}
+
+#[test]
+fn recovery_and_new_devices_stay_on_the_private_server() {
+    let mut w = Web::new(&["Asha", "Tablet"]);
+    let home = private(&w.clock, "0123456789abcdef0123456789abcdef");
+    w.cmd(0, json!({"cmd": "set_relay", "url": home}));
+    let card = w.cmd(1, json!({"cmd": "invite"}))["ok"]["card"].clone();
+    let card = w.cmd(0, json!({"cmd": "link_device", "card": card}))["ok"]["card"].clone();
+    assert_eq!(w.cmd(1, json!({"cmd": "finish_link", "card": card})), json!({"ok": {}}));
+    assert_eq!(w.cmd(1, json!({"cmd": "status"}))["ok"]["relay"], home);
+    w.wait(60);
+    assert_eq!(w.cmd(1, json!({"cmd": "status"}))["ok"]["linked"], true, "they met there");
+
+    let words = w.cmd(0, json!({"cmd": "new_recovery"}))["ok"]["words"].as_str().unwrap().to_string();
+    w.cmd(0, json!({"cmd": "keep_recovery", "words": words}));
+    w.wait(20);
+    let p = &mut w.phones[0];
+    p.node = Node::recover(&words, &p.backup, [1; 32], T).unwrap();
+    assert_eq!(w.cmd(0, json!({"cmd": "status"}))["ok"]["relay"], home);
 }

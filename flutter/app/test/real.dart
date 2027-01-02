@@ -1,7 +1,7 @@
 // The real engine behind the real screens: several phones in one test, a
 // pretend Bluetooth between them, and real servers on this computer.
 //
-// First: cargo build --release -p mesh-node -p mesh-relay -p codeword-directory
+// First: cargo build --release -p mesh-node -p mesh-relay -p codeword-directory -p codeword-server
 
 import 'dart:convert';
 import 'dart:ffi';
@@ -48,6 +48,12 @@ class World {
   final _wires = <(Engine, int), (Engine, int)>{};
   final _web = HttpClient();
   final _answers = <void Function()>[];
+
+  /// Other addresses that lead to this computer.
+  final also = <String, String>{};
+
+  /// Every address that was asked, as the phones know it.
+  final asked = <String>[];
   int _link = 1, ahead = 0;
 
   /// Everything that left a phone, as listeners and servers see it.
@@ -95,7 +101,11 @@ class World {
     final m = String.fromCharCodes(d, 1, 1 + d[0]);
     final n = d[1 + d[0]] << 8 | d[2 + d[0]];
     // The app comes with the addresses of the real servers.
-    final url = String.fromCharCodes(d, 3 + d[0], 3 + d[0] + n).replaceFirst(homeRelay, relay).replaceFirst(homeNames, names);
+    var url = String.fromCharCodes(d, 3 + d[0], 3 + d[0] + n);
+    asked.add(url);
+    for (final e in {homeRelay: relay, homeNames: names, ...also}.entries) {
+      url = url.replaceFirst(e.key, e.value);
+    }
     final body = Uint8List.sublistView(d, 3 + d[0] + n);
     seen
       ..add(utf8.encode(url))
@@ -333,4 +343,24 @@ Future<(Process, String)> server(String name) async {
   // Its first line says that it listens.
   await p.stdout.transform(utf8.decoder).firstWhere((l) => l.contains('listening'));
   return (p, 'http://127.0.0.1:$port');
+}
+
+/// Starts a private server as if something in front of it had the address
+/// `https://private.test`. Gives its join code and where it really is.
+Future<(Process, String, String)> privateServer(Directory data) async {
+  final s = await ServerSocket.bind('127.0.0.1', 0);
+  final port = s.port;
+  await s.close();
+  final p = await Process.start('$_target/codeword-server', [
+    ...['--behind', 'https://private.test'],
+    ...['--listen', '127.0.0.1:$port'],
+    ...['--data', data.path],
+  ]);
+  final said = StringBuffer();
+  await p.stdout.transform(utf8.decoder).firstWhere((l) {
+    said.write(l);
+    return '$said'.contains('Listening');
+  });
+  final code = RegExp(r'codeword-server:\S+').firstMatch('$said')![0]!;
+  return (p, code, 'http://127.0.0.1:$port');
 }

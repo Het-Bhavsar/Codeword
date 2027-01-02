@@ -1458,6 +1458,14 @@ impl Engine {
         (first && loud && contact != ME).then_some(Event::Sent { contact, id })
     }
 
+    /// From here on everything goes through another relay, which has none of
+    /// what was posted to the last one.
+    pub fn on_new_relay(&mut self, now: u64) {
+        for p in self.outbox.values_mut() {
+            (p.posted, p.post_at) = (false, now);
+        }
+    }
+
     /// Tries again much sooner than if the relay had lost it.
     pub fn on_post_failed(&mut self, id: PacketId, now: u64) {
         if let Some(p) = self.outbox.get_mut(&id) {

@@ -6,7 +6,7 @@
 //! ML-KEM-1024, to keys the server could still have swapped: that is what
 //! comparing safety numbers is for.
 
-use crate::{Action, Job, Node, hex, seal};
+use crate::{Action, Job, Node, hex, is_address, seal};
 use mesh_core::crypto::{DAY_SECS, Key, mac};
 use mesh_core::engine::card_name;
 use mesh_core::names::{self, FULL, Id, LETTER_SECS, NONE, OK, PUBLIC, Put, TAKEN, Take, Work};
@@ -90,7 +90,7 @@ struct Found {
 }
 
 /// What comes back with the recovery key.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Kept {
     owner: Option<Key>,
     mine: Option<Mine>,
@@ -100,6 +100,8 @@ pub(crate) struct Kept {
 pub(crate) enum NameJob {
     Put,
     Release,
+    /// Gave up the name at a server that is no longer used.
+    Left,
     Find { name: String, id: Id, key: Key },
     /// Looks up one's own name as a stranger would.
     Own,
@@ -173,6 +175,21 @@ impl Node {
         Some(Action::Http { id, method, url, body, tor: self.state.tor })
     }
 
+    /// Another server has other names, and knows none of what was asked here.
+    fn leave_directory(&mut self, now: u64) -> Option<Action> {
+        let mut bye = None;
+        if let (Some(m), Some(owner)) = (self.names.mine.clone(), self.names.owner) {
+            // Nobody should ask there for someone who will not answer.
+            bye = self.ask_directory("n/put", "POST", Put::write(&m.id, &owner, None, now), NameJob::Left);
+        }
+        self.requests.retain(|_, j| !matches!(j, Job::Name(n) if !matches!(n, NameJob::Left)));
+        let n = &mut self.names;
+        (n.asks, n.asked, n.answers, n.done) = Default::default();
+        n.seen.clear();
+        (n.wanted, n.found) = (None, None);
+        bye
+    }
+
     fn put(&mut self, m: &Mine, now: u64) -> Option<Action> {
         let owner = *self.names.owner.get_or_insert_with(random);
         let record = names::lock_record(&m.key, &m.id, &seal::public(&m.secret));
@@ -231,10 +248,21 @@ impl Node {
         // An empty one turns usernames off, and nothing is sent.
         if cmd == "name_server" {
             let url = text("url").trim().trim_end_matches('/');
-            if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+            if !url.is_empty() && !is_address(url) {
                 return Err("BadAddress".into());
             }
-            self.names.directory = (!url.is_empty()).then(|| url.into());
+            let url = (!url.is_empty()).then(|| url.to_string());
+            if url.is_some() && url != self.names.directory {
+                if self.names.directory.is_some() {
+                    out.extend(self.leave_directory(now));
+                }
+                if let Some(m) = &mut self.names.mine {
+                    // At once, and again until it is there.
+                    (m.put_at, m.looked_at, m.is_wrong) = (0, now, false);
+                }
+                self.names.at = 0;
+            }
+            self.names.directory = url;
             return done;
         }
         if cmd == "names" {
@@ -367,6 +395,7 @@ impl Node {
                     self.names.mine = m;
                 }
             },
+            NameJob::Left => {}
             NameJob::Find { name, id, key } => {
                 match (code, names::open_record(&key, &id, rest)) {
                     (Some(OK), Some(public)) => {

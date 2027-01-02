@@ -255,6 +255,38 @@ Future<void> _moveIn(WidgetTester tester, FakePhone p, ChatStore store, Future<v
   await wait();
 }
 
+/// Settings, Server, and back.
+Future<void> _servers(WidgetTester tester, FakePhone p, ChatStore store, Future<void> Function(String) shot) async {
+  Future<void> tap(Finder f) async {
+    await tapSeen(tester, f);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> back() async {
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+  }
+
+  await tester.scrollUntilVisible(find.text('Server'), 200, scrollable: find.byType(Scrollable).last);
+  await tap(find.text('Server'));
+  await shot('server');
+  await tap(find.text('Use a private server'));
+  p.clipboard = 'codeword-server:https://chat.example.com/${'0a' * 16}';
+  await tap(find.byTooltip('Paste'));
+  await shot('server-join');
+  await back();
+  await store.setRelay('https://chat.example.com/${'0a' * 16}');
+  await tester.pumpAndSettle();
+  await shot('server-own');
+  await tap(find.text('Let someone else join it'));
+  await shot('server-code');
+  await back();
+  await store.setRelay(homeRelay);
+  await back();
+  await tester.scrollUntilVisible(find.text('Hills, tea and bad puns'), -300, scrollable: find.byType(Scrollable).last);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   for (final look in ['light', 'dark']) {
     testWidgets(look, (tester) async {
@@ -470,6 +502,7 @@ void main() {
       await tapSeen(tester, find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await shot('settings');
+      await _servers(tester, p, store, shot);
       await _moveOut(tester, p, store, shot);
       await tester.pumpAndSettle();
       if (find.byTooltip('Settings').evaluate().isNotEmpty) await tapSeen(tester, find.byTooltip('Settings'));

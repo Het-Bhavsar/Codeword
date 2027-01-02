@@ -126,7 +126,7 @@ class _ChatPageState extends State<ChatPage> {
       toast(context, switch (e.code) {
         'TooLong' => 'That is too long for one message.',
         'TooBig' => 'That file is too big. The limit is 16 MB.',
-        'NoRelay' => 'Photos and files need the internet and a relay.',
+        'NoRelay' => 'Photos and files need the internet and a server.',
         'UnknownMessage' => 'That message is too old to change.',
         _ => 'That did not work (${e.code}).',
       });
@@ -578,7 +578,7 @@ String _pathOf(ChatStore s, Chat c, Msg m) {
   if (!m.isMine) {
     return switch (m.via) {
       MeshVia.bluetooth => 'Came over Bluetooth, straight from them or through other phones. Those could not read it.',
-      MeshVia.internet => 'Came over the internet, through a relay that could not read it.',
+      MeshVia.internet => 'Came over the internet, through a server that could not read it.',
       null => 'How this one travelled was not saved.',
     };
   }
@@ -586,13 +586,15 @@ String _pathOf(ChatStore s, Chat c, Msg m) {
   if (state == MsgState.failed) return 'It did not get there in time. Send it again.';
   if (state == MsgState.waiting || state == MsgState.sent) {
     final have = c.isGroup && m.delivered.isNotEmpty ? '${m.delivered.length} of ${s.groups[c.group]?.members.length} have it. ' : '';
-    if (state == MsgState.sent) return '${have}It is sealed and waiting at the relay, which can\'t read it. It gets there when their phone is online.';
+    if (state == MsgState.sent) {
+      return '${have}It is sealed and waiting at the server, which can\'t read it. It gets there when their phone is online.';
+    }
     return '${have}It goes when they come into Bluetooth range, or over the internet when that works.';
   }
   final word = state == MsgState.read ? 'Read' : 'Delivered';
   return switch (m.via) {
     MeshVia.bluetooth => '$word. Their receipt came over Bluetooth, straight or through other phones.',
-    MeshVia.internet => '$word. Their receipt came over the internet, through a relay.',
+    MeshVia.internet => '$word. Their receipt came over the internet, through the server.',
     null => '$word. How it travelled was not saved.',
   };
 }

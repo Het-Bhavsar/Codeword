@@ -446,14 +446,21 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> _startNames() async {
     final country = ui.PlatformDispatcher.instance.locale.countryCode;
-    await mesh.setNameServer(nameServer.isEmpty || namesOffIn.contains(country) ? null : nameServer);
+    final relay = status?.relay;
+    // A private server has its own usernames, and [homeNames] hears nothing.
+    final server = relay == null
+        ? ''
+        : isPrivate
+        ? '$relay/names'
+        : nameServer;
+    await mesh.setNameServer(server.isEmpty || namesOffIn.contains(country) ? null : server);
     names = await mesh.names();
   }
 
   Future<void> _nameEvent(MeshNameEvent e) async {
     names = await mesh.names();
     if (e.what == 'accepted') await _people();
-    if (e.what == 'lost') problem = '@${e.name} is no longer yours. It had not been used for a year.';
+    if (e.what == 'lost') problem = '@${e.name} is no longer yours. Someone else has it on this server.';
     if (e.what == 'wrong') problem = 'Someone may be pretending to be @${e.name}. See Settings, Username.';
     _nameNews.add(e);
   }
@@ -527,6 +534,18 @@ class ChatStore extends ChangeNotifier {
   final Map<int, Future<Uint8List?>> _files = {};
 
   bool get isOnline => status?.isOnline == true && status?.relay != null;
+
+  /// Not [homeRelay], but a server that the person chose.
+  bool get isPrivate => status?.relay != null && status!.relay != homeRelay;
+
+  /// Chosen on the first screen, for when the account is there.
+  String? _first;
+  String? get firstServer => _first;
+  void setFirstServer(String? url) {
+    _first = url;
+    notifyListeners();
+  }
+
   bool isNearby(int contact) => status?.nearby.contains(contact) ?? false;
 
   bool hasMoved(int? contact) => _moved.contains(contact);
@@ -778,6 +797,9 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> finishLink(String code) => _do(() async {
     await mesh.finishLink(code);
+    // The code may have brought the server of the main phone.
+    status = await mesh.status();
+    await _startNames();
     devices = await mesh.devices();
   });
 
@@ -929,8 +951,9 @@ class ChatStore extends ChangeNotifier {
         _chats[chat.key] = chat;
       }
     }
-    if (!_hasRelay && status!.relay == null) {
-      await mesh.setRelay(homeRelay);
+    if (_first != null || (!_hasRelay && status!.relay == null)) {
+      await mesh.setRelay(_first ?? homeRelay);
+      _first = null;
       status = await mesh.status();
     }
     if (!hasTor && status!.isTorOn) {
@@ -1549,6 +1572,7 @@ class ChatStore extends ChangeNotifier {
   Future<void> setRelay(String? url) => _do(() async {
     await mesh.setRelay(url);
     status = await mesh.status();
+    await _startNames();
   });
 
   Future<void> setPin(String pin, {bool decoy = false}) => _do(() async {

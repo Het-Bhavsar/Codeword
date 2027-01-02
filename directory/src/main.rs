@@ -1,5 +1,5 @@
+use codeword_directory::Directory;
 use std::env::{args, var};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `codeword-directory [address]`. Hosts set PORT. ADDRESS_HEADER names the
@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     let addr = args().nth(1).or_else(|| var("PORT").ok().map(|p| format!("0.0.0.0:{p}"))).unwrap_or_else(|| "127.0.0.1:8788".into());
     let file = var("DATA_FILE").ok().map(std::path::PathBuf::from);
-    let book = Mutex::new(file.as_deref().map(codeword_directory::Book::load).unwrap_or_default());
+    let book = file.as_deref().map(codeword_directory::Book::load).unwrap_or_default();
     let server = tiny_http::Server::http(&addr).expect("cannot listen on that address");
     println!("directory listening on {addr}");
     let clock = || SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before 1970").as_secs();
-    codeword_directory::serve(&server, &book, file, clock, var("ADDRESS_HEADER").ok().as_deref(), &mesh_relay::Budget::read(var("DAILY_MB").ok()));
+    codeword_directory::serve(&server, &Directory::new(book, file, clock()), clock, var("ADDRESS_HEADER").ok().as_deref(), &mesh_relay::Budget::read(var("DAILY_MB").ok()));
 }

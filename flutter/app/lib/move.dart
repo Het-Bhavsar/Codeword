@@ -224,7 +224,7 @@ class _MoveOutPageState extends State<MoveOutPage> {
       if (mounted) {
         setState(
           () => _error = switch (e.code) {
-            'NoRelay' => 'This needs the internet. Set the internet relay in Settings first.',
+            'NoRelay' => 'This needs the internet. Choose a server in Settings first.',
             'BadCard' => 'That is not a new phone’s code. On the new phone, choose “Move from my old phone”.',
             _ => 'That did not work. Go back and start again.',
           },

@@ -11,6 +11,7 @@ import 'motion.dart';
 import 'names.dart';
 import 'people.dart';
 import 'phone.dart';
+import 'server.dart';
 import 'store.dart';
 
 /// Codes are about 230 characters, and fit one picture. A longer one is shown
@@ -117,6 +118,7 @@ class _TogetherPageState extends State<TogetherPage> {
 
   Future<void> _seen(String piece) async {
     if (_working) return;
+    if (serverIn(piece) != null) return setState(() => _error = aServer);
     final before = _catcher.have;
     final code = _catcher.add(piece);
     if (code == null) {

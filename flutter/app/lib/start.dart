@@ -9,6 +9,7 @@ import 'look.dart';
 import 'motion.dart';
 import 'move.dart';
 import 'route.dart';
+import 'server.dart';
 import 'setup.dart';
 import 'store.dart';
 
@@ -91,9 +92,17 @@ class _WelcomePageState extends State<WelcomePage> {
     if (mounted) setState(() => _busy = false);
   }
 
+  Future<void> _server() async {
+    final s = widget.store;
+    if (s.firstServer != null) return s.setFirstServer(null);
+    final url = await Navigator.of(context).push<String>(GrowRoute(color: Look.of(context).raised, builder: (_) => JoinServer(s)));
+    if (url != null) s.setFirstServer(url);
+  }
+
   @override
   Widget build(BuildContext context) {
     final problem = widget.store.problem;
+    final server = widget.store.firstServer;
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -162,6 +171,14 @@ class _WelcomePageState extends State<WelcomePage> {
                       widget.store.foundBackup ? 'Your old account was found. Bring it back' : 'I have a recovery key',
                       style: TextStyle(color: Look.of(context).text, fontSize: 17, fontWeight: FontWeight.w700),
                     ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _busy ? null : _server,
+                  child: Text(
+                    server == null ? 'Use a private server' : 'Using ${hostOf(server)}. Undo',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Look.of(context).text, fontSize: 17, fontWeight: FontWeight.w700),
                   ),
                 ),
               ],

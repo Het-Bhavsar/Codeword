@@ -6,6 +6,8 @@ For people who want to read, build or check the code. The engine has run only on
 |---|---|
 | `core` | Encryption, contacts, groups, Bluetooth mesh routing, files, PIN vault, threat scanner, Nostr and satellite adapters |
 | `relay` | A small mailbox server for the internet path. It sees only encrypted packets |
+| `directory` | The username server |
+| `server` | `codeword-server`, one program with both for people who run their own. Start with its README |
 | `sim` | Simulated phones and the tests |
 | `node` | The engine as Kotlin and Swift call it: link handling, storage, commands, with a simulated faulty radio |
 | `voice` | Turns voice notes into text on the phone, with TinyASR |
@@ -18,8 +20,8 @@ For people who want to read, build or check the code. The engine has run only on
     ./run-on-mac.sh                                         # runs the app from a Mac
     cargo test                                              # all tests
     # One person's whole way through the app, with the real engine and servers:
-    cargo build --release -p mesh-node -p mesh-relay -p codeword-directory
-    (cd flutter/app && flutter test test/journey_test.dart)
+    cargo build --release -p mesh-node -p mesh-relay -p codeword-directory -p codeword-server
+    (cd flutter/app && flutter test test/journey_test.dart test/private_test.dart)
     cargo run --release -p mesh-sim --example compare       # compares relay methods
     cargo run -p mesh-relay -- 127.0.0.1:8787               # starts a relay
 
@@ -51,6 +53,15 @@ From then on each phone repeats its last word, first after a minute and later ev
 Until step 3 either side can cancel and nothing is lost. After it, only the new phone can use the account, and it can once the last key reaches it. If the old phone is erased or broken before that, the account is gone, except for what the recovery key brings back. The tests in `node/tests/radio.rs` stop either phone at every step, and make the relay lose the last words. An offer runs out after ten minutes.
 
 The PIN, groups, username, files, pinned chats and waiting messages move. The decoy PIN, Face ID or fingerprint, and the language for voice notes do not.
+
+## Private servers
+
+`server`. A private server is the relay and the username server behind one secret key, which is the first part of every path:
+`https://host/KEY/...`, and `https://host/KEY/names/...` for usernames. Without the key every path answers 404. The join code is
+`codeword-server:` and that address. A phone uses one server at a time. Recovery backups and the codes for linking a device and
+moving to a new phone carry the address, so these stay on the same server.
+
+The workflow `server.yml` builds it for Linux, Windows and Mac, and follows the steps in `server/README.md` on each.
 
 ## Versions
 

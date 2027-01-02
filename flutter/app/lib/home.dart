@@ -406,7 +406,7 @@ class _Top extends StatelessWidget {
     final (text, more, color) = store.isOnline
         ? ('Internet on', 'Messages and photos go over the internet, and over Bluetooth to people in range.', hues[2])
         : st?.isOnline ?? false
-        ? ('Bluetooth only', 'No relay is set, so only text works, over Bluetooth. You can set a relay in settings.', hues[1])
+        ? ('Bluetooth only', 'No server is set, so only text works, over Bluetooth. You can set one in Settings, Server.', hues[1])
         : ('No internet', 'Text still works over Bluetooth. Photos and files have to wait.', hues[1]);
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 16, 16, 8),

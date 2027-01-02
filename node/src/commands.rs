@@ -1,7 +1,11 @@
 //! What the app's screens can ask for.
 
-use crate::{Action, Node, Opened, file_id, hex, recovery, seal};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use crate::{Action, Node, Opened, file_id, hex, is_address, recovery, seal};
+
+/// Between the main phone's answer to a new device and the relay they share,
+/// which is in base64 because the app's codes hold no other signs.
+const RELAY_MARK: &str = "::";
+use base64::{Engine as _, engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}};
 use mesh_core::engine::{GroupId, MAX_BODY};
 use mesh_core::{Body, vault::VaultError};
 use serde_json::{Value, json};
@@ -117,7 +121,8 @@ impl Node {
             return actions;
         }
         let mut out = vec![];
-        let mut result = self.chat_command(cmd, c, file, &mut out, now);
+        let mut then = None;
+        let mut result = self.chat_command(cmd, c, file, &mut out, &mut then, now);
         let mut actions = vec![];
         if let ("send_file", Ok(r)) = (cmd, &mut result) {
             // The sender's own copy, kept like a received one.
@@ -132,6 +137,7 @@ impl Node {
         if !matches!(cmd, "status" | "contacts" | "groups" | "pending" | "devices") {
             actions.extend(self.save(now));
         }
+        actions.extend(then);
         actions.extend(self.finish(out, vec![], now));
         if self.can_wait && matches!(cmd, "send" | "send_file" | "react" | "edit" | "delete") {
             // Off it goes, without waiting for the next tick.
@@ -262,7 +268,7 @@ impl Node {
         Ok(json!({}))
     }
 
-    fn chat_command(&mut self, cmd: &str, c: &Value, file: &[u8], out: &mut Bytes, now: u64) -> Result<Value, String> {
+    fn chat_command(&mut self, cmd: &str, c: &Value, file: &[u8], out: &mut Bytes, then: &mut Option<Action>, now: u64) -> Result<Value, String> {
         let text = |k: &str| c[k].as_str().unwrap_or_default();
         let contact = c["contact"].as_u64().unwrap_or_default();
         let members: Vec<u64> = c["members"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
@@ -290,10 +296,20 @@ impl Node {
             // main phone answers, and the new one reads that.
             "link_device" => {
                 let (id, card) = self.engine.link_device(text("card").trim(), now).map_err(why)?;
-                json!({"device": id, "card": card})
+                // Both have to use the same relay, or they would never meet on the internet.
+                let relay = self.state.relay.as_ref().map(|r| format!("{RELAY_MARK}{}", URL_SAFE_NO_PAD.encode(r))).unwrap_or_default();
+                json!({"device": id, "card": card + &relay})
             }
             "finish_link" => {
-                self.engine.finish_link(text("card").trim(), now).map_err(why)?;
+                let (card, relay) = text("card").trim().split_once(RELAY_MARK).unwrap_or((text("card").trim(), ""));
+                let relay = URL_SAFE_NO_PAD.decode(relay).ok().and_then(|r| String::from_utf8(r).ok()).ok_or("BadCard")?;
+                if !relay.is_empty() && !is_address(&relay) {
+                    return Err("BadCard".into());
+                }
+                self.engine.finish_link(card, now).map_err(why)?;
+                if !relay.is_empty() {
+                    *then = self.use_relay(Some(relay), now);
+                }
                 json!({})
             }
             "devices" => self
@@ -451,11 +467,10 @@ impl Node {
             }
             "set_relay" => {
                 let url = text("url").trim().trim_end_matches('/');
-                if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+                if !url.is_empty() && !is_address(url) {
                     return Err("BadAddress".into());
                 }
-                self.state.relay = (!url.is_empty()).then(|| url.into());
-                self.push.forget();
+                *then = self.use_relay((!url.is_empty()).then(|| url.into()), now);
                 json!({})
             }
             "set_tor" => {

@@ -32,6 +32,7 @@ It's fully open source, because you shouldn't have to take my word for any of th
 
 - **Works without internet.** If your friend is close, your text goes from your phone to theirs over Bluetooth. Other phones with Codeword can pass it along, but they can't read it.
 - **Works with internet too.** Then you can also send photos, files and voice notes, as far away as you like. They pass through my server, locked, so it can't open them. If your friend's phone is off, they wait there for up to three days and are then deleted.
+- **Or use your own server.** It's one small program for Linux, Windows or a Mac. Everything you send over the internet then goes through your computer, and nothing comes to mine. [How to set it up](server/README.md).
 - **No phone number, no email.** You pick a name and start.
 - **Usernames, if you want one.** Someone who knows it can ask to chat, and nothing happens until you say yes. There's no list to search.
 - **No AI in your chats.** If you want to connect your own AI tool, you can. You choose the chats, and the other person gets told.

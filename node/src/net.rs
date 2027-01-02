@@ -106,6 +106,21 @@ impl Node {
         self.tell_waking(vec![], now)
     }
 
+    /// Everything from here on goes to `url`. The last relay hears only that it
+    /// need not wake this phone any more, and its late answers are ignored.
+    pub(crate) fn use_relay(&mut self, url: Option<String>, now: u64) -> Option<Action> {
+        if url == self.state.relay {
+            return None;
+        }
+        let bye = self.stop_waking(now);
+        self.requests.retain(|_, j| !matches!(j, Job::Net(_) | Job::Wait | Job::File { .. } | Job::Push));
+        self.wait = Wait::new();
+        self.push.forget();
+        self.engine.on_new_relay(now);
+        self.state.relay = url;
+        bye
+    }
+
     fn tell_waking(&mut self, mailboxes: Vec<[u8; 16]>, now: u64) -> Option<Action> {
         let (relay, token) = (self.state.relay.as_ref()?, self.push.token.as_ref()?);
         let id = self.next_request;

@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tiny_http::{Method, Request, Response, Server};
+use tiny_http::{Request, Response, Server};
 
 /// A name that is not renewed lapses. Phones renew theirs every month.
 pub const LAPSE: u64 = 365 * DAY_SECS;
@@ -205,48 +205,82 @@ fn caller(req: &Request, header: Option<&str>) -> String {
     }
 }
 
+/// The book and its limits, for any kind of server.
+pub struct Directory {
+    pub book: Mutex<Book>,
+    file: Option<PathBuf>,
+    /// For each internet address. Many people can share one at a mobile carrier.
+    all: Mutex<Guard>,
+    finds: Mutex<Guard>,
+    puts: Mutex<Guard>,
+    cleaned: AtomicU64,
+}
+
+impl Directory {
+    pub fn new(book: Book, file: Option<PathBuf>, now: u64) -> Self {
+        Self {
+            book: Mutex::new(book),
+            file,
+            all: Mutex::new(Guard::new(600.0, 2.0)),
+            finds: Mutex::new(Guard::new(60.0, 0.05)),
+            puts: Mutex::new(Guard::new(20.0, 0.002)),
+            cleaned: AtomicU64::new(now),
+        }
+    }
+
+    /// Writes down what changed. Call every few seconds.
+    pub fn save(&self) {
+        if let Some(f) = &self.file {
+            store(&self.book, f);
+        }
+    }
+
+    pub fn answer(&self, method: &str, path: &str, body: &[u8], who: &str, now: u64) -> (u16, Vec<u8>) {
+        let last = self.cleaned.load(Ordering::SeqCst);
+        if now >= last + 3600 && self.cleaned.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            self.book.lock().unwrap().clean(now);
+            [&self.all, &self.finds, &self.puts].into_iter().for_each(|g| g.lock().unwrap().clean(now));
+        }
+        let own = match path {
+            "/n/find" => Some(&self.finds),
+            "/n/put" => Some(&self.puts),
+            _ => None,
+        };
+        let ok = self.all.lock().unwrap().allows(who, 0, now) && own.is_none_or(|g| g.lock().unwrap().allows(who, 0, now));
+        if !ok {
+            return (429, vec![]);
+        }
+        handle(method, path, body, &self.book, now).map_or((400, vec![]), |b| (200, b))
+    }
+}
+
 fn respond(budget: &Budget, req: Request, code: u16, body: Vec<u8>) {
     budget.count(body.len());
     let _ = req.respond(Response::from_data(body).with_status_code(code));
 }
 
-pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
-    let cleaned = AtomicU64::new(clock());
-    // For each internet address. Many people can share one at a mobile carrier.
-    let all = Mutex::new(Guard::new(600.0, 2.0));
-    let finds = Mutex::new(Guard::new(60.0, 0.05));
-    let puts = Mutex::new(Guard::new(20.0, 0.002));
+pub fn serve(server: &Server, d: &Directory, clock: impl Fn() -> u64 + Sync, header: Option<&str>, budget: &Budget) {
     std::thread::scope(|s| {
-        if let Some(f) = &file {
-            s.spawn(move || {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    store(book, f);
-                }
-            });
-        }
+        s.spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                d.save();
+            }
+        });
         for _ in 0..WORKERS {
             s.spawn(|| {
                 for mut req in server.incoming_requests() {
                     let now = clock();
-                    let last = cleaned.load(Ordering::SeqCst);
-                    if now >= last + 3600 && cleaned.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                        book.lock().unwrap().clean(now);
-                        [&all, &finds, &puts].into_iter().for_each(|g| g.lock().unwrap().clean(now));
-                    }
                     if budget.is_spent(now) {
                         std::thread::sleep(REFUSED_WAIT);
                         respond(budget, req, 503, vec![]);
                         continue;
                     }
                     let who = caller(&req, header);
-                    let own = match req.url() {
-                        "/n/find" => Some(&finds),
-                        "/n/put" => Some(&puts),
-                        _ => None,
-                    };
-                    let ok = all.lock().unwrap().allows(&who, 0, now) && own.is_none_or(|g| g.lock().unwrap().allows(&who, 0, now));
-                    let (code, body) = if ok { handle(&mut req, book, now).map_or((400, vec![]), |b| (200, b)) } else { (429, vec![]) };
+                    let mut body = vec![];
+                    let read = req.as_reader().take(MAX_BODY as u64).read_to_end(&mut body);
+                    let (method, url) = (req.method().to_string(), req.url().to_string());
+                    let (code, body) = if read.is_ok() { d.answer(&method, &url, &body, &who, now) } else { (400, vec![]) };
                     respond(budget, req, code, body);
                 }
             });
@@ -254,38 +288,40 @@ pub fn serve(server: &Server, book: &Mutex<Book>, file: Option<PathBuf>, clock: 
     });
 }
 
-fn handle(req: &mut Request, book: &Mutex<Book>, now: u64) -> Option<Vec<u8>> {
-    let mut body = vec![];
-    req.as_reader().take(MAX_LETTER as u64 + 200).read_to_end(&mut body).ok()?;
-    let url = req.url().to_string();
+const MAX_BODY: usize = MAX_LETTER + 200;
+
+fn handle(method: &str, url: &str, body: &[u8], book: &Mutex<Book>, now: u64) -> Option<Vec<u8>> {
+    if body.len() > MAX_BODY {
+        return None;
+    }
     if url == "/" {
         return Some(b"Codeword username directory. It has no list of names.".to_vec());
     }
-    Some(match (req.method(), url.as_str()) {
+    Some(match (method, url) {
         // Checked before taking the lock, because checking is the slow part.
-        (Method::Post, "/n/put") => {
-            let Some(p) = Put::read(&body, now) else { return Some(vec![BAD]) };
+        ("POST", "/n/put") => {
+            let Some(p) = Put::read(body, now) else { return Some(vec![BAD]) };
             vec![book.lock().unwrap().put(&p, now)]
         }
-        (Method::Post, "/n/find") => {
-            let Some((id, _)) = read_work(Work::Find, &body, now) else { return Some(vec![BAD]) };
+        ("POST", "/n/find") => {
+            let Some((id, _)) = read_work(Work::Find, body, now) else { return Some(vec![BAD]) };
             book.lock().unwrap().find(&id, now).map_or(vec![NONE], |r| [&[OK], r].concat())
         }
-        (Method::Post, "/q/ask") => {
-            let Some((id, letter)) = read_work(Work::Ask, &body, now) else { return Some(vec![BAD]) };
+        ("POST", "/q/ask") => {
+            let Some((id, letter)) = read_work(Work::Ask, body, now) else { return Some(vec![BAD]) };
             vec![book.lock().unwrap().ask(id, letter, now)]
         }
-        (Method::Post, "/q/take") => {
+        ("POST", "/q/take") => {
             let mut b = book.lock().unwrap();
-            let Some(t) = Take::read(&body, |id| b.owner(id), now) else { return Some(vec![BAD]) };
+            let Some(t) = Take::read(body, |id| b.owner(id), now) else { return Some(vec![BAD]) };
             [vec![OK], b.take(&t)].concat()
         }
         (m, path) => {
             let to = unhex(path.strip_prefix("/a/")?)?;
             let mut b = book.lock().unwrap();
             match m {
-                Method::Put => vec![b.answer(to, body, now)],
-                Method::Get => b.answered(&to).map_or(vec![NONE], |l| [&[OK], l].concat()),
+                "PUT" => vec![b.answer(to, body.to_vec(), now)],
+                "GET" => b.answered(&to).map_or(vec![NONE], |l| [&[OK], l].concat()),
                 _ => return None,
             }
         }

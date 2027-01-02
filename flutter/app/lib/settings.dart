@@ -10,6 +10,7 @@ import 'move.dart';
 import 'names.dart';
 import 'people.dart';
 import 'profile.dart';
+import 'server.dart';
 import 'setup.dart';
 import 'start.dart';
 import 'store.dart';
@@ -83,16 +84,6 @@ class SettingsPage extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  Future<void> _relay(BuildContext context) async {
-    final url = await showDialog<String>(context: context, builder: (_) => _RelayDialog(store.status?.relay ?? ''));
-    if (url == null) return;
-    try {
-      await store.setRelay(url.isEmpty ? null : url);
-    } on MeshException {
-      if (context.mounted) toast(context, 'That address did not work. It has to start with https://');
-    }
   }
 
   @override
@@ -278,9 +269,13 @@ class SettingsPage extends StatelessWidget {
           ),
           ListTile(
             leading: const Icon(Icons.cloud_outlined),
-            title: const Text('Internet relay'),
-            subtitle: Text(st?.relay ?? 'Not set. Photos and files need one.'),
-            onTap: () => _relay(context),
+            title: const Text('Server'),
+            subtitle: Text(switch (st?.relay) {
+              null => 'None, only Bluetooth',
+              final r when store.isPrivate => 'Private: ${hostOf(r)}',
+              _ => '$appName’s. Or use your own.',
+            }),
+            onTap: () => Navigator.of(context).push(GrowRoute<void>(color: l.raised, builder: (_) => ServerPage(store))),
           ),
           if (store.wakes case final on?)
             SwitchListTile(
@@ -288,7 +283,9 @@ class SettingsPage extends StatelessWidget {
               title: const Text('Tell me when the app is closed'),
               subtitle: Text(
                 on && !(st?.isWoken ?? false)
-                    ? 'Your relay can’t do this yet, or there is no internet'
+                    ? store.isPrivate
+                          ? 'Private servers can’t do this. Open $appName to get what is waiting.'
+                          : 'The server can’t do this yet, or there is no internet'
                     : 'Apple shows “New message”. It learns when, but not from whom or what.',
               ),
               value: on,
@@ -300,14 +297,14 @@ class SettingsPage extends StatelessWidget {
               enabled: false,
               leading: Icon(Icons.layers_outlined),
               title: Text('Send through Tor'),
-              subtitle: Text('Hides your address from the relay'),
+              subtitle: Text('Hides your address from the server'),
               trailing: Text('Coming soon', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
             )
           else if (Theme.of(context).platform == TargetPlatform.android)
             SwitchListTile(
               secondary: const Icon(Icons.layers_outlined),
               title: const Text('Send through Tor'),
-              subtitle: const Text('Hides your address from the relay. Slower, and blocked on some networks.'),
+              subtitle: const Text('Hides your address from the server. Slower, and blocked on some networks.'),
               value: st?.isTorOn ?? false,
               onChanged: (on) async {
                 if (!on ||
@@ -359,39 +356,6 @@ class SettingsPage extends StatelessWidget {
 }
 
 const _afters = [(0, 'At once'), (60, 'After 1 minute'), (300, 'After 5 minutes'), (-1, 'Never')];
-
-class _RelayDialog extends StatefulWidget {
-  const _RelayDialog(this.now);
-  final String now;
-
-  @override
-  State<_RelayDialog> createState() => _RelayDialogState();
-}
-
-class _RelayDialogState extends State<_RelayDialog> {
-  late final _url = TextEditingController(text: widget.now);
-
-  @override
-  void dispose() {
-    _url.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Internet relay'),
-    content: TextField(
-      controller: _url,
-      autocorrect: false,
-      keyboardType: TextInputType.url,
-      decoration: const InputDecoration(hintText: 'https://', helperText: 'Leave empty to use only Bluetooth', helperMaxLines: 2),
-    ),
-    actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-      TextButton(onPressed: () => Navigator.pop(context, _url.text.trim()), child: const Text('Save')),
-    ],
-  );
-}
 
 /// Asks for the PIN again before something that could lock its owner out.
 /// Null if they went back.

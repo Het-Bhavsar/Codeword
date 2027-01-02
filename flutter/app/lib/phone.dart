@@ -93,6 +93,25 @@ class Phone {
 
   Sound play(Uint8List data, String mime) => SpeakerSound(data, mime);
 
+  /// Whether a Codeword server answers at [url], which ends with its key.
+  Future<bool> isServer(String url) async {
+    final web = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final r = await (await web.getUrl(Uri.parse('$url/'))).close().timeout(const Duration(seconds: 10));
+      if (r.statusCode != 200) return false;
+      final said = <int>[];
+      await for (final d in r.timeout(const Duration(seconds: 10))) {
+        said.addAll(d);
+        if (said.length >= 8) break;
+      }
+      return String.fromCharCodes(said.take(8)) == 'Codeword';
+    } on Exception {
+      return false;
+    } finally {
+      web.close(force: true);
+    }
+  }
+
   /// Where language files are kept.
   Future<String> wordsPath(String file) async => '${(await getApplicationSupportDirectory()).path}/voice/$file';
 
