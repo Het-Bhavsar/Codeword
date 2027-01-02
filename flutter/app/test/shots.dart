@@ -268,6 +268,8 @@ Future<void> _servers(WidgetTester tester, FakePhone p, ChatStore store, Future<
   }
 
   await tester.scrollUntilVisible(find.text('Server'), 200, scrollable: find.byType(Scrollable).last);
+  await tester.ensureVisible(find.text('Server'));
+  await tester.pumpAndSettle();
   await tap(find.text('Server'));
   await shot('server');
   await tap(find.text('Use a private server'));
